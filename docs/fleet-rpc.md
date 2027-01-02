@@ -100,7 +100,7 @@ answered:
 
 | Where the answer comes from | The device it passes |
 |---|---|
-| The device's control connection: fleet's read loop, on `rc:rpc.result` ([`socket.rs:804-821`](../crates/modules/fleet/src/socket.rs#L804)) | the connection's own agent id, from its authenticated socket |
+| The device's control connection: fleet's read loop, on `rc:rpc.result` ([`socket.rs:771-788`](../crates/modules/fleet/src/socket.rs#L771)) | the connection's own agent id, from its authenticated socket |
 | The device's SYSTEM service: `POST /api/agent/service/rpc/{request_id}/result` ([`exec_service.rs:416-447`](../crates/modules/fleet/src/exec_service.rs#L416)) | the service credential's device, once `complete` matched the shared row to it |
 
 `Hub::deliver_exec_result`
@@ -131,7 +131,7 @@ What each caller does with the delivery:
 |---|---|---|---|
 | `Resolved` | The answer came from the waiter's target, and its caller has the outcome. | nothing more | `delivered_here: true` |
 | `Unknown` | No caller on this pod waits on the request: it gave up, or it waits on another pod. | a DEBUG line | `delivered_here: false`; the shared row holds the outcome |
-| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2229`](../crates/modules/fleet/src/socket.rs#L2229)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
+| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2326`](../crates/modules/fleet/src/socket.rs#L2326)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
 
 **The prompt names the asking org** (#2815). `rc:rpc.exec` carries the org's
 display name, `tenant_name`, as `rc:request` does for a session. `authorize`
@@ -219,9 +219,9 @@ A pass reads the person's membership and roles and the device's row from the
 database (`decision_for`, [`access.rs:313`](../crates/modules/fleet/src/access.rs#L313)),
 each on the primary, whatever the connection string prefers
 (`get_member_permissions_on_the_primary`,
-[`tenant.rs:928`](../crates/services/src/dao/tenant.rs#L928);
+[`tenant.rs:931`](../crates/services/src/dao/tenant.rs#L931);
 `member_live_role_ids_on_the_primary`,
-[`:999`](../crates/services/src/dao/tenant.rs#L999);
+[`:1002`](../crates/services/src/dao/tenant.rs#L1002);
 `find_live_in_tenant_on_the_primary`,
 [`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). A unit cell for
 each read shows it does not go by a preference the connection string names
@@ -801,9 +801,9 @@ flowchart TD
   60 s window**, the origin's first of the window (`CLI_REFUSAL_WINDOW`,
   `agent_exec.rs:97`; `refusal_row_due`, `:883`). The key is the origin its
   socket authenticated, never anything in the frame. Every inbound frame is a
-  task of its own (`crates/modules/fleet/src/socket.rs:828`), so without the
+  task of its own (`crates/modules/fleet/src/socket.rs:795`), so without the
   window each refused frame wrote a row. The decision is made in memory
-  (`FleetState::exec_cli_refusal_audited`, `crates/modules/fleet/src/lib.rs:169`)
+  (`FleetState::exec_cli_refusal_audited`, `crates/modules/fleet/src/lib.rs:172`)
   before the write (`agent_exec.rs:640`), so a refusal past the first costs
   no write, and its log line is at `debug`. The update push's CLI leg keeps
   its `rate_limited` row the same way
@@ -844,7 +844,7 @@ Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
 
 The target is a device name or a hex agent id, resolved by the server within
-the caller's org (`crates/modules/fleet/src/socket.rs:1565` `resolve_exec_target`:
+the caller's org (`crates/modules/fleet/src/socket.rs:1662` `resolve_exec_target`:
 hex id → exact name → case-insensitive name). A dashboard **display name** is
 turned into the hex id by the CLI before the request leaves — only when no
 device name matches it, and refused when two devices share it
@@ -919,7 +919,7 @@ sends it.
 ### The gates, in order
 
 The leg is `handle_request` (`crates/modules/fleet/src/update_push.rs:934`),
-spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:853`).
+spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:820`).
 `tenant_id` and the origin are the authenticated socket's, never the frame's.
 
 | # | Gate | Refusal | Rows written | Anchor |
@@ -1030,7 +1030,7 @@ A device that waits reports its `update_wait` word in its caps (FR-156 P2b).
 for and until when, then `installing`, `done`, `up_to_date`, `dropped`,
 `held_back` or `waits_for_restart`
 ([update-outcome.md](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)), but
-only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
+only to a flagged origin (`crates/api/src/routes/agent_self.rs:231`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the
 words on its system socket only: the person socket's `person_view` drops them

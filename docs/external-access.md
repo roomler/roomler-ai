@@ -213,9 +213,9 @@ leaves the session running, as a failed `note_session` does. `set_enabled` and
 `set_policy` end sessions on a repeat too, for a bar's reason.
 
 **Across pods**, `set_principal` also publishes `terminate_external` on the control lane
-(`crates/modules/fleet/src/ctrl.rs:153`), and the pod holding the session applies it.
+(`crates/modules/fleet/src/ctrl.rs:163`), and the pod holding the session applies it.
 `set_enabled` publishes `terminate_external_org` and `set_policy` publishes
-`terminate_external_device` (`ctrl.rs:187`, `:173`). The scope is the event's name, so an
+`terminate_external_device` (`ctrl.rs:197`, `:183`). The scope is the event's name, so an
 envelope short a key ends nothing, and can never read as a wider one. Each names the
 tenant and the Hub checks it, so a mismatched one ends nothing. ⚠️ With Redis down that
 event never arrives: a session on the other pod keeps running, while every new login is
@@ -260,7 +260,7 @@ bar them and change the password on the device. For guessing, rotate the connect
 | A stranger's name and address on someone else's screen | `crates/core/src/chosen_text.rs`, shared with the request for a new invitation (#5442) |
 | Gates 1 and 2, the code, the log, the people | `crates/modules/fleet/src/external_access.rs`: `decide_revocation` `:138`, `set_enabled` `:443`, `set_policy` `:496`, `audit` `:743`, `principals` `:778`, `set_principal` `:844` |
 | Ending external sessions | `crates/modules/fleet/src/hub.rs`: a person's `:2493`, a device's `:2506`, an org's `:2512`. From another pod, `ctrl.rs`: `:122`, `:142`, `:156` |
-| The two collections | `crates/remote_control/src/models.rs:5188`, `:5263`; indexes `crates/modules/fleet/src/lib.rs:886`, `:899` |
+| The two collections | `crates/remote_control/src/models.rs:5188`, `:5263`; indexes `crates/modules/fleet/src/lib.rs:892`, `:905` |
 | The device's half | `agents/roomlerd/src/extauth.rs`, `agents/roomlerd/src/external_logins.rs` |
 | The page | `ui/src/views/remote/ConnectView.vue`, `ui/src/composables/useExternalLogin.ts` |
 | The audit page | `ui/src/components/admin/ExternalAuditSection.vue`, `ExternalPeopleCard.vue`, `ui/src/utils/externalAudit.ts` |

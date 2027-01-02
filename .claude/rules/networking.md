@@ -47,12 +47,14 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 #### Overlay address leases (`docs/overlay-communication.md` §1)
 
-- **The release order is load-bearing:** read peers while live → CAS-tombstone → pool the host → fan `netmap_delta{removes}`.
+- **The release order is load-bearing:** CAS-tombstone → pool the host → hand the node in as gone (`teller::gone`), which tells the devices.
   - Winning the CAS is the release token, so two concurrent removals can't pool one host twice. This order only ever leaks a host.
+- ⚠️ **A join that cannot read its owner's row after its write keeps the node only if it was this device's before** (`had_it`, #5580). "Always keep" leaves a removed device a live node: its removal may have looked for one before the join wrote it.
 - ⚠️ **Pooling before the tombstone** would hand the address out while the old row still held it, and the unique index would lock that joiner out permanently.
 - ⚠️ Rows are tombstoned, not deleted, and lookups are live-scoped ⇒ **removal is final**: a re-enrolled machine gets a fresh lease, never the revived tombstone.
   - Its agent row comes back as a new device (#3627). Before the row is live, `agent_revived` releases a lease the removal left, through `release_overlay_node` (the same order), and takes the device out of the tunnel policies. Evict = "force a new lease", not a ban.
 - ⚠️ Client-side teardown is keyed by pubkey, never by IP.
+- **Every message about other devices is made in `crates/modules/network/src/teller/pass.rs`**, from one reading of the network (#5564). A handler writes its change first, then hands in *who* changed (`teller::said`, `changed`, `gone`, `everything`), never a row. A netmap or a delta made anywhere else has no place in the order of the others; a test refuses it.
 
 #### The route guard's pass (`docs/overlay-communication.md` §8, "On Windows nothing waits for a wave")
 
@@ -235,6 +237,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 - **[LOW]** [2026-08-03] Overlay ACL is feature-complete but not field-proven under `enforce`.
   - ⚠️ **`ingress_rules` is `Option`; never collapse `None` and `Some([])`.** `None` = no ACL compiled (fall back to the coarse scope). `Some([])` = deny.
+  - ⚠️ **A rule that cannot be read grants nothing, and takes nothing else with it** (`AccessRules`, #5564). It is never an error for the network, and an org left with no readable rule is never one without rules: `acl_mode` decides that, not their number. Both places that read the rules go through it.
   - Rules ship ONLY under `enforce`, so `warn` can never cause a node to drop. Flip a tenant to `warn` first and read `rx_denied` before cutting over.
 
 #### Tunnel CLI `self-update`
