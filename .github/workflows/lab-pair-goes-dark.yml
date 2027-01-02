@@ -1,6 +1,6 @@
-# Throwaway: the mend for a direct path that goes dark right behind its handshake. Its cells, every
-# cell of the overlay, CI's own lint lines, the mend with the public changes that stand before it, and then the mend without each of
-# its conditions. No secret, no cache, no artifact, nothing signed, no Mac. Not for master.
+# Throwaway (#5648): two real daemons a pair, and a router between them whose path goes dark, or passes handshakes only.
+# The published 0.4.276 against the same code with the mend. Bars in lab/pair-goes-dark/two/bars.txt. Not for master.
+# No Mac, nothing signed, nothing published.
 name: lab pair goes dark
 on:
   push:
@@ -11,41 +11,41 @@ concurrency:
   group: lab-pair-goes-dark
   cancel-in-progress: true
 env:
+  GH_TOKEN: ${{ github.token }}
   CARGO_TERM_COLOR: never
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  RUST_MIN_STACK: "8388608"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 jobs:
-  cells:
-    runs-on: ubuntu-latest
-    timeout-minutes: 150
+  pairs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
     steps:
       - uses: actions/checkout@v4
-        with: { persist-credentials: false, fetch-depth: 1 }
+        with: { persist-credentials: false }
       - uses: dtolnay/rust-toolchain@1.95.0
-        with: { components: "rustfmt, clippy" }
-      - name: the cells, and every cell of the overlay
-        id: cells
-        run: python3 -I lab/pair-goes-dark/run.py cells
-      - name: format, and CI's lint lines for the overlay
-        if: ${{ !cancelled() }}
+      - name: the published program
         run: |
-          cargo fmt --all -- --check
-          cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets --locked -- -D warnings
-          cargo clippy -p roomler-ai-tunnel-core --features overlay-l3 --locked -- -D warnings
-          cargo clippy -p roomler-ai-tunnel-core --locked -- -D warnings
-      - name: with the changes that stand before it
-        if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
-        run: python3 -I lab/pair-goes-dark/run.py merge 6af65fc80f471873dfb0aac44ff138e89ef8403a
-      - name: without the conditions that changed since the last run
-        if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
-        run: python3 -I lab/pair-goes-dark/run.py faults changed
-      - name: the daemon's lint line for the overlay
-        if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
+          set -euo pipefail
+          f=roomlerd-0.4.276-x86_64-unknown-linux-gnu.deb; cd lab/pair-goes-dark/two
+          gh release download agent-v0.4.276 -R "$GITHUB_REPOSITORY" -p "$f" -p "$f.sha256"
+          [ "$(cut -c1-64 "$f.sha256" | tr A-F a-f)" = "$(sha256sum "$f" | cut -c1-64)" ]
+          mv "$f" old.deb; dpkg-deb --fsys-tarfile old.deb | tar -xO ./usr/bin/roomlerd > "$GITHUB_WORKSPACE/old.bin"; ls -l old.deb "$GITHUB_WORKSPACE/old.bin"
+      - name: the mend's program
         run: |
-          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends pkg-config libvpx-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev cmake libclang-dev libasound2-dev
-          CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo clippy -p roomlerd --features overlay-l3 --locked -- -D warnings
-      - name: the lint line of the overlay for Windows, from here
-        if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
-        run: |
-          sudo apt-get install -qy --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 > /dev/null; rustup target add x86_64-pc-windows-gnu
-          cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings
+          set -euo pipefail
+          git apply lab/pair-goes-dark/mend.patch; git diff --stat
+          sudo apt-get update -q; sudo apt-get install -qy --no-install-recommends pkg-config libvpx-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev cmake libclang-dev libasound2-dev > /dev/null
+          cargo build --release -p roomlerd --features overlay-l3,overlay-netstack --locked
+          cp target/release/roomlerd new.bin; cp new.bin lab/pair-goes-dark/two/roomlerd-new
+      - name: the pairs
+        run: bash lab/pair-goes-dark/two/rig.sh 2>&1 | python3 -u lab/pair-goes-dark/two/mask.py
+      - name: each pair against its bar
+        if: always()
+        run: python3 -I lab/pair-goes-dark/two/judge.py out | tee out/verdict.txt; exit "${PIPESTATUS[0]}"
+      - name: no address leaves
+        if: always()
+        run: sudo chown -R "$USER" out; python3 lab/pair-goes-dark/two/mask.py --dir out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pairs, path: out, retention-days: 7 }

@@ -1,0 +1,31 @@
+BARS, written 2027-01-02 before any reading. Two real daemons a world, each in a network namespace of its own,
+a third one between them as the router, the server in that one. Both ends send the other one packet each 200 ms, over the mesh.
+A SPELL: at least 5 s in which no packet of one end's arrived at the other. Counted from the packets, not from the log.
+
+The path "by time": the router passes a handshake, and from N s behind its answer it drops all UDP between the two,
+  until none has come for 20 s. N = 1 (the issue's row), N = 4, and N = 8. From minute 24 on it drops nothing.
+The path "by kind": the router passes handshakes, and drops each data packet between the two. All the time.
+
+world    programs            path         what has to come out
+t1-old   0.4.276, published  time, N=1    RED:   3 or more spells in the first 10 minutes from the first move
+t4-old   0.4.276, published  time, N=4    RED:   the same
+t1-off   the mend's, switch  time, N=1    RED:   the same. The program is the mend's, with ROOMLERD_OVERLAY_DATA_PROOF=0:
+         off                                     what makes the difference is the mend, and not how it was built
+t1-new   the mend's          time, N=1    GREEN: 1 spell until minute 24, the first move's. Beside it no gap of 1 s or more: /derp answers.
+                                                 A dial that was asked twice and not answered, in the log, at least once
+                                          then, the drop taken away: on the direct path within 17 minutes (900 s, a walk, 15 s),
+                                                 that move with "asks_twice=true" and "lost_data_before=true", 5 packets or fewer
+                                                 lost at it each way, no spell, and "its losses are forgotten" within 4 minutes more
+t4-new   the mend's          time, N=4    GREEN: the same
+k-old    0.4.276, published  kind         RED:   the wait does not grow: behind a wait of 14 to 20 minutes comes one of 14 to 20 minutes
+k-new    the mend's          kind         GREEN: at each end that dials, the wait behind one of 14 to 20 minutes is 29 minutes or longer,
+                                                 or is still going on at the end, 28 minutes or more after that dial
+h-new    the mend's          drops nothing GREEN: direct within 3 minutes, no spell, no gap of 1 s. Else the whole run is VOID
+t8-new   the mend's          time, N=8    no bar. The sweep notes a packet up to 5 s late, and 10 s is the limit, so such a path can take the pair
+                                                 more than once before it is remembered. How often: written down. 1 to 4 is what the code says
+mix      0.4.276 and mend    time, N=1    no bar. What a pair of an old and a new end has: written down
+
+VOID, not red and not green: an end runs another program than it should, or started again; no packet arrived within 4 minutes;
+  no direct move within 5 minutes; the router never went dark (time) or dropped nothing (kind); the server started again;
+  an end that did not send for 1 s (the runner stood still) inside a spell that is counted.
+Written down without a bar: the length of each spell; the packets lost at each move; how long a dial took.
