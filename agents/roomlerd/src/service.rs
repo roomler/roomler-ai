@@ -2647,6 +2647,36 @@ mod macos {
         Ok(folder)
     }
 
+    /// #3834 — `service uninstall` as root in another account's home would say
+    /// that the login item is gone, and it would still be there: launchd holds
+    /// it for that person, not for root. So it changes nothing and says so.
+    /// With no login item there, nothing is refused.
+    pub fn refuse_anothers_login_item() -> Result<()> {
+        match plist_path() {
+            Ok(plist) => anothers_login_item(&plist),
+            // A home that cannot be found is the command's own error to say.
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// [`refuse_anothers_login_item`] for a login item at `plist`.
+    pub fn anothers_login_item(plist: &std::path::Path) -> Result<()> {
+        if !plist.exists() {
+            return Ok(());
+        }
+        if let Err(theirs) = roomler_node_core::others_home::refuse(plist, "") {
+            bail!(
+                "the login item is still there: {}. It belongs to {}, and this command runs as \
+                 root. Nothing was changed. {} turns it off with `roomlerd service uninstall`, \
+                 without sudo.",
+                plist.display(),
+                theirs.account,
+                theirs.account
+            );
+        }
+        Ok(())
+    }
+
     pub fn install() -> Result<()> {
         let plist = plist_path()?;
         if !plist.exists() {
@@ -2993,7 +3023,7 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::launch_agents_folder;
+pub use macos::{anothers_login_item, launch_agents_folder, refuse_anothers_login_item};
 
 /// FR-150 P1a (#3507) — the answer to a plain `service status`: the
 /// `Auto-start:` line, then the note of [`unreplaceable_task_note`] when there
