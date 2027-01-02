@@ -357,6 +357,7 @@ message names the consequence and why a fresh carve WARNs
 | `overlay.blocks_enabled` | `ROOMLER__OVERLAY__BLOCKS_ENABLED` | `true` (FR-47; `false` = kill switch) |
 | `overlay.block_prefix` | `ROOMLER__OVERLAY__BLOCK_PREFIX` | `22` (1022 devices; 4032 tenants fit) |
 | `overlay.block_version_floor` | `ROOMLER__OVERLAY__BLOCK_VERSION_FLOOR` | `0.3.0-rc.301` |
+| `overlay.announce` | `ROOMLER__OVERLAY__ANNOUNCE` | `true` (#5600: the other pods hear who joined, left or changed; `false` = kill switch) |
 | `overlay.multi_block_enabled` | `ROOMLER__OVERLAY__MULTI_BLOCK_ENABLED` | `false` (FR-47 P5c growth; **a one-way door** — see below) |
 
 #### A join that cannot be given an address (FR-47 P2)

@@ -19,18 +19,28 @@ use crate::Hub;
 /// consent delivery and admin kicks location-transparent: the HTTP
 /// request can land on any pod. The publisher already applied locally —
 /// the self-echo guard in the forwarder skips its own envelope.
-pub async fn publish_rc_ctrl(state: &Core, evt: &str, mut fields: serde_json::Value) {
+pub async fn publish_rc_ctrl(state: &Core, evt: &str, fields: serde_json::Value) {
+    if let Err(e) = try_publish_rc_ctrl(state, evt, fields).await {
+        debug!(%evt, %e, "rc ctrl publish failed (cross-pod delivery degraded)");
+    }
+}
+
+/// [`publish_rc_ctrl`], for a caller that tries again what Redis did not take.
+/// Without a Redis there is no other pod, and nothing to do.
+pub async fn try_publish_rc_ctrl(
+    state: &Core,
+    evt: &str,
+    mut fields: serde_json::Value,
+) -> Result<(), impl std::fmt::Display + Send> {
     let Some(redis) = &state.redis_pubsub else {
-        return;
+        return Ok(());
     };
     if let Some(obj) = fields.as_object_mut() {
         obj.insert("class".into(), serde_json::json!("rc"));
         obj.insert("evt".into(), serde_json::json!(evt));
     }
     let env = serde_json::json!({ "origin": redis.instance_id(), "ctrl": fields });
-    if let Err(e) = redis.publish(&env.to_string()).await {
-        debug!(%evt, %e, "rc ctrl publish failed (cross-pod delivery degraded)");
-    }
+    redis.publish(&env.to_string()).await
 }
 
 /// C-2 — apply a received rc control event to THIS pod's hub. Idempotent:
