@@ -10,6 +10,7 @@
 //! every unit test and fails here.
 
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
+use crate::overlay_reading_tests::on_a_counted_database;
 use bson::{doc, oid::ObjectId};
 use roomler_ai_db::models::role::permissions::{DEFAULT_ADMIN, EXEC_DEVICE};
 use roomler_ai_mod_network::overlay::{PolicyLoad, load_acl, try_load_acl};
@@ -338,10 +339,11 @@ async fn approval_needs_manage_agents_and_exec_device_and_audits_both_arms() {
 /// spurious deny there would withhold a tenant's whole mesh on a Mongo blip);
 /// a relay grant must instead be REFUSED and audited when the rules cannot be
 /// read, which needs an error the caller can see. Both postures, side by side,
-/// on the same unreadable row.
+/// on a query that fails. (One rule that cannot be read is no such failure:
+/// `overlay_odd_rule_tests`.)
 #[tokio::test]
 async fn try_load_acl_fails_closed_where_load_acl_fails_open() {
-    let app = TestApp::spawn().await;
+    let (app, stall) = on_a_counted_database().await;
     let seeded = app.seed_tenant("relayacl").await;
     let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
 
@@ -362,34 +364,28 @@ async fn try_load_acl_fails_closed_where_load_acl_fails_open() {
     .await;
     assert_eq!(s, 200);
 
-    // ...then make them unreadable: a document that matches the live filter
-    // but cannot deserialise into an `OverlayPolicy`.
-    app.db
-        .collection::<bson::Document>("overlay_policies")
-        .insert_one(doc! {
-            "tenant_id": tid,
-            "name": "broken",
-            "enabled": true,
-            "sources": "not-an-array",
-            "via": [],
-            "destinations": [],
-            "created_at": bson::DateTime::now(),
-            "updated_at": bson::DateTime::now(),
-            "deleted_at": null,
-        })
-        .await
-        .unwrap();
+    // ...then have the read fail. The driver asks a second time before it
+    // gives up.
+    let fails = || {
+        for _ in 0..2 {
+            stall.lose_request_where("find", "overlay_policies", doc! { "tenant_id": tid });
+        }
+    };
 
     // The strict loader refuses to answer.
+    fails();
     assert!(
         try_load_acl(app.state.network(), tid, PolicyLoad::Always)
             .await
             .is_err(),
         "an unreadable policy set must be an error, not an empty ACL"
     );
+    assert!(stall.lost_all());
 
     // The netmap loader keeps its posture: OPEN, exactly as before.
+    fails();
     let ctx = load_acl(app.state.network(), tid).await;
+    assert!(stall.lost_all());
     assert_eq!(ctx.mode, OverlayAclMode::Off);
     assert!(ctx.policies.is_empty());
 }

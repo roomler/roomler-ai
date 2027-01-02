@@ -385,22 +385,26 @@ sequenceDiagram
 
 | `reason` | the server sends it when | `roomler status` says |
 |---|---|---|
-| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:578-581`](../crates/modules/network/src/overlay.rs#L578-L581)) | retrying will not help; an operator has to act |
-| `network_unavailable` | the tenant's network row cannot be read or created, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
-| `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
+| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`lease.rs:137-139`](../crates/modules/network/src/overlay/lease.rs#L137-L139)) | retrying will not help; an operator has to act |
+| `network_unavailable` | the tenant's network row is there and does not decode, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
+| `store_unavailable` | the database failed at one of the join's steps, or six writes of a fresh node were refused because others had its address or its name (#5580). The words name the step; what the database said is in the server's log only | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
 
 Only `store_unavailable` is retryable ([`signaling.rs:532`](../crates/remote_control/src/signaling.rs#L532)).
 An unknown reason takes the conservative arm. The device does not retry on its own in
 either case: its signalling loop reconnects on its own ladder, and a retry at the
-refusal would race it.
+refusal would race it. So a refused device joins again with its next control connection.
+
+Three ends send nothing, and are a WARN line in the server's log: a removed device (its
+goodbye says why), an archived org, and a WireGuard key that another live node has, which
+no reason above names.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
   ([`signaling.rs:3621-3627`](../crates/remote_control/src/signaling.rs#L3621-L3627)) goes only to a
   node whose join set `supports_join_refusal`
   ([`signaling.rs:1735`](../crates/remote_control/src/signaling.rs#L1735)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
-  ([`overlay.rs:313-330`](../crates/modules/network/src/overlay.rs#L313-L330)), is then the only
+  ([`overlay.rs:315-332`](../crates/modules/network/src/overlay.rs#L315-L332)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
   frame, so it needed no forward-compatible pre-roll.
 - **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and

@@ -27,6 +27,10 @@
 //!   [`Limits::retry_most`] apart. Nobody is told anything that was not read.
 //!   Who has left needs no reading, so that is said at once and waits for no
 //!   next try.
+//! - An access rule that is not in a form this server knows: it grants nothing,
+//!   and everything else is told. An alert names it as that begins, every
+//!   [`Limits::alert`] while it lasts, and as it is over. At that pace the
+//!   network is read again for it, since nobody hands in that it was repaired.
 //! - A pass that panics, or makes no step for [`Limits::still`]: it is ended,
 //!   its turn is taken from it ([`Turn`]), and the worker starts the next one.
 //!   The pass runs in a task of its own, so whatever holds it up does not hold
@@ -40,7 +44,9 @@
 //!
 //! **On two pods.** Each pod tells the sockets it has. What they share is the
 //! primary, and an event says that there is something to read
-//! ([`apply_ctrl`]).
+//! ([`apply_ctrl`]). Where events may have been missed, every network with
+//! devices here is read, once in [`Limits::missed`] at most
+//! ([`events_missed`]).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -52,7 +58,10 @@ use std::time::Duration;
 
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::models::{NodeRef, OverlayNode};
-use roomler_ai_services::dao::{base::DaoError, network_reads::Unread};
+use roomler_ai_services::dao::{
+    base::{DaoError, OddRow},
+    network_reads::Unread,
+};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -105,8 +114,12 @@ pub(crate) struct Limits {
     /// How long a caller waits for what it handed in, and from when on a change
     /// that waited is an alert.
     late: Duration,
-    /// Between two alerts about one network that say the same.
+    /// Between two alerts about one network that say the same, and between two
+    /// looks at an access rule that cannot be read.
     alert: Duration,
+    /// Between two times that every network is told everything
+    /// ([`Teller::tell_all`]).
+    missed: Duration,
     /// How many networks are read at the same time.
     readings: usize,
 }
@@ -125,6 +138,7 @@ impl Limits {
             retry_most: Duration::from_secs(30),
             late: Duration::from_secs(5),
             alert: Duration::from_secs(600),
+            missed: Duration::from_secs(10),
             readings: (half / CONNECTIONS_A_READING).max(1) as usize,
         }
     }
@@ -279,6 +293,8 @@ pub(crate) struct Job {
     behind: HashMap<ObjectId, Behind>,
     /// The network's devices at the last reading.
     devices: Arc<HashMap<ObjectId, NodeRef>>,
+    /// The access rules that it could not read.
+    odd_rules: HashSet<Option<ObjectId>>,
     /// The pass before this one did not tell.
     failing: bool,
     turn: Turn,
@@ -289,6 +305,8 @@ pub(crate) struct Job {
 pub(crate) struct Told {
     /// The network's devices in its reading.
     devices: HashMap<ObjectId, NodeRef>,
+    /// The access rules that it could not read.
+    odd_rules: Vec<OddRow>,
     /// Whose queue was full.
     behind: HashMap<ObjectId, Behind>,
     /// Devices with a socket on this pod.
@@ -365,6 +383,44 @@ struct Desk {
     not_told: Option<Instant>,
     /// The last alert that it was told late.
     told_late: Option<Instant>,
+    /// The access rules that the last reading could not read, each with the last
+    /// alert about it; none was made while nobody was here.
+    odd_rules: HashMap<Option<ObjectId>, Option<Instant>>,
+}
+
+impl Desk {
+    /// Note the access rules that a reading could not read. The ones an alert is
+    /// due for, and the ones an alert was made for that are over.
+    fn note_odd_rules(
+        &mut self,
+        odd: &[OddRow],
+        every: Duration,
+    ) -> (Vec<OddRow>, Vec<Option<ObjectId>>) {
+        let mut over = Vec::new();
+        self.odd_rules.retain(|row, said| {
+            let stays = odd.iter().any(|rule| rule.row == *row);
+            if !stays && said.is_some() {
+                over.push(*row);
+            }
+            stays
+        });
+        let mut due = Vec::new();
+        for rule in odd {
+            let said = self.odd_rules.entry(rule.row).or_default();
+            if self.here > 0 && is_due(said, every) {
+                due.push(rule.clone());
+            }
+        }
+        (due, over)
+    }
+
+    /// When to read the network again for an access rule that could not be read,
+    /// while somebody is here. Not before a reading that failed is due again.
+    fn next_look(&self, every: Duration) -> Option<Instant> {
+        let said = self.odd_rules.values().flatten().min()?;
+        let again = self.again.filter(|_| self.failures > 0);
+        (self.here > 0).then(|| again.map_or(*said + every, |again| again.max(*said + every)))
+    }
 }
 
 /// Whether an alert is due after the one at `last`, and note it if so.
@@ -384,8 +440,18 @@ enum Next {
     At(Instant, Arc<Notify>),
 }
 
+/// Events that may have been missed, for all networks together.
+#[derive(Default)]
+struct Missed {
+    /// When every network was told everything for it the last time.
+    told: Option<Instant>,
+    /// It is due once more, as soon as [`Limits::missed`] is over.
+    due: bool,
+}
+
 struct Inner {
     desks: Mutex<HashMap<Net, Desk>>,
+    missed: Mutex<Missed>,
     readings: Arc<Semaphore>,
     limits: Limits,
 }
@@ -403,6 +469,7 @@ impl Teller {
     fn with(limits: Limits) -> Self {
         Self(Arc::new(Inner {
             desks: Mutex::default(),
+            missed: Mutex::default(),
             readings: Arc::new(Semaphore::new(limits.readings)),
             limits,
         }))
@@ -438,7 +505,11 @@ impl Teller {
     /// too. Whether it was told; it will be, whatever the answer.
     async fn settled<W: Work>(&self, work: &W, net: Net) -> bool {
         let (caller, told) = oneshot::channel();
-        self.at_the_desk(work, net, |desk| desk.callers.push(caller));
+        self.at_the_desk(work, net, |desk| {
+            desk.callers.push(caller);
+            // The worker may wait for a later pass with nothing left to tell.
+            desk.came.notify_one();
+        });
         let told = timeout(self.0.limits.late, told).await;
         matches!(told, Ok(Ok(())))
     }
@@ -485,9 +556,14 @@ impl Teller {
         if !desk.behind.is_empty() {
             return Next::At(desk.again.unwrap_or(now), desk.came.clone());
         }
+        if let Some(look) = desk.next_look(self.0.limits.alert) {
+            return Next::At(look, desk.came.clone());
+        }
         desk.busy = false;
-        // Nobody here to tell anything: the next join starts over.
-        if desk.here == 0 {
+        // Nobody here to tell anything: the next join starts over. An access rule
+        // that cannot be read stays noted, so that a device that comes and goes
+        // does not repeat its alert.
+        if desk.here == 0 && desk.odd_rules.is_empty() {
             desks.remove(&net);
         }
         Next::Leave
@@ -503,6 +579,7 @@ impl Teller {
                 news: std::mem::take(&mut desk.news),
                 behind: std::mem::take(&mut desk.behind),
                 devices: desk.devices.clone(),
+                odd_rules: desk.odd_rules.keys().copied().collect(),
                 failing: desk.failures > 0,
                 turn: Turn::default(),
             }),
@@ -513,7 +590,7 @@ impl Teller {
 
     fn told(&self, net: Net, taken: Taken, mut told: Told) {
         let waited = taken.since.map(|at| at.elapsed()).unwrap_or_default();
-        let (again, late) = {
+        let (again, late, (odd, over)) = {
             let mut desks = self.desks();
             let desk = desks.entry(net).or_default();
             desk.devices = Arc::new(std::mem::take(&mut told.devices));
@@ -532,6 +609,7 @@ impl Teller {
             (
                 again,
                 late && is_due(&mut desk.told_late, self.0.limits.alert),
+                desk.note_odd_rules(&told.odd_rules, self.0.limits.alert),
             )
         };
         let Job { news, behind, .. } = &*taken.job;
@@ -549,9 +627,27 @@ impl Teller {
             sent = told.sent,
             not_here = told.not_here,
             queue_full = told.queue_full,
+            odd_rules = told.odd_rules.len(),
             waited_ms = waited.as_millis() as u64,
             "overlay: delta fanned out"
         );
+        for rule in odd {
+            error!(
+                network = %net.network_id,
+                row = rule.row.map(tracing::field::display),
+                why = %rule.why,
+                alert = "overlay_rule_skipped",
+                "overlay: an access rule is not in a form this server knows; it grants nothing, and the other rules stand"
+            );
+        }
+        for row in over {
+            info!(
+                network = %net.network_id,
+                row = row.map(tracing::field::display),
+                alert = "overlay_rule_skip_ended",
+                "overlay: an access rule is skipped no more: it can be read again, or it is gone, or the rules are off"
+            );
+        }
         if again {
             info!(
                 network = %net.network_id,
@@ -621,7 +717,44 @@ impl Teller {
 
     /// Tell every network on this pod everything: an event about any of them
     /// may have been missed.
+    ///
+    /// Each time costs a reading of every network here and a message to every
+    /// device, and who misses events once is likely to miss more at once. So it
+    /// is done at most every [`Limits::missed`], for all networks together. What
+    /// is missed before that is over is read at its end, never left out.
     pub(crate) fn tell_all<W: Work>(&self, work: &W) {
+        let wait = {
+            let mut missed = held(&self.0.missed);
+            if missed.due {
+                // The reading that is due begins after now.
+                return;
+            }
+            let since = missed.told.map(|at| at.elapsed());
+            let wait = since.map_or(Duration::ZERO, |s| self.0.limits.missed.saturating_sub(s));
+            if wait.is_zero() {
+                missed.told = Some(Instant::now());
+            } else {
+                missed.due = true;
+            }
+            wait
+        };
+        if wait.is_zero() {
+            return self.tell_all_now(work);
+        }
+        let (teller, work) = (self.clone(), work.clone());
+        tokio::spawn(async move {
+            sleep(wait).await;
+            // Before the networks are handed in: what is missed from here on may
+            // not be in their readings, and is due once more.
+            *held(&teller.0.missed) = Missed {
+                told: Some(Instant::now()),
+                due: false,
+            };
+            teller.tell_all_now(&work);
+        });
+    }
+
+    fn tell_all_now<W: Work>(&self, work: &W) {
         let nets: Vec<Net> = self.desks().keys().copied().collect();
         for net in nets {
             self.hand_in(work, net, News::all);
@@ -893,7 +1026,7 @@ pub fn apply_ctrl(state: &NetworkState, ctrl: &serde_json::Value) {
 }
 
 /// Events of the other pods may have been missed: read every network that has
-/// devices here.
+/// devices here, now or within a few seconds ([`Teller::tell_all`]).
 pub fn events_missed(state: &NetworkState) {
     state.teller.tell_all(state);
 }

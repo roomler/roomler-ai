@@ -117,13 +117,34 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   writes take `deleted_at: null` in their filter, the predicate of the lookup
   and of the release's compare-and-swap, so a node released since the lookup
   is answered `None`, nothing is written, and the join takes a fresh lease as
-  below (`OverlayNodeDao::rehydrate`,
-  `crates/services/src/dao/overlay_node.rs:293`, #4674).
+  below. The filter also names the device that the lookup found the node to be
+  of, since an agent and a tunnel client of one machine have one node between
+  them (`OverlayNodeDao::rehydrate`,
+  `crates/services/src/dao/overlay_node.rs:328`, #4674).
 - **no live node** → `allocate_host` pops the head of `free_hosts` (FIFO, so an
   address gets the longest possible cool-down before reuse) and falls back to
   bumping `next_host` when the pool is empty. Both branches are single atomic
   `find_one_and_update`s, so concurrent joiners can never be handed the same
-  number.
+  number. The node gets a name of its own beside it (below).
+
+**A first join ends with a name of its own too (#5580).** Several copies of one
+machine image join at the same moment and are all told the same free name. The
+unique indexes of `overlay_nodes` decide, and the one that refused the write says
+what the next try takes anew (`Taken::read`,
+`crates/services/src/dao/overlay_node.rs:30`; the tries are `lease::take`,
+`crates/modules/network/src/overlay/lease.rs:36`):
+
+| Refused by the index of | The next try |
+|---|---|
+| the name | keeps the address and takes the name with the device's own ordinal in the network: `pc-37`, then `pc-n37`, then that with the time. No reading of the names comes first: the index is what decides |
+| the address (a poisoned pool) | keeps the name and allocates another address |
+| the machine | none: another join of this device wrote its node, and the join goes back to the lookup, on the primary |
+| one it does not know | takes both anew |
+
+After six writes the join ends, and the device is told (`store_unavailable`,
+[`multi-org.md`](multi-org.md#a-join-that-cannot-be-given-an-address-fr-47-p2)).
+An address that a join ends without having used is not put back into the pool: a
+write whose answer was lost may have gone through, and then a live node has it.
 
 The IPv6 address is **derived**, never allocated: `derive_overlay_v6` embeds the
 v4 in the low 32 bits of the pinned ULA `fd72:6f6f:6d6c::/96`. There is one
@@ -167,17 +188,25 @@ as the record of who held them — which matters precisely because addresses now
 recycle. The three unique indexes on `overlay_nodes` are scoped to live rows, so
 a tombstone holds neither its address nor its MagicDNS name.
 
-**A removal and a join agree in any order (#4674).** Three properties hold
+**A removal and a join agree in any order (#4674).** Four properties hold
 together:
 
 - **A join checks its owner again after its write.** Once it has written its
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3232`,
-  called at `:658`). A removed or missing owner row, one that cannot be read,
-  or an archived org releases the node through the one writer above, and the
-  join sends nothing else. An org that cannot be read admits, as at the start.
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3859`,
+  called at `:655`). A removed or missing owner row or an archived org
+  releases the node through the one writer above, and the join sends nothing.
+  An org that cannot be read admits, as at the start.
+- **An owner row that cannot be read ends the join, and the device keeps the
+  node it had (#5580).** The device is told that its join failed, and nothing
+  else is sent. A node that was this device's before the join stays: the join
+  gave it nothing, so the device's removal finds the node as it would have
+  without the join. A node that the join itself gave the device, a fresh one or
+  the one of the machine's other device, is released: the device's removal may
+  have looked for its node before that write, and nothing would look for it
+  again.
 - **A device's removal releases the machine's node again after its row.**
   `remove_agent_device` runs the holders (`agent_removed`, network's release),
   deletes the row, tells the holders once more (`agent_row_removed`,
@@ -185,7 +214,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:1886`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:1861`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -193,7 +222,8 @@ together:
   `crates/modules/network/src/hooks.rs:359`). Both read the nodes they release
   on the primary, so for those two the join's check and their one release are
   enough.
-- **The rehydrate updates a node only while that node is live** (above).
+- **The rehydrate updates a node only while that node is live**, and only while
+  it is of the device that the lookup found it to be of (above).
 
 Two consequences worth knowing:
 
@@ -291,11 +321,37 @@ handler writes its change to the database and then hands in which node it was; t
 the network and sends each node that has its socket on this pod one message from that reading.
 What comes in within 100 ms goes out together.
 
+A message says of each other device whether it is there. One that has its socket on this pod is,
+and so is one that has just said something, unless its row says that it has left. Of every other
+one the last heartbeat decides. So a time in which no heartbeat could be written does not make a
+connected device look away.
+
+Where events of the other pod may have been missed, every network with devices here is read and
+told. That is done once in ten seconds at most, for all networks together, and what is missed in
+between is read as they end.
+
 A pass writes one line, `overlay: delta fanned out` with `pass="network"`: what was new, how many
 nodes got a message (`sent`, of them `lists` full lists), how many have no socket here
 (`not_here`), and how long the oldest change waited (`waited_ms`). A pass that could not tell is
 made again. The alerts `overlay_not_told`, `overlay_told_again` and `overlay_told_late` belong to
 it: [deployment.md](deployment.md#reading-the-servers-alerts).
+
+**A row of the database that this server cannot read** (a newer server may have written it) costs
+no more than it has to:
+
+| The row | What happens |
+|---|---|
+| the network's own, or a node's | nobody is told anything until it can be read again. A list without the node would say that the device has gone |
+| an access rule's | it grants nothing. The other rules stand, joins and messages go on, and `overlay_rule_skipped` names the row |
+| the one behind a node (its agent, its owner's membership) | that one device matches only the rules for every device |
+
+An access rule only ever grants, so one rule less never opens anything. Whether the rules bind is
+the network's `acl_mode`, never how many there are: where they bind and the only rule cannot be
+read, nobody sees anybody. Both places that read the rules treat such a row the same way, the
+reading of the network and the one for a relay (`AccessRules`,
+`crates/services/src/dao/overlay_policy.rs`). Nobody tells the server that the row was repaired.
+It is seen with the next reading, which comes after 10 minutes at the latest, and then every device
+is told what it may see.
 
 ---
 
@@ -1446,7 +1502,7 @@ them when the rule is compiled
 One reading of the network has the roles of all its owners (`NetworkReads::roles_held`,
 `crates/services/src/dao/network_reads.rs`), and the netmaps, the deltas and the DERP allow
 table are made from it. An org-relay decision and a relay request read the org's role ids for
-their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2508`). In both, a role
+their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2504`). In both, a role
 the org has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are

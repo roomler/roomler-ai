@@ -66,10 +66,16 @@ struct Change<'a> {
     /// reading, or in the last one and not in this. So whatever a pod missed is
     /// said with its next reading, for whichever reason that comes.
     gone: HashMap<ObjectId, Option<NodeRef>>,
+    /// The nodes whose device has its socket on this pod.
+    connected: HashSet<ObjectId>,
+    /// The access rules that cannot be read are others than at the last reading,
+    /// so what any device may see can have changed. Nobody hands that in: such a
+    /// row comes with another version of the server or is repaired by hand.
+    rules_turned: bool,
 }
 
 impl<'a> Change<'a> {
-    fn of(view: &'a NetworkView, job: &'a Job) -> Self {
+    fn of(view: &'a NetworkView, job: &'a Job, connected: HashSet<ObjectId>) -> Self {
         let news = &job.news;
         let here: HashMap<ObjectId, &OverlayNode> = view
             .nodes()
@@ -90,18 +96,28 @@ impl<'a> Change<'a> {
                 .get_or_insert_with(|| node_ref.clone());
         }
         let changed = news.changed.iter().filter_map(|id| here.get(id).copied());
+        let odd_rules: HashSet<_> = view.odd_rules().iter().map(|rule| rule.row).collect();
         Self {
             view,
             news,
             changed: changed.collect(),
             gone,
+            connected,
+            rules_turned: odd_rules != job.odd_rules,
         }
     }
 
-    /// Whether `node` is there now. One that has just said something is,
-    /// whatever its last heartbeat says, unless it has left since.
+    /// Whether `node` is there now. One that has its socket on this pod is, and
+    /// so is one that has just said something, whatever its last heartbeat says,
+    /// unless it has left since.
+    ///
+    /// The heartbeat is a write. While the database takes none, those of every
+    /// device grow old together, and one that is fresh again is no news: who was
+    /// told meanwhile that a connected device is away would go on not dialing it.
+    /// A socket that brings nothing is ended before a heartbeat counts as old.
     fn is_there(&self, node: &OverlayNode) -> bool {
-        if node.id.is_some_and(|id| self.news.spoke.contains(&id)) {
+        let heard = |id| self.connected.contains(&id) || self.news.spoke.contains(&id);
+        if node.id.is_some_and(heard) {
             matches!(node.status, AgentStatus::Online)
         } else {
             self.view.is_there(node)
@@ -160,7 +176,7 @@ impl<'a> Change<'a> {
         let mut removes: Vec<ObjectId> = self.gone.keys().chain(missed).copied().collect();
         let mut upserts = Vec::new();
 
-        let all = self.news.everything || behind.is_some();
+        let all = self.news.everything || self.rules_turned || behind.is_some();
         // D0 (overlay v3): the device changed itself. The verdict of each of its
         // edges may have changed with it, on its own side as well, and an end
         // that keeps an older verdict can wedge the pair without either end
@@ -253,7 +269,8 @@ impl Work for NetworkState {
     }
 
     async fn tell(&self, view: NetworkView, job: &Job) -> Told {
-        let change = Change::of(&view, job);
+        let connected = view.nodes().iter().filter(|n| is_here(self, &n.node_ref));
+        let change = Change::of(&view, job, connected.filter_map(|n| n.id).collect());
         let verdict = |to: &OverlayNode, about: &OverlayNode| server_relay_verdict(self, to, about);
         let epoch = epoch();
         let mut told = Told {
@@ -262,6 +279,7 @@ impl Work for NetworkState {
                 .iter()
                 .filter_map(|node| Some((node.id?, node.node_ref.clone())))
                 .collect(),
+            odd_rules: view.odd_rules().to_vec(),
             ..Told::default()
         };
 
@@ -272,7 +290,7 @@ impl Work for NetworkState {
         // carries a pair for longer than its ends are told of each other. The
         // other order would do the one late and the other too long.
         let has_table = self.derp_acl.contains_key(&job.net.network_id);
-        if job.news.rules || !change.gone.is_empty() || !has_table {
+        if job.news.rules || change.rules_turned || !change.gone.is_empty() || !has_table {
             let publish = || derp_acl::publish(self, job.net.tenant_id, job.net.network_id, &view);
             job.turn.push(publish);
         }

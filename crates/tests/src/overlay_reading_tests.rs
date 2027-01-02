@@ -20,10 +20,10 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-type Ws =
+pub(crate) type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn on_a_counted_database() -> (TestApp, MongoStall) {
+pub(crate) async fn on_a_counted_database() -> (TestApp, MongoStall) {
     let mut stall = None;
     let app = TestApp::spawn_with_settings(|s| {
         let forwarder = MongoStall::start(&s.database.url);
@@ -56,7 +56,7 @@ async fn send(ws: &mut Ws, message: Value) {
         .expect("send");
 }
 
-async fn join(ws: &mut Ws, seed: u8) {
+pub(crate) async fn join(ws: &mut Ws, seed: u8) {
     let join = json!({
         "t": "rc:overlay.join", "wg_public_key": B64.encode([seed; 32]), "mtu": 1280,
         "endpoints": [format!("192.0.2.{seed}:51820")],
@@ -66,7 +66,7 @@ async fn join(ws: &mut Ws, seed: u8) {
     send(ws, join).await;
 }
 
-async fn says_an_address(ws: &mut Ws, address: &str) {
+pub(crate) async fn says_an_address(ws: &mut Ws, address: &str) {
     send(
         ws,
         json!({ "t": "rc:overlay.srflx", "candidates": [address] }),
@@ -75,7 +75,7 @@ async fn says_an_address(ws: &mut Ws, address: &str) {
 }
 
 /// What the socket brings about the network until it is quiet for a second.
-async fn brings(ws: &mut Ws) -> Vec<Value> {
+pub(crate) async fn brings(ws: &mut Ws) -> Vec<Value> {
     let mut about = Vec::new();
     while let Ok(Some(Ok(message))) = timeout(Duration::from_secs(1), ws.next()).await {
         let Message::Text(text) = message else {
@@ -338,7 +338,6 @@ async fn a_row_that_everything_depends_on_is_named_and_waited_for() {
     for (name, field) in [
         ("overlay_networks", "acl_mode"),
         ("overlay_nodes", "overlay_ip"),
-        ("overlay_policies", "sources"),
     ] {
         let whole = row(name).await;
         let mut odd = whole.clone();
@@ -357,12 +356,16 @@ async fn a_row_that_everything_depends_on_is_named_and_waited_for() {
         assert!(read.is_ok(), "{name}: {:?}", read.err());
     }
 
+    // The row of a third device, which is not here.
+    let away = offline_nodes(&app, &org, "reading-odd", 0..1).await;
+    let away = doc! { "_id": away[0].id.unwrap() };
+    let nodes = app.db.collection::<Document>("overlay_nodes");
+    let whole = nodes.find_one(away).await.unwrap().expect("its row");
     let logged = Logged::default();
     let _log = logged.install_debug();
-    let whole = row("overlay_policies").await;
     let mut odd = whole.clone();
-    odd.insert("sources", 7);
-    set("overlay_policies", &whole, odd).await;
+    odd.insert("overlay_ip", 7);
+    set("overlay_nodes", &whole, odd).await;
     says_an_address(b, "198.51.100.6:41641").await;
     let told = brings(a).await;
     assert!(told.is_empty(), "{told:?}");
@@ -375,7 +378,7 @@ async fn a_row_that_everything_depends_on_is_named_and_waited_for() {
     let id = whole.get_object_id("_id").unwrap().to_hex();
     assert_eq!(not_told.len(), 1, "{not_told:?}");
     assert!(
-        not_told[0].contains("overlay_policies") && not_told[0].contains(&id),
+        not_told[0].contains("overlay_nodes") && not_told[0].contains(&id),
         "{not_told:?}"
     );
 
@@ -387,7 +390,7 @@ async fn a_row_that_everything_depends_on_is_named_and_waited_for() {
     let answer = list.send().await.unwrap();
     assert_eq!(answer.status().as_u16(), 500);
     let body = answer.text().await.unwrap();
-    for detail in ["overlay_policies", &id, &why] {
+    for detail in ["overlay_nodes", &id, &why] {
         assert!(!body.contains(detail), "{detail} in {body}");
     }
     let text = logged.text();
@@ -397,7 +400,7 @@ async fn a_row_that_everything_depends_on_is_named_and_waited_for() {
         "the log has it"
     );
 
-    set("overlay_policies", &whole, whole.clone()).await;
+    set("overlay_nodes", &whole, whole.clone()).await;
     let mut told = Vec::new();
     for _ in 0..10 {
         told.append(&mut brings(a).await);
