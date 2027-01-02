@@ -2640,6 +2640,11 @@ mod tests {
                 "media_share.rs",
                 "mod notice_tests;",
             ),
+            (
+                "peer/encode_stage/m6_tests.rs",
+                "peer/encode_stage.rs",
+                "mod m6_tests;",
+            ),
         ];
         // The override, at whatever indent its impl stands.
         const OVERRIDE: &str = "fn paced_by_stage(&self) -> bool {";

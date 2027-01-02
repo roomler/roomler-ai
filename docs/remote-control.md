@@ -1111,9 +1111,22 @@ a session's capture on Windows opens with that
 | off, when a session's first capture opens | locked, or at its sign-in screen | turned on, once: `SetThreadExecutionState(ES_DISPLAY_REQUIRED)`, 13 to 66 ms in the lab. No input is made and nothing is unlocked |
 | on | locked, or at its sign-in screen | kept on while a session's capture runs: one `PowerRequestDisplayRequired` a process, which Windows drops itself when the process dies |
 | off | unlocked, or its lock cannot be read | neither. An unlocked computer is not woken and not held |
-| off, whatever the reason | any | no frame is taken or repeated. The viewer is told after 2 s (`rc:media-waiting`, `display_wake`), and the first live frame takes the notice away |
+| off, whatever the reason | any | no frame goes out. The viewer is told after 2 s (`rc:media-waiting`, `display_wake`), and the first live frame takes the notice away |
+| off, and the picture changes all the same | any | the frames go on: Windows' word is wrong there |
 | Windows does not say | any | as before #5632 |
 
+- **Windows' word is checked against the picture.** A host with no monitor or a
+  virtual display can say "off" and go on composing. So the capture behind a dark
+  display is looked at once a second, and no frame of it goes out. A picture that
+  changes between two looks (`session_idle::signatures`, 9216 points, the same
+  capture arm and size) proves the word wrong: the frames go on, one log line says
+  so, and no capture of the process believes that "off" again until Windows has
+  said something else. The old picture of a dark display never changes. The first
+  3 s prove nothing, and neither does a look that fails; its error stays in the
+  gate, so a dark display starts no reopens.
+- **Every pump tells.** The track pump, both data-channel pumps and the encode
+  stage's shell (`peer/encode_stage.rs`, `on_tick`), each with the viewers that
+  share its pipeline.
 - **Who wakes.** Only the SYSTEM worker, for a session's first capture. A capture
   that opens beside another, or within 15 s of the last one's end, is a second
   viewer or a reopen. An `exec`, an SSH session, a tunnel and a recording's own
@@ -1134,8 +1147,9 @@ a session's capture on Windows opens with that
 
 The lines that show it: `capture: the display was off and the computer locked, or
 at its sign-in screen; turned on for a viewer` (`on=true`), `power: a viewer is
-watching a locked computer`, and where it does not read as locked `it is not woken,
-and the viewer is told`.
+watching a locked computer`, where it does not read as locked `it is not woken,
+and the viewer is told`, and where the picture proved Windows wrong `Windows says
+that the display is off, but the picture changes`.
 The rules are tested in `capture::display::tests`, on every OS. No cell reaches the
 Windows calls.
 

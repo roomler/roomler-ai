@@ -18,6 +18,13 @@
 //! | off, whatever the reason | any | no frame; the viewer is told ([`WaitFor::DisplayWake`]) |
 //! | not known | any | nothing here: as before #5632 |
 //!
+//! - **The picture can prove Windows wrong.** A host with no monitor, a virtual
+//!   display or a driver that came back may say "off" and go on composing. So
+//!   the dark is looked at once a second ([`LOOK_EVERY`]), with no frame handed
+//!   out, and a picture that changes between two looks ends it: the frames go
+//!   on, and that "off" is not believed again, by any capture of the process,
+//!   until Windows has said something else ([`Words`]). The old picture of a
+//!   dark display never changes.
 //! - **Who.** Only an open of [`super::open_async`], which the session pumps
 //!   alone make, after the consent. A recording's own open, a smoke run, an
 //!   exec, an SSH session and a tunnel open nothing here. Only the SYSTEM
@@ -40,11 +47,13 @@
 //! `ROOMLERD_MEDIA_WAITING=0` nothing would tell the viewer, so the frames go
 //! on as before there; the wake and the hold stay.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use super::{CaptureArm, CaptureUnavailable, Frame, ScreenCapture, WaitFor, pointer};
+use crate::session_idle::{SurfaceKey, signatures};
 
 /// A capture that opens this soon after the last one ended is a reopen, or a
 /// viewer that came back: it wakes nothing. A pump's own reopen waits 10 s at
@@ -53,6 +62,14 @@ const REOPENED_WITHIN: Duration = Duration::from_secs(15);
 
 /// How often a dark display is looked at again. What a wake costs the viewer.
 const DARK_POLL: Duration = Duration::from_millis(50);
+
+/// How often the capture behind a dark display is asked whether it changes.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// The looks of a dark stretch's start prove nothing: they bring what the
+/// capture still held from before, and what Windows drew last as the display
+/// went off.
+const SETTLED_AFTER: Duration = Duration::from_secs(3);
 
 /// After the display is on again, how long the capture's first live frame is
 /// waited for before the pump may send its last picture again. By then a
@@ -166,20 +183,104 @@ impl<H> Keep<H> {
     }
 }
 
-/// Whether the display is turned on for a capture that opens.
-fn wakes(fresh: bool, screen: Screen, guarded: bool) -> bool {
-    fresh && screen == Screen::Off && guarded
+/// Whether the display is turned on for a capture that opens. `off`: Windows
+/// says so, and no picture proved it wrong.
+fn wakes(fresh: bool, off: bool, guarded: bool) -> bool {
+    fresh && off && guarded
 }
 
-/// Where a [`DisplayGate`] stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gate {
-    /// The capture's frames pass.
-    Open,
-    /// The display is off: the capture is not asked.
-    Dark,
-    /// The display is on since then, and no live frame has come yet.
-    Lit(tokio::time::Instant),
+/// What Windows said of the display last, and the "off" a changing picture
+/// proved wrong. Each new word has a number, so an "off" that follows an "on"
+/// is another one.
+struct Words {
+    /// The word's number, and the word as Windows gave it.
+    last: AtomicU64,
+    /// The number of the "off" that was proved wrong; 0 is none.
+    disproved: AtomicU32,
+}
+
+impl Words {
+    const NOT_SAID: u32 = u32::MAX;
+
+    const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(Self::NOT_SAID as u64),
+            disproved: AtomicU32::new(0),
+        }
+    }
+
+    /// Windows' callback. The same word again is no new one.
+    fn say(&self, state: u32) {
+        let _ = self
+            .last
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                (last as u32 != state).then(|| (((last >> 32) + 1) << 32) | u64::from(state))
+            });
+    }
+
+    fn screen(&self) -> Screen {
+        Screen::said(self.last.load(Ordering::Acquire) as u32)
+    }
+
+    /// The number of the "off" that stands, unless it was proved wrong.
+    fn off(&self) -> Option<u32> {
+        let last = self.last.load(Ordering::Acquire);
+        let number = (last >> 32) as u32;
+        (Screen::said(last as u32) == Screen::Off
+            && self.disproved.load(Ordering::Acquire) != number)
+            .then_some(number)
+    }
+
+    fn disprove(&self, off: u32) {
+        self.disproved.store(off, Ordering::Release);
+    }
+}
+
+/// What a gate asks of the host and tells it: [`Words`], and what the computer
+/// shows of itself.
+trait Host: Send {
+    /// The number of the "off" for which frames are to stop.
+    fn off(&self) -> Option<u32>;
+    /// The picture changed under that "off".
+    fn disprove(&self, off: u32);
+}
+
+/// A dark display, as its capture is looked at.
+struct Dark {
+    since: tokio::time::Instant,
+    look_at: tokio::time::Instant,
+    /// The last look that counts: the arm that took it, and the picture's
+    /// sample (`session_idle`'s grid of 9216 points, alpha not looked at).
+    seen: Option<(&'static str, SurfaceKey, Vec<u64>)>,
+}
+
+impl Dark {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            since: now,
+            look_at: now,
+            seen: None,
+        }
+    }
+
+    /// Whether `frame` proves that the display is composing: the same arm took
+    /// another picture of the same size than at the look before. Another arm or
+    /// another size makes another picture of a screen that stands still.
+    fn changes(&mut self, rung: &'static str, frame: &Frame, now: tokio::time::Instant) -> bool {
+        if now.duration_since(self.since) < SETTLED_AFTER {
+            return false;
+        }
+        let Some(sigs) = signatures(frame) else {
+            return false;
+        };
+        let key = SurfaceKey::of(frame);
+        let changes = self
+            .seen
+            .as_ref()
+            .is_some_and(|(r, k, s)| *r == rung && *k == key && *s != sigs);
+        self.seen = Some((rung, key, sigs));
+        changes
+    }
 }
 
 /// A session's capture that hands out no frame while the display is off, and
@@ -189,52 +290,88 @@ enum Gate {
 /// would take the viewer's notice away and stand there as live.
 pub(crate) struct DisplayGate {
     inner: Box<dyn ScreenCapture>,
-    /// Whether the display is off and frames are to stop. It owns what the
-    /// gate keeps of this module, so that ends with the capture.
-    dark: Box<dyn Fn() -> bool + Send>,
-    gate: Gate,
+    /// It owns what the gate keeps of this module, so that ends with the
+    /// capture.
+    host: Box<dyn Host>,
+    dark: Option<Dark>,
+    /// The dark ended then, and no live frame has come yet.
+    lit: Option<tokio::time::Instant>,
 }
 
 impl DisplayGate {
-    fn new(inner: Box<dyn ScreenCapture>, dark: impl Fn() -> bool + Send + 'static) -> Self {
+    fn new(inner: Box<dyn ScreenCapture>, host: Box<dyn Host>) -> Self {
         Self {
             inner,
-            dark: Box::new(dark),
-            gate: Gate::Open,
+            host,
+            dark: None,
+            lit: None,
         }
+    }
+
+    /// No frame, except the one that proves the "off" wrong. An error of a
+    /// look proves nothing and goes no further: the pump would open the capture
+    /// again, and again, on a display that is off. One that still stands when
+    /// the dark ends reaches the pump then.
+    async fn in_the_dark(&mut self, off: u32) -> Result<Option<Frame>> {
+        self.lit = None;
+        let now = tokio::time::Instant::now();
+        let dark = self.dark.get_or_insert_with(|| {
+            tracing::info!(
+                "capture: the display is off; no frame until it is on again, and the viewer is told (#5632)"
+            );
+            Dark::new(now)
+        });
+        if now < dark.look_at {
+            tokio::time::sleep(DARK_POLL).await;
+            return Ok(None);
+        }
+        dark.look_at = now + LOOK_EVERY;
+        let frame = match self.inner.next_frame().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                tracing::debug!(%e, "capture: a look at the dark display failed (#5632)");
+                return Ok(None);
+            }
+        };
+        if !dark.changes(self.inner.rung(), &frame, now) {
+            return Ok(None);
+        }
+        self.host.disprove(off);
+        self.dark = None;
+        tracing::info!(
+            backend = self.inner.backend(),
+            rung = self.inner.rung(),
+            "capture: Windows says that the display is off, but the picture changes; the frames go on, and this \"off\" is not believed again (#5632)"
+        );
+        Ok(Some(frame))
     }
 }
 
 #[async_trait::async_trait]
 impl ScreenCapture for DisplayGate {
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
-        if (self.dark)() {
-            if self.gate != Gate::Dark {
-                self.gate = Gate::Dark;
-                tracing::info!(
-                    "capture: the display is off; no frame until it is on again, and the viewer is told (#5632)"
-                );
-            }
-            tokio::time::sleep(DARK_POLL).await;
-            return Ok(None);
+        if let Some(off) = self.host.off() {
+            return self.in_the_dark(off).await;
         }
-        if self.gate == Gate::Dark {
-            self.gate = Gate::Lit(tokio::time::Instant::now());
-            tracing::info!("capture: the display is on again (#5632)");
+        if self.dark.take().is_some() {
+            self.lit = Some(tokio::time::Instant::now());
+            tracing::info!("capture: the display is no longer dark (#5632)");
         }
         let got = self.inner.next_frame().await;
-        if let Gate::Lit(since) = self.gate
+        if let Some(since) = self.lit
             && (matches!(got, Ok(Some(_))) || since.elapsed() >= LIVE_WITHIN)
         {
-            self.gate = Gate::Open;
+            self.lit = None;
         }
         got
     }
 
     fn waits_for(&self) -> Option<WaitFor> {
-        match self.gate {
-            Gate::Open => self.inner.waits_for(),
-            Gate::Dark | Gate::Lit(_) => Some(WaitFor::DisplayWake),
+        if self.dark.is_some() || self.lit.is_some() {
+            Some(WaitFor::DisplayWake)
+        } else {
+            self.inner.waits_for()
         }
     }
 
@@ -284,7 +421,7 @@ pub(crate) use win::opening;
 #[cfg(target_os = "windows")]
 mod win {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -298,7 +435,7 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
     use windows_sys::core::GUID;
 
-    use super::{DisplayGate, Keep, Screen, ScreenCapture, guarded, wakes};
+    use super::{DisplayGate, Host, Keep, Screen, ScreenCapture, Words, guarded, wakes};
     use crate::lock_state::{LockState, Observed};
     use crate::power::ScreenHold;
 
@@ -310,8 +447,9 @@ mod win {
     const LOCK_WITHIN: Duration = Duration::from_secs(1);
     /// How long it then waits for the display it turned on, so that the
     /// capture opens on a lit one: Desktop Duplication is refused on a dark
-    /// one, and the capture starts on GDI.
-    const LIT_WITHIN: Duration = Duration::from_millis(1500);
+    /// one, and the capture starts on GDI. Windows said "on" within 66 ms in
+    /// the lab; a host where it never does waits this long once.
+    const LIT_WITHIN: Duration = Duration::from_millis(500);
     /// The steps of those waits.
     const STEP: Duration = Duration::from_millis(10);
     /// How soon the sign-in screen is asked about again while it is not
@@ -323,12 +461,7 @@ mod win {
     /// Desktop session hears its own, where the console's may well be off.
     const SESSION_DISPLAY: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
 
-    const NOT_SAID: u32 = u32::MAX;
-    static SAID: AtomicU32 = AtomicU32::new(NOT_SAID);
-
-    fn screen() -> Screen {
-        Screen::said(SAID.load(Ordering::Acquire))
-    }
+    static WORDS: Words = Words::new();
 
     /// Windows calls this on a thread of its own, at the registration and at
     /// each change.
@@ -344,7 +477,7 @@ mod win {
             let setting = setting.cast::<POWERBROADCAST_SETTING>();
             if !setting.is_null() && (*setting).DataLength >= 4 {
                 let data = std::ptr::addr_of!((*setting).Data).cast::<u32>();
-                SAID.store(data.read_unaligned(), Ordering::Release);
+                WORDS.say(data.read_unaligned());
             }
         }
         0
@@ -450,16 +583,22 @@ mod win {
             if capture.unavailable().is_some() {
                 return capture;
             }
-            Box::new(DisplayGate::new(capture, move || self.dark()))
+            Box::new(DisplayGate::new(capture, Box::new(self)))
+        }
+    }
+
+    impl Host for Opening {
+        /// Not while a per-user worker shows its padlock: that is no old
+        /// picture, and it says more.
+        fn off(&self) -> Option<u32> {
+            if !self.tells || self.lock.borrow().is_some_and(Observed::holds) {
+                return None;
+            }
+            WORDS.off()
         }
 
-        /// Whether the display is off and the frames stop. Not while a
-        /// per-user worker shows its padlock: that is no old picture, and it
-        /// says more.
-        fn dark(&self) -> bool {
-            self.tells
-                && screen() == Screen::Off
-                && !self.lock.borrow().is_some_and(Observed::holds)
+        fn disprove(&self, off: u32) {
+            WORDS.disprove(off);
         }
     }
 
@@ -488,19 +627,19 @@ mod win {
         };
         static WAITED: AtomicBool = AtomicBool::new(false);
         if !WAITED.swap(true, Ordering::AcqRel) {
-            until(FIRST_WORD_WITHIN, || screen() != Screen::Unread).await;
+            until(FIRST_WORD_WITHIN, || WORDS.screen() != Screen::Unread).await;
         }
-        if system && fresh && screen() == Screen::Off {
+        if system && fresh && WORDS.off().is_some() {
             until(LOCK_WITHIN, || opening.lock.borrow().is_some()).await;
             let seen = *opening.lock.borrow();
             let guarded = match seen {
                 Some(seen) => is_guarded(seen).await,
                 None => false,
             };
-            if wakes(fresh, screen(), guarded) {
+            if wakes(fresh, WORDS.off().is_some(), guarded) {
                 let asked = Instant::now();
                 let taken = crate::power::wake_display();
-                let on = until(LIT_WITHIN, || screen() == Screen::On).await;
+                let on = until(LIT_WITHIN, || WORDS.screen() == Screen::On).await;
                 tracing::info!(
                     taken,
                     on,
@@ -600,30 +739,41 @@ mod win {
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::capture::{Damage, PixelFormat};
 
-    /// A capture that hands out what it was given: GDI's, when it always has a
-    /// frame.
-    struct Fake {
-        asked: Arc<AtomicUsize>,
-        has_frame: Arc<AtomicU8>,
+    /// What the capture behind the gate answers, set by the cell. It starts as
+    /// GDI on a dark display: a frame on every ask, and the same one.
+    struct Screenful {
+        asked: u32,
+        /// What its pixels are made of.
+        picture: u8,
+        frame: bool,
+        fails: bool,
+        rung: &'static str,
+        size: (u32, u32),
     }
+
+    struct Fake(Arc<Mutex<Screenful>>);
 
     #[async_trait::async_trait]
     impl ScreenCapture for Fake {
         async fn next_frame(&mut self) -> Result<Option<Frame>> {
-            self.asked.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(16)).await;
-            Ok((self.has_frame.load(Ordering::SeqCst) == 1).then(|| Frame {
-                width: 2,
-                height: 2,
-                stride: 8,
+            let mut s = self.0.lock().unwrap();
+            s.asked += 1;
+            if s.fails {
+                anyhow::bail!("the duplication is refused");
+            }
+            let (width, height) = s.size;
+            Ok(s.frame.then(|| Frame {
+                width,
+                height,
+                stride: width * 4,
                 pixel_format: PixelFormat::Bgra,
-                data: vec![0; 16].into(),
+                data: vec![s.picture; (width * height * 4) as usize].into(),
                 monotonic_us: 0,
                 monitor: 0,
                 damage: Damage::Unknown,
@@ -633,73 +783,188 @@ mod tests {
         fn monitor_count(&self) -> u8 {
             1
         }
+        fn rung(&self) -> &'static str {
+            self.0.lock().unwrap().rung
+        }
         fn refresh_hz(&self) -> Option<u16> {
             Some(60)
         }
     }
 
+    impl Host for Arc<Words> {
+        fn off(&self) -> Option<u32> {
+            Words::off(self)
+        }
+        fn disprove(&self, off: u32) {
+            Words::disprove(self, off);
+        }
+    }
+
     struct Rig {
         gate: DisplayGate,
-        asked: Arc<AtomicUsize>,
-        has_frame: Arc<AtomicU8>,
-        /// The display's number, as Windows says it.
-        said: Arc<AtomicU8>,
+        /// What Windows says, as its callback would.
+        words: Arc<Words>,
+        screen: Arc<Mutex<Screenful>>,
     }
 
-    fn rig(said: u8) -> Rig {
-        let (asked, has_frame, said) = (
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicU8::new(1)),
-            Arc::new(AtomicU8::new(said)),
-        );
-        let fake = Fake {
-            asked: asked.clone(),
-            has_frame: has_frame.clone(),
-        };
-        let hears = said.clone();
-        let gate = DisplayGate::new(Box::new(fake), move || {
-            Screen::said(u32::from(hears.load(Ordering::SeqCst))) == Screen::Off
-        });
-        Rig {
-            gate,
-            asked,
-            has_frame,
-            said,
+    impl Rig {
+        fn new(said: u32) -> Self {
+            let words = Arc::new(Words::new());
+            words.say(said);
+            Self::beside(words)
+        }
+
+        /// Another capture of the same process.
+        fn beside(words: Arc<Words>) -> Self {
+            let screen = Arc::new(Mutex::new(Screenful {
+                asked: 0,
+                picture: 7,
+                frame: true,
+                fails: false,
+                rung: "gdi",
+                size: (128, 72),
+            }));
+            let gate = DisplayGate::new(Box::new(Fake(screen.clone())), Box::new(words.clone()));
+            Self {
+                gate,
+                words,
+                screen,
+            }
+        }
+
+        fn screen(&self) -> std::sync::MutexGuard<'_, Screenful> {
+            self.screen.lock().unwrap()
+        }
+
+        /// Ask as a pump does, for `secs` of time: how many frames came.
+        /// Every empty of a dark display says what it waits for.
+        async fn frames_in(&mut self, secs: f32) -> u32 {
+            let until = tokio::time::Instant::now() + Duration::from_secs_f32(secs);
+            let mut frames = 0;
+            while tokio::time::Instant::now() < until {
+                if self.gate.next_frame().await.expect("no error").is_some() {
+                    frames += 1;
+                } else if self.words.screen() == Screen::Off {
+                    assert_eq!(self.gate.waits_for(), Some(WaitFor::DisplayWake));
+                }
+            }
+            frames
         }
     }
+
+    const OFF: u32 = 0;
+    const ON: u32 = 1;
 
     /// The fault: GDI hands out the old picture on every ask. While the
-    /// display is off the capture is not even asked, the pump is told what it
-    /// waits for from the first empty on, and the frames go on by themselves.
+    /// display is off no frame goes out, however long it takes, the pump is
+    /// told what it waits for from the first empty on, and the capture is
+    /// looked at once a second, no more. The frames go on by themselves.
     #[tokio::test(start_paused = true)]
     async fn a_dark_display_gives_no_frame_and_says_what_it_waits_for() {
-        let mut r = rig(0);
-        for _ in 0..40 {
-            assert!(r.gate.next_frame().await.expect("no error").is_none());
-            assert_eq!(r.gate.waits_for(), Some(WaitFor::DisplayWake));
-        }
-        assert_eq!(r.asked.load(Ordering::SeqCst), 0, "no old picture is taken");
+        let mut r = Rig::new(OFF);
+        assert_eq!(r.frames_in(600.0).await, 0, "the old picture is no proof");
+        let asked = r.screen().asked;
+        assert!((550..=601).contains(&asked), "looked at {asked} times");
 
-        r.said.store(1, Ordering::SeqCst);
+        r.words.say(ON);
         assert!(r.gate.next_frame().await.expect("no error").is_some());
         assert_eq!(r.gate.waits_for(), None, "a live frame ends the wait");
 
         // And in the middle of a session, whoever turned it off.
-        r.said.store(0, Ordering::SeqCst);
+        r.words.say(OFF);
         assert!(r.gate.next_frame().await.expect("no error").is_none());
         assert_eq!(r.gate.waits_for(), Some(WaitFor::DisplayWake));
+    }
+
+    /// Windows says "off" on a host that goes on composing (no monitor, a
+    /// virtual display, a driver that came back): the picture changes, so the
+    /// frames go on, for this capture and for the next one of the process.
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_that_changes_proves_the_off_wrong() {
+        let mut r = Rig::new(OFF);
+        assert_eq!(r.frames_in(6.0).await, 0);
+        r.screen().picture = 8;
+        assert!(r.frames_in(1.2).await > 1, "the frames go on");
+        assert_eq!(r.gate.waits_for(), None);
+        // And they go on over a screen that stands still.
+        assert!(r.frames_in(60.0).await > 1000);
+        let mut next = Rig::beside(r.words.clone());
+        assert!(next.gate.next_frame().await.expect("no error").is_some());
+    }
+
+    /// That "off" alone: once Windows has said "on", its next "off" counts.
+    #[tokio::test(start_paused = true)]
+    async fn the_off_after_the_next_on_counts_again() {
+        let mut r = Rig::new(OFF);
+        r.frames_in(6.0).await;
+        r.screen().picture = 8;
+        assert!(r.frames_in(1.2).await > 1);
+        // The same word again is the same "off".
+        r.words.say(OFF);
+        assert!(r.frames_in(1.0).await > 1);
+        r.words.say(ON);
+        assert!(r.frames_in(1.0).await > 1);
+        r.words.say(OFF);
+        assert_eq!(r.frames_in(60.0).await, 0);
+    }
+
+    /// A capture that fails on a dark display, as Desktop Duplication does: no
+    /// error reaches the pump, which would open the capture again and again,
+    /// and none is a change of the picture. One that still stands once the
+    /// display is on is the pump's.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_fails_proves_nothing_and_opens_nothing_again() {
+        let mut r = Rig::new(OFF);
+        r.frames_in(6.0).await;
+        r.screen().fails = true;
+        assert_eq!(r.frames_in(30.0).await, 0);
+        assert!(r.screen().asked <= 37, "no more often than a look");
+        r.screen().fails = false;
+        assert_eq!(r.frames_in(30.0).await, 0, "the same picture after them");
+        r.screen().fails = true;
+        r.words.say(ON);
+        assert!(
+            r.gate.next_frame().await.is_err(),
+            "the pump opens it again"
+        );
+    }
+
+    /// Another arm's picture of a screen that stands still, and a picture of
+    /// another size, differ from the one before and prove nothing. Nor does
+    /// what the first seconds bring: the capture's last frame from before, and
+    /// what Windows drew last.
+    #[tokio::test(start_paused = true)]
+    async fn another_arm_another_size_and_the_first_seconds_prove_nothing() {
+        let mut r = Rig::new(OFF);
+        for picture in 1..=4 {
+            r.screen().picture = picture;
+            assert_eq!(r.frames_in(0.6).await, 0, "the first seconds");
+        }
+        assert_eq!(r.frames_in(6.0).await, 0);
+        {
+            let mut s = r.screen();
+            (s.rung, s.picture) = ("dxgi-direct", 9);
+        }
+        assert_eq!(r.frames_in(6.0).await, 0, "another arm");
+        {
+            let mut s = r.screen();
+            (s.size, s.picture) = ((256, 72), 10);
+        }
+        assert_eq!(r.frames_in(6.0).await, 0, "another size");
+        r.screen().picture = 11;
+        assert!(r.frames_in(1.2).await > 0, "and then a change counts");
     }
 
     /// An empty ask waits, as the trait's contract has it: a pump does not
     /// spin on a dark display.
     #[tokio::test(start_paused = true)]
     async fn an_ask_of_a_dark_display_takes_its_time() {
-        let mut r = rig(0);
+        let mut r = Rig::new(OFF);
         let from = tokio::time::Instant::now();
-        for _ in 0..20 {
+        for _ in 0..40 {
             let _ = r.gate.next_frame().await;
         }
-        assert!(from.elapsed() >= DARK_POLL * 20, "{:?}", from.elapsed());
+        assert!(from.elapsed() >= DARK_POLL * 36, "{:?}", from.elapsed());
     }
 
     /// The display is on and the capture has nothing yet: the wait goes on, so
@@ -707,10 +972,10 @@ mod tests {
     /// by itself on a screen where nothing changes.
     #[tokio::test(start_paused = true)]
     async fn the_wait_ends_with_the_first_live_frame_not_with_the_display() {
-        let mut r = rig(0);
+        let mut r = Rig::new(OFF);
         let _ = r.gate.next_frame().await;
-        r.said.store(1, Ordering::SeqCst);
-        r.has_frame.store(0, Ordering::SeqCst);
+        r.words.say(ON);
+        r.screen().frame = false;
         let lit = tokio::time::Instant::now();
         while lit.elapsed() < LIVE_WITHIN - Duration::from_millis(50) {
             assert!(r.gate.next_frame().await.expect("no error").is_none());
@@ -725,12 +990,13 @@ mod tests {
     /// Nothing heard of the display, or a dimmed one: as before.
     #[tokio::test(start_paused = true)]
     async fn a_display_that_is_not_known_or_dimmed_changes_nothing() {
-        for said in [1, 2, 3, u8::MAX] {
-            let mut r = rig(said);
+        for said in [1, 2, 3, u32::MAX] {
+            let mut r = Rig::new(said);
             assert!(r.gate.next_frame().await.expect("no error").is_some());
             assert_eq!(r.gate.waits_for(), None, "said {said}");
         }
-        assert_eq!(Screen::said(u32::MAX), Screen::Unread);
+        assert_eq!(Words::new().screen(), Screen::Unread);
+        assert_eq!(Words::new().off(), None);
     }
 
     /// Each question of the trait is handed on by name, so a method added to
@@ -769,12 +1035,12 @@ mod tests {
     #[test]
     fn only_a_sessions_first_capture_on_a_locked_computer_wakes_a_dark_display() {
         for fresh in [false, true] {
-            for screen in [Screen::On, Screen::Off, Screen::Unread] {
+            for off in [false, true] {
                 for guarded in [false, true] {
                     assert_eq!(
-                        wakes(fresh, screen, guarded),
-                        fresh && guarded && screen == Screen::Off,
-                        "fresh {fresh}, {screen:?}, guarded {guarded}"
+                        wakes(fresh, off, guarded),
+                        fresh && off && guarded,
+                        "fresh {fresh}, off {off}, guarded {guarded}"
                     );
                 }
             }

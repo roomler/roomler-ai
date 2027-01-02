@@ -235,6 +235,8 @@ pub(crate) struct ShellState {
     pub first_frame_noted: bool,
     pub frames_encoded: u64,
     pub events_lost: u64,
+    /// FR-93 P3e — a capture waiting on its host (a display switched off).
+    capture_wait: super::CaptureWait,
     win_send_wait: crate::media_inflight::SendWaitSince,
     published_epoch: Option<u64>,
 }
@@ -324,6 +326,7 @@ impl ShellState {
             first_frame_noted: false,
             frames_encoded: 0,
             events_lost: 0,
+            capture_wait: super::CaptureWait::default(),
             win_send_wait: crate::media_inflight::SendWaitSince::default(),
             published_epoch: None,
         }
@@ -348,6 +351,13 @@ impl ShellState {
             } else {
                 w.on_keepalive();
             }
+        }
+        // #5632 — as the old pumps do at each real frame: what the capture
+        // waited for is over, and a viewer that joins from now on hears no
+        // stale notice (#3423).
+        if real {
+            self.capture_wait.on_frame();
+            self.pipeline.on_frame();
         }
         hooks.on_captured(real, motion, damage_pm, self);
     }
@@ -921,6 +931,15 @@ impl ShellState {
                 u32::try_from(self.pipeline.follower_count()).unwrap_or(u32::MAX),
             );
         }
+        // #5632 — the stage encodes nothing while its capture waits on the host
+        // (`Taken::Empty` with `waiting`), so the viewers are told here, as the
+        // old pumps tell them at an empty (FR-93 P3e).
+        self.capture_wait.hold(
+            self.capturer.waits_for(),
+            session_id,
+            &self.control_dc,
+            Some(&*self.pipeline),
+        );
         self.transport_recheck(hooks).await;
         // P5 — a viewer joining or leaving refreshes the badge.
         let viewers = 1 + self.pipeline.follower_count();

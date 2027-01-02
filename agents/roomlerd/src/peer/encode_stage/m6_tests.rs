@@ -827,6 +827,70 @@ async fn a_viewers_ask_reaches_the_stages_plan_within_a_tick() {
     close(pc).await;
 }
 
+/// #5632 — a capture that waits on its host (a display that is off): the stage
+/// encodes nothing meanwhile, so the shell tells the viewers, after the quiet
+/// spell every pump keeps (`CaptureWait`), and the next real frame ends it for
+/// the viewers that join later. The owner's own notice goes out on its control
+/// channel, which this rig has none of, so that send is not read here.
+///
+/// Red: the `capture_wait.hold` of `on_tick` removed (silence: nothing is
+/// kept), or `pipeline.on_frame()` removed from `captured` (kept for ever).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capture_that_waits_on_its_host_is_told_until_the_next_real_frame() {
+    use crate::capture::{Frame, ScreenCapture, WaitFor};
+    /// The pump's end of a stage whose capture waits while `0` is set.
+    struct Parked(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl ScreenCapture for Parked {
+        async fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
+            Ok(None)
+        }
+        fn monitor_count(&self) -> u8 {
+            1
+        }
+        fn refresh_hz(&self) -> Option<u16> {
+            None
+        }
+        fn waits_for(&self) -> Option<WaitFor> {
+            self.0
+                .load(Ordering::SeqCst)
+                .then_some(WaitFor::DisplayWake)
+        }
+    }
+
+    let _serial = crate::media_share::test_serial();
+    let mut r = rig("M6-CAPTURE-WAITS").await;
+    let parked = Arc::new(AtomicBool::new(true));
+    r.st.capturer = Box::new(Parked(parked.clone()));
+    let (pc, pipeline) = (r.pc.clone(), r.pipeline.clone());
+    let seen = Arc::new(Seen::default());
+    let (tx, rx) = mpsc::channel(8);
+    let shell = tokio::spawn(run(r.st, Fake::new(&seen), rx));
+
+    tokio::time::sleep(super::super::CaptureWait::QUIET_BEFORE_TELL / 2).await;
+    assert_eq!(pipeline.kept_wait(), None, "the quiet spell");
+    tokio::time::sleep(super::super::CaptureWait::QUIET_BEFORE_TELL).await;
+    let (why, _) = pipeline.kept_wait().expect("the viewers are told");
+    assert_eq!(why, WaitFor::DisplayWake);
+
+    parked.store(false, Ordering::SeqCst);
+    let frame = StageEvent::Dropped {
+        at: Instant::now(),
+        why: DropWhy::ViewerSkip,
+        real: true,
+        motion: Vec::new(),
+        damage_pm: None,
+        stalled: false,
+        stalls_total: 0,
+    };
+    tx.send(frame).await.expect("the shell listens");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pipeline.kept_wait(), None, "the next real frame ends it");
+    tx.send(stopped()).await.expect("the shell listens");
+    assert!(matches!(ended(shell).await, ExitWhy::Stopped));
+    close(pc).await;
+}
+
 /// Property 6 (FR-135 R4b, FR-80) — a capture that stopped for any other
 /// reason than the person at the screen: `after_exit` returns, the plan stops
 /// with `no_capture` and the capture's words, and the pipeline keeps FR-80's
