@@ -1885,6 +1885,7 @@ the open reads them:
 |---|---|
 | `switch_off` | `zero_copy` is set to `off` |
 | `default_off` | `zero_copy` is unset and the cell is not on the built-in default list (FR-132 P2) |
+| `encode_failed` | this session's encoder kept failing on GPU frames, and goes on with CPU frames to the session's end ([encoders.md](encoders.md#when-the-gpu-form-keeps-failing)) |
 | `cpu_frames` | the capture delivered frames in memory |
 | `no_gpu_cell` | the encoder or its chroma has no GPU form |
 | `denied` | `zero_copy_deny` names the cell |
