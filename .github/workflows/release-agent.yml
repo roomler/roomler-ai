@@ -278,6 +278,7 @@ jobs:
   # 1. Linux — .deb via cargo-deb, bundles the systemd-user unit.
   # ---------------------------------------------------------------------------
   build-linux:
+    if: false
     name: Build .deb (Linux x86_64)
     needs: validate-version
     # Build on 22.04 (glibc 2.35), NOT ubuntu-latest (now 24.04 = glibc 2.39):
@@ -777,6 +778,7 @@ jobs:
   # the same path it always took.
   # ---------------------------------------------------------------------------
   build-linux-companion:
+    if: false
     name: Build desktop companion .deb (Linux x86_64)
     needs: validate-version
     # 22.04 for the same glibc reason as build-linux (see there).
@@ -958,6 +960,7 @@ jobs:
   # x86_64 set) and its own seed family.
   # ---------------------------------------------------------------------------
   build-linux-companion-arm64:
+    if: false
     name: Build desktop companion .deb + .rpm (Linux aarch64)
     needs: validate-version
     # 22.04 for the same glibc reason as build-linux-arm64.
@@ -1092,6 +1095,7 @@ jobs:
   # libvpx VP9-444 as before.
   # ---------------------------------------------------------------------------
   build-linux-arm64:
+    if: false
     name: Build .deb (Linux aarch64)
     needs: validate-version
     # 22.04 for the same glibc reason as the x86_64 lane: build on the OLDEST
@@ -2574,6 +2578,7 @@ jobs:
   #     .tar.gz would publish an intermediate as a release asset.
   # ---------------------------------------------------------------------------
   build-macos-companion:
+    if: false
     name: Build desktop companion (macOS arm64)
     needs: validate-version
     # Same pinned image as build-macos (see there).
@@ -2637,6 +2642,7 @@ jobs:
   # 3. macOS — signed + notarised .pkg. Unsigned unless Apple secrets present.
   # ---------------------------------------------------------------------------
   build-macos:
+    if: false
     name: Build .pkg (macOS arm64)
     needs: validate-version
     # macos-15, pinned, not `macos-latest`: GitHub retires macos-14 by
