@@ -55,6 +55,15 @@ pub fn session_user_name() -> Option<String> {
     session_text(current_session_id()?, WTSUserName)
 }
 
+/// #5632 — whether this process's session shows the sign-in screen with nobody
+/// signed in: Windows answered, and with an empty name. `false` when any step
+/// fails, unlike [`session_user_name`]'s `None`.
+pub fn nobody_signed_in() -> bool {
+    current_session_id()
+        .and_then(|session| session_answer(session, WTSUserName))
+        .is_some_and(|name| name.is_empty())
+}
+
 /// The SID of the account signed in to this process's session, as text
 /// (`S-1-5-21-…`): its domain-qualified name looked up with
 /// `LookupAccountNameW`, a user account only. `None` when nobody is signed
@@ -122,10 +131,15 @@ fn current_session_id() -> Option<u32> {
     if ok == 0 { None } else { Some(sid) }
 }
 
-/// `WTSQuerySessionInformationW(NULL, session, class, ...)` → owned
-/// `String`. `None` for a failure or an empty answer (no signed-in user,
+/// [`session_answer`], with `None` for an empty answer too (no signed-in user,
 /// typically a fresh boot before the first sign-in).
 fn session_text(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
+    session_answer(session, class).filter(|s| !s.is_empty())
+}
+
+/// `WTSQuerySessionInformationW(NULL, session, class, ...)` → owned
+/// `String`. `None` for a failure.
+fn session_answer(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
     let mut buffer: *mut u16 = std::ptr::null_mut();
     let mut bytes_returned: u32 = 0;
 
@@ -149,8 +163,7 @@ fn session_text(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
     // SAFETY: We own `buffer` via the WTS contract; pair Free with
     // the successful Query.
     unsafe { WTSFreeMemory(buffer as *mut _) };
-    let s = result?;
-    if s.is_empty() { None } else { Some(s) }
+    result
 }
 
 /// Read a NUL-terminated UTF-16 string from a raw pointer into an

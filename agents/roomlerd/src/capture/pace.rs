@@ -2599,7 +2599,7 @@ mod tests {
     /// not spelled `open.paced_by_stage` (a destructured `Open`); an override
     /// that answers a constant instead of its `Open`; and a product module
     /// whose `#[cfg(..)]` line holds "test" for another reason. The wrapper
-    /// rule (`.next_frame(`) has no impl to hold today.
+    /// rule (`.next_frame(`) holds one impl, #5632's `DisplayGate`.
     #[test]
     fn every_capture_that_drops_its_gate_for_a_stage_answers_paced_by_stage_itself() {
         // Built from `Open::paced_by_stage` to drop the backend's own gate.
@@ -2619,6 +2619,9 @@ mod tests {
             ("capture/stage.rs", "StagedCapture"),
             // Holds nothing of the capture it stands for.
             ("capture/stage.rs", "Unstaged"),
+            // #5632 — takes its frames from another, and hands the question
+            // on to it (the wrapper rule below).
+            ("capture/display.rs", "DisplayGate"),
         ];
         // The product's reads of an `Open`'s `paced_by_stage`, by file: the
         // opener's two (WGC's `primary_paced`, `scrap_open`), and the

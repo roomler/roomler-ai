@@ -1477,8 +1477,10 @@
           <!-- FR-93 P5b — worded by what the host waits for: a dialog, or
                (screen_unlock) GNOME's lock screen, where no request ends. -->
           <p class="text-body-1 mt-3">{{ mediaWaitingCopy(rc.mediaWaiting.value.for).title }}</p>
+          <!-- #5632 — the overlay takes no input: the stage's own listeners
+               get the mouse through it, and that wakes a display. -->
           <p v-if="rc.mediaWaiting.value.hint" class="text-body-2 text-medium-emphasis mt-2 mx-auto no-media-hint">
-            {{ rc.mediaWaiting.value.hint }}
+            {{ mediaWaitingHint(rc.mediaWaiting.value, rc.inputGranted.value) }}
           </p>
           <p v-if="mediaWaitingCopy(rc.mediaWaiting.value.for).showsDeadline" class="text-caption text-medium-emphasis mt-2">
             If nobody answers, the request ends at {{ mediaWaitingEnds }}.
@@ -2711,6 +2713,7 @@ import {
   codecLabelFromDecoderConfig,
   captureArmLabel,
   mediaWaitingCopy,
+  mediaWaitingHint,
   idleSecondsLeft,
   hostLockedChipTitle,
   awaitingConsentLabel,

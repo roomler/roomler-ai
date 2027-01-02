@@ -43,6 +43,10 @@ or releases one OS request:
 | Linux | a logind **block** inhibitor | `sleep:idle` for a root daemon, `idle` only for a per-user one ([`remote-control.md` §5.1d](remote-control.md)) |
 | macOS | `IOPMAssertionCreateWithName`, `PreventUserIdleSystemSleep` | ⚠️ inert in the transient wakes of a plugged-in dozing Mac (spec, 2026-09-24) |
 
+The machine awake is not its **display** on. That is the capture's to ask for, and
+only while a viewer watches ([`remote-control.md` §5.1a](remote-control.md)). On
+Windows an unlocked computer's display is not woken and not held (#5632).
+
 ⚠️ **macOS clamshell sleep ignores every assertion.** A Mac with its lid closed
 and no external display sleeps whatever the policy says. That is an OS limit,
 and the places where the policy is set say so (§2).

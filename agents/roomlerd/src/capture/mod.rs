@@ -78,6 +78,10 @@ pub mod hires_wait;
 /// FR-119 P2b-3 — the captured display's refresh rate, per OS.
 pub mod refresh;
 
+/// #5632 — a session's capture on a Windows display that is off.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod display;
+
 /// FR-16 L4 — the frame marker (a 12-bit number and a CRC-4 as luma blocks)
 /// the synthetic source and `roomlerd probe-target` paint and the viewer reads.
 pub mod bench_marker;
@@ -3616,7 +3620,20 @@ pub async fn open_async(
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        // No open here waits for a person: there is no portal off Linux.
+        drop(on_wait);
+        // #5632 — a display that is off: turned on first where the computer is
+        // locked, and told to the viewer wherever it stays off.
+        let display = display::opening().await;
+        let capturer = open_with(target_fps, downscale, pointer, open);
+        match display {
+            Some(display) => display.gate(capturer),
+            None => capturer,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         // No open here waits for a person: there is no portal off Linux.
         drop(on_wait);
@@ -3649,7 +3666,8 @@ pub enum WaitFor {
     Unlock,
     /// FR-93 P3e — wake the display: the compositor switched it off (GNOME's
     /// idle blank), so DRM has no scanout to read. Input wakes it, the
-    /// viewer's too where it reaches the host.
+    /// viewer's too where it reaches the host. #5632 — and a Windows display
+    /// that is off (`capture::display`).
     DisplayWake,
     /// FR-93 P5f — bring this user's session back on screen: the seat shows
     /// the login screen or another user's session (a user switch), and a

@@ -1097,6 +1097,48 @@ an `exec` must not light the screen. The two log lines that show it working:
 (`was_asleep=true`), then `capture: the first frame after waking the display`.
 A locked Mac wakes to its lock screen, which is what the viewer sees.
 
+⚠️ **A Windows display that is off hands out its last picture, and says nothing**
+(#5632). Windows composes nothing for it. Desktop Duplication is refused or
+silent, and GDI goes on answering each ask with the whole frame it last had, so a
+viewer saw a lock screen whose clock stood still, sent as live video. Windows
+says whether the display of a session is on (`GUID_SESSION_DISPLAY_STATUS`), and
+a session's capture on Windows opens with that
+(`agents/roomlerd/src/capture/display.rs`, `opening`) and runs behind a
+`DisplayGate`:
+
+| the display | the computer | what happens |
+|---|---|---|
+| off, when a session's first capture opens | locked, or at its sign-in screen | turned on, once: `SetThreadExecutionState(ES_DISPLAY_REQUIRED)`, 13 to 66 ms in the lab. No input is made and nothing is unlocked |
+| on | locked, or at its sign-in screen | kept on while a session's capture runs: one `PowerRequestDisplayRequired` a process, which Windows drops itself when the process dies |
+| off | unlocked, or its lock cannot be read | neither. An unlocked computer is not woken and not held |
+| off, whatever the reason | any | no frame is taken or repeated. The viewer is told after 2 s (`rc:media-waiting`, `display_wake`), and the first live frame takes the notice away |
+| Windows does not say | any | as before #5632 |
+
+- **Who wakes.** Only the SYSTEM worker, for a session's first capture. A capture
+  that opens beside another, or within 15 s of the last one's end, is a second
+  viewer or a reopen. An `exec`, an SSH session, a tunnel and a recording's own
+  capture open nothing here.
+- **Off in the middle of a session**, switched off by a person for example, stays
+  off. The viewer's own mouse or a key wakes it, as at the computer. The notice stops
+  neither, and it tells a viewer who may not send input only that the picture
+  comes back by itself (`mediaWaitingHint`, `useRemoteControl.ts`).
+- **The hold follows the lock**, read every 500 ms by FR-164's monitor: a lock in
+  the middle of a session takes it, an unlock lets go of it, the next lock takes
+  it again. That reading has no word for the sign-in screen with nobody signed
+  in, so there the session's account is asked beside it.
+- **A per-user install** neither wakes nor holds. Its padlock (§5.1d) stands while
+  the computer is locked, and the notice where it is unlocked and dark.
+- **Kill switch:** `ROOMLERD_WIN_DISPLAY_WAKE=0` is all of it off. With
+  `ROOMLERD_MEDIA_WAITING=0` no viewer could be told, so the frames go on as
+  before; the wake and the hold stay.
+
+The lines that show it: `capture: the display was off and the computer locked, or
+at its sign-in screen; turned on for a viewer` (`on=true`), `power: a viewer is
+watching a locked computer`, and where it does not read as locked `it is not woken,
+and the viewer is told`.
+The rules are tested in `capture::display::tests`, on every OS. No cell reaches the
+Windows calls.
+
 ⚠️ **A `CGDisplayStream` is released only after it reports `Stopped`.**
 `CGDisplayStreamStop` is asynchronous, and upstream scrap released the stream
 on the next line. A frame delivery CoreGraphics had already queued then ran

@@ -1361,6 +1361,20 @@ export function mediaWaitingCopy(waitingFor: string): RcMediaWaitingCopy {
   }
 }
 
+/** #5632 — the sentence under that headline: the agent's own, which says that
+ *  moving the mouse wakes a display. A viewer whose session may send no input
+ *  is not told to do what does nothing. The agent sends one notice to every
+ *  viewer of the picture, so the page words this by its own grant. */
+export function mediaWaitingHint(waiting: Pick<RcMediaWaiting, 'for' | 'hint'>, inputGranted: boolean): string {
+  if (waiting.for === 'display_wake' && !inputGranted) {
+    return (
+      'This session only views the computer, so it cannot wake the display. ' +
+      'The picture comes back by itself once the display is on again.'
+    )
+  }
+  return waiting.hint
+}
+
 export interface RcVideoInfo {
   codec: string
   encoder: string
@@ -11506,7 +11520,11 @@ export function useRemoteControl(
       let renderRect: DOMRect | null = null
       let frameRect: DOMRect | null = null
 
-      if (scaleMode.value !== 'adaptive' && renderEl) {
+      // #5632 — until a picture came, the element is as small as an empty
+      // one is, and a mouse moved beside it would be dropped: the one thing
+      // that wakes a display that is off. The stage is measured then, as in
+      // `adaptive`.
+      if (scaleMode.value !== 'adaptive' && renderEl && intrinsicW && intrinsicH) {
         renderRect = renderEl.getBoundingClientRect()
         result = directVideoNormalise(
           ev.clientX, ev.clientY,
