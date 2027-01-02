@@ -25,6 +25,7 @@ use roomler_ai_remote_control::{
     signaling::{AgentSysStats, ClientMsg, Owner, RelayRegionRtt, Role, ServerMsg},
     turn_creds::relay_regions_wire,
 };
+use roomler_ai_services::dao::away;
 use roomler_ai_services::dao::base::{DaoError, DaoResult};
 use std::num::NonZeroU32;
 use tokio::sync::mpsc;
@@ -32,6 +33,8 @@ use tracing::{debug, info, warn};
 
 use crate::FleetState;
 use crate::hub::{DispatchCtx, ExecDelivery};
+use crate::said_in_vain::{self, InVain, Said};
+use crate::socket_ahead::Ahead;
 use crate::socket_end::SocketEnd;
 use axum::{extract::WebSocketUpgrade, response::Response};
 use roomler_core::ws::upgrade::{MAX_WS_MESSAGE_BYTES, send_goodbye_and_close, tid_matches_claim};
@@ -698,11 +701,459 @@ pub async fn handle_agent_socket(
     // teardown's offline transition carries it, so a dashboard learns why the
     // device went in the same event that tells it the device went.
     let mut announced_sleep: Option<roomler_ai_remote_control::models::SleepView> = None;
-    // #4676 — what this connection writes for the `rc:rpc.result`s the Hub
-    // did not resolve ([`ResultLines`]).
-    let mut results = ResultLines::default();
     // #4062 — the presence refresh of the last heartbeat.
     let mut presence_refresh: Option<tokio::task::JoinHandle<()>> = None;
+
+    // #5600 — what the device says is handled one message after the other, in its
+    // order. It is a part of this task, beside the reading below and not ahead of it:
+    // most messages wait for the database, and a device whose pings nobody reads for
+    // that long has no answer to them, and leaves. Ends with the queue ([`Ahead`]), or
+    // with the one message that ends the socket, a goodbye before a sleep.
+    let ahead = Ahead::default();
+    // #5600 — what is lost of it, and when this connection is ended for that.
+    let in_vain = InVain::new(state.settings.rc.said_in_vain_secs);
+    let handling = async {
+        // #4676 — what this connection writes for the `rc:rpc.result`s the Hub
+        // did not resolve ([`ResultLines`]).
+        let mut results = ResultLines::default();
+        let (mut said, mut heartbeat) = (Some(Said::Hello), false);
+        loop {
+            // Of the message before this one, and first of the hello.
+            in_vain.handled(said, heartbeat, away::take());
+            let Some(parsed) = ahead.next().await else {
+                break None;
+            };
+            said = Said::of(&parsed);
+            heartbeat = matches!(parsed, ClientMsg::AgentHeartbeat { .. });
+            // FR-69 P5c — every message has ONE owner
+            // (`ClientMsg::namespace()`). Fleet's own arms run
+            // below; `remote`'s and `network`'s run through the
+            // handlers their modules registered on the core —
+            // the tunnel relays, the overlay relay, the probe
+            // report, the DERP ticket, SSH, key rotation, the
+            // session stats. A handler hands back what it did
+            // not consume, and that reaches the Hub's own
+            // dispatch below exactly as before.
+            let parsed = match parsed.namespace() {
+                Owner::Fleet => parsed,
+                owner => match state.agent_socket.handler(owner.id()) {
+                    Some(handler) => match handler.handle(&actx, parsed).await {
+                        Some(rest) => rest,
+                        None => continue,
+                    },
+                    None => {
+                        debug!(
+                            %agent_id, owner = owner.id(),
+                            "no agent-socket handler registered for this owner — the message reaches the Hub dispatch"
+                        );
+                        parsed
+                    }
+                },
+            };
+            // Fleet RPC. Rebinding through a `match` rather
+            // than two `if let`s keeps `parsed` un-moved on
+            // the fall-through path that still reaches the
+            // Hub dispatch below.
+            let parsed = match parsed {
+                // A command's answer — resolve whoever is
+                // parked on it, when this device is the one its
+                // command went to (#4676). An unknown id is
+                // normal: that caller already hit its deadline.
+                ClientMsg::RpcResult {
+                    request_id,
+                    exit_code,
+                    stdout,
+                    stderr,
+                    truncated,
+                    duration_ms,
+                    error,
+                } => {
+                    let delivery = state.rc_hub.deliver_exec_result(
+                        agent_id,
+                        &request_id,
+                        roomler_ai_remote_control::models::ExecOutcome {
+                            exit_code,
+                            stdout,
+                            stderr,
+                            truncated,
+                            duration_ms,
+                            error,
+                            // FR-94 — a worker's result says
+                            // nothing about its identity; the
+                            // audit's `ran_as` is the server's
+                            // own routing decision.
+                            ran_as: None,
+                        },
+                    );
+                    results.say(agent_id, &request_id, delivery);
+                    continue;
+                }
+                // A device asking to run something on ANOTHER
+                // device (`roomler exec`). Spawned: the
+                // target's command can take minutes and this
+                // is the REQUESTING agent's read loop.
+                ClientMsg::RpcExecRequest {
+                    request_id,
+                    target,
+                    shell,
+                    command,
+                    timeout_ms,
+                } => {
+                    let state = state.clone();
+                    let reply_tx = registered_tx.clone();
+                    tokio::spawn(async move {
+                        handle_agent_exec_request(
+                            &state, tenant_id, agent_id, request_id, target, shell, command,
+                            timeout_ms, reply_tx,
+                        )
+                        .await;
+                    });
+                    continue;
+                }
+                // FR-168 — a device asking to push an update
+                // to OTHER devices (`roomler update push`).
+                // Spawned: the targets' reads and rows take
+                // time, and this is the REQUESTING agent's
+                // read loop. `tenant_id` and `agent_id` are
+                // this authenticated socket's, never the
+                // frame's.
+                ClientMsg::UpdateRequest {
+                    request_id,
+                    targets,
+                    pin,
+                } => {
+                    let state = state.clone();
+                    let reply_tx = registered_tx.clone();
+                    tokio::spawn(async move {
+                        let answer = crate::update_push::handle_request(
+                            &state, tenant_id, agent_id, request_id, targets, pin,
+                        )
+                        .await;
+                        if reply_tx.try_send(answer).is_err() {
+                            warn!(%agent_id,
+                                "rc:update.response undeliverable — origin WS gone");
+                        }
+                    });
+                    continue;
+                }
+                // Remote config — the device's own account of
+                // what it did with a pushed desired-config
+                // (`docs/remote-config.md`). Recorded on the
+                // agent row rather than in `config_audit`:
+                // that collection holds the SERVER's decisions
+                // and is authoritative, while this is a claim
+                // by a host that may be compromised. Folding
+                // them together would leave a reader unable to
+                // tell which is which.
+                //
+                // ⚠️ `tenant_id` / `agent_id` come from the
+                // authenticated WS, never the frame, so a
+                // device can only report about itself.
+                ClientMsg::ConfigStatus {
+                    revision,
+                    outcome,
+                    live,
+                    needs_restart,
+                    held,
+                    detail,
+                } => {
+                    record_config_report(
+                        &state,
+                        tenant_id,
+                        agent_id,
+                        revision,
+                        outcome,
+                        live,
+                        needs_restart,
+                        held,
+                        detail,
+                    )
+                    .await;
+                    continue;
+                }
+                // FR-55 P4 — the device is going to sleep. It is
+                // a goodbye: record why, then leave the loop so
+                // the ordinary teardown runs NOW (the Hub
+                // unregistration, the Offline write, the offline
+                // transition), instead of the device reading
+                // online until the receive deadline reaps a
+                // socket nobody will answer. The agent closes its
+                // side as well, so a server that cannot decode
+                // the notice still sees the close.
+                //
+                // Inline, not spawned: the record must be on the
+                // row before the offline event tells a dashboard
+                // to look. ⚠️ `agent_id` is the authenticated
+                // socket's, and the write is keyed by this
+                // connection's hello (`conn_id`): a displaced
+                // connection cannot mark a reconnected device
+                // asleep.
+                ClientMsg::AgentSleeping { power } => {
+                    info!(
+                        %agent_id,
+                        policy = %power.policy,
+                        on_ac = ?power.on_ac,
+                        held = power.held,
+                        "agent is going to sleep — closing its socket as the goodbye (FR-55 P4)"
+                    );
+                    let notice = roomler_ai_remote_control::models::SleepNotice {
+                        at: bson::DateTime::now(),
+                        power,
+                    };
+                    let mut announced = None;
+                    match state.agents.record_sleep(agent_id, &conn_id, &notice).await {
+                        Ok(true) => {
+                            announced = roomler_ai_remote_control::models::SleepView::of(
+                                Some(&notice),
+                                false,
+                            );
+                        }
+                        Ok(false) => debug!(
+                            %agent_id,
+                            "sleep notice from a connection that no longer holds the row — not recorded"
+                        ),
+                        Err(e) => warn!(%agent_id, %e, "agent record_sleep failed"),
+                    }
+                    break Some(Asleep(announced));
+                }
+                other => other,
+            };
+            // Phase 7: refresh last_seen_at on every heartbeat. Hub
+            // dispatch is a no-op for AgentHeartbeat (handled here);
+            // we still call dispatch so any future routing logic
+            // (e.g. metrics fan-out) only needs one entry point.
+            // Stats PR-1: destructure the fields BEFORE `parsed`
+            // moves into dispatch — the sample ingest below needs
+            // them. The legacy rss/cpu scalars are hardcoded 0 on
+            // every shipped agent, so they are deliberately NOT
+            // persisted (a real zero must stay distinguishable
+            // from "not measured"; the v2 `sys` block covers it).
+            let heartbeat_sessions = if let ClientMsg::AgentHeartbeat {
+                active_sessions,
+                sys,
+                srflx_count,
+                warm_relay,
+                companion_version,
+                caps,
+                keep_busy,
+                power,
+                ..
+            } = &parsed
+            {
+                Some((
+                    *active_sessions,
+                    sys.clone(),
+                    *srflx_count,
+                    warm_relay.clone(),
+                    companion_version.clone(),
+                    caps.clone(),
+                    (keep_busy.clone(), power.clone()),
+                ))
+            } else {
+                None
+            };
+            if let Err(e) = state.rc_hub.dispatch(&ctx, parsed) {
+                warn!(%agent_id, %e, "rc:* dispatch failed (agent)");
+            }
+            if let Some((
+                active_sessions,
+                sys,
+                srflx_count,
+                warm_relay,
+                companion_version,
+                caps,
+                (keep_busy, power),
+            )) = heartbeat_sessions
+            {
+                // FR-43 P2c — an agent announces changed
+                // capabilities here because caps otherwise
+                // travel only in `rc:agent.hello`, and a macOS
+                // daemon's GUI worker attaches after that.
+                //
+                // ⚠️ `None` means "no news", NOT "no
+                // capabilities": the stored blob must be left
+                // alone, the same rule as `permissions`' own
+                // `None` vs `Some([])`.
+                if let Some(caps) = caps.as_ref()
+                    && let Err(e) = state.agents.update_capabilities(agent_id, caps).await
+                {
+                    warn!(%agent_id, %e, "agent update_capabilities failed");
+                }
+                // FR-85 P3 — the device's owner switches remote
+                // recording on or off while connected, and the
+                // agent re-announces its caps here. Without this
+                // the hub would keep the hello's answer until the
+                // next reconnect: an owner's OFF would still let
+                // controllers ask for RECORD (the device refuses
+                // them, but the grant should not say yes), and an
+                // ON would do nothing. Same `None` rule as above.
+                if let Some(caps) = caps.as_ref() {
+                    state.rc_hub.set_agent_record_support(
+                        agent_id,
+                        crate::hub::RecordSupport::from_caps(caps),
+                    );
+                    // FR-99 — the owner switches privacy mode
+                    // on or off while connected: the same
+                    // reasoning, and an OFF must stop the
+                    // next grant at once.
+                    state.rc_hub.set_agent_privacy_support(
+                        agent_id,
+                        crate::hub::PrivacySupport::from_caps(caps),
+                    );
+                    // FR-101 P2 — and whether its prompt names
+                    // `ask` features, for an agent that updated
+                    // its words without reconnecting.
+                    state
+                        .rc_hub
+                        .set_agent_asks_features(agent_id, caps.has_rpc(RpcCap::SessionPolicy));
+                    // FR-101 P2b — and its floor: a new
+                    // `off` reaches the next grant at once.
+                    state
+                        .rc_hub
+                        .set_agent_device_session_policy(agent_id, caps.session_policy);
+                    // FR-101 P4b-2 — and its idle word.
+                    state
+                        .rc_hub
+                        .set_agent_enforces_idle(agent_id, caps.has_rpc(RpcCap::IdleTimeout));
+                    // FR-99 P3b — and its lock word.
+                    state
+                        .rc_hub
+                        .set_agent_honours_lock_on_end(agent_id, caps.has_rpc(RpcCap::LockOnEnd));
+                    // FR-128 — and its `auto` word.
+                    state.rc_hub.set_agent_honours_rc_overlay_auto(
+                        agent_id,
+                        caps.has_rpc(RpcCap::RcOverlayAuto),
+                    );
+                    // FR-94 — the SYSTEM service came up, was
+                    // anchored, or went away while this worker
+                    // stayed connected: route the next command
+                    // by what the device says now.
+                    state
+                        .rc_hub
+                        .set_agent_exec_system_support(agent_id, caps.has_rpc(RpcCap::ExecSystem));
+                    // FR-105 — and its SSH word, for the
+                    // same reason.
+                    state
+                        .rc_hub
+                        .set_agent_ssh_system_support(agent_id, caps.has_rpc(RpcCap::SshSystem));
+                    // FR-163 P2 — and its revoke word. The
+                    // device reads its switch at each
+                    // announcement, and the switch changes
+                    // only with the daemon's environment or
+                    // config, so at a restart.
+                    state
+                        .rc_hub
+                        .set_agent_ssh_revoke(agent_id, caps.has_rpc(RpcCap::SshRevoke));
+                    // FR-163 P2 — and its flow-end word, read
+                    // at each announcement for the same reason.
+                    state
+                        .rc_hub
+                        .set_agent_flow_end(agent_id, caps.has_rpc(RpcCap::TunnelFlowEnd));
+                    // FR-92 — the owner re-allowed keep busy on
+                    // the device, so its word reappeared: hand it
+                    // the org's policy NOW, or a deny made while
+                    // the word was absent would never reach it.
+                    // Only on the reappearance — caps are also
+                    // re-announced for the record word and the
+                    // worker's permissions.
+                    let keep_busy = advertises_keep_busy(caps);
+                    let had_keep_busy = state
+                        .rc_hub
+                        .set_agent_keep_busy_support(agent_id, keep_busy);
+                    if keep_busy && !had_keep_busy {
+                        push_keep_busy_policy_on_connect(
+                            &state,
+                            tenant_id,
+                            agent_id,
+                            &registered_tx,
+                        )
+                        .await;
+                    }
+                }
+                match state
+                    .agents
+                    .touch_heartbeat(
+                        agent_id,
+                        warm_relay.as_deref(),
+                        companion_version.as_deref(),
+                        keep_busy.as_ref(),
+                        power.as_ref(),
+                    )
+                    .await
+                {
+                    // FR-92 P7 — the row as it was BEFORE this
+                    // beat came back with the write: an edge
+                    // between its brief and this one is a
+                    // history row (the device's claim). Inline,
+                    // not spawned: edges are rare, and two
+                    // beats' edges must land in order.
+                    //
+                    // ⚠️ `tenant_id` / `agent_id` are the
+                    // authenticated socket's, never the frame's.
+                    Ok(Some(before)) => {
+                        crate::keep_busy::record_device_edge(
+                            &state,
+                            tenant_id,
+                            agent_id,
+                            &before,
+                            keep_busy.as_ref(),
+                        )
+                        .await;
+                    }
+                    Ok(None) => {
+                        debug!(%agent_id, "heartbeat for a device row that is gone");
+                    }
+                    Err(e) => {
+                        warn!(%agent_id, %e, "agent touch_heartbeat failed");
+                    }
+                }
+                // C4 stage 2 (PR-B) — the warm leg mirrored onto
+                // the overlay-node row is `network`'s write
+                // (FR-69 P5c): its lifecycle does it.
+                for (_, lc) in &lifecycles {
+                    lc.heartbeat(&actx, warm_relay.as_deref()).await;
+                }
+                if state.settings.stats.enabled {
+                    let unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    // Wave 2 — the per-peer edges ride the
+                    // same block; pulled out before `sys`
+                    // is consumed below.
+                    let mesh_links: Vec<bson::Document> = sys
+                        .as_ref()
+                        .map(|s| s.links.iter().map(mesh_link_doc).collect())
+                        .unwrap_or_default();
+                    let sys_doc = sys.map(|s| machine_sys_doc(&s, srflx_count));
+                    if let Err(e) = state
+                        .stats
+                        .upsert_machine_sample(tenant_id, agent_id, unix, active_sessions, sys_doc)
+                        .await
+                    {
+                        debug!(%agent_id, %e, "machine sample persist failed");
+                    }
+                    // Wave 2 — this agent's view of the
+                    // mesh, replaced whole (one row per
+                    // agent). Kept OUT of the minute
+                    // buckets: it's current-state, not a
+                    // time series, and the graph reads
+                    // the newest snapshot per agent.
+                    if !mesh_links.is_empty()
+                        && let Err(e) = state
+                            .stats
+                            .upsert_mesh_snapshot(tenant_id, agent_id, &mesh_links)
+                            .await
+                    {
+                        debug!(%agent_id, %e, "mesh snapshot persist failed");
+                    }
+                }
+            }
+        }
+    };
+    tokio::pin!(handling);
+    // It has ended, and must not be polled again.
+    let mut handled = false;
 
     // Read loop. rc.53: wrapped in `tokio::select!` so the Hub's
     // displacement-cancel notify exits this loop within milliseconds
@@ -741,6 +1192,11 @@ pub async fn handle_agent_socket(
                 break end;
             }
             _ = liveness.tick() => {
+                // A device that is not read has not gone silent: the deadline
+                // starts anew with the reading.
+                if ahead.is_full() {
+                    last_rx = std::time::Instant::now();
+                }
                 let elapsed = last_rx.elapsed();
                 if elapsed > rx_deadline {
                     let elapsed_s = elapsed.as_secs();
@@ -750,7 +1206,27 @@ pub async fn handle_agent_socket(
                 }
                 continue;
             }
-            maybe_msg = socket_rx.next() => {
+            // #5600 — the database answers again, and did not take what this device said.
+            () = in_vain.due() => {
+                if said_in_vain::ends_now(&state, &actx, &in_vain).await {
+                    break SocketEnd::SaidInVain;
+                }
+            }
+            // Ahead of the reading: what has come is handled before more is taken in.
+            said = &mut handling => {
+                handled = true;
+                break match said {
+                    Some(Asleep(sleep)) => {
+                        announced_sleep = sleep;
+                        SocketEnd::Sleep
+                    }
+                    None => SocketEnd::StreamEnd,
+                };
+            }
+            maybe_msg = async {
+                ahead.room().await;
+                socket_rx.next().await
+            } => {
                 let Some(msg) = maybe_msg else { break SocketEnd::StreamEnd };
                 // EVERY inbound frame proves the leg alive — including
                 // Pings/Pongs/Binary (the catch-all below).
@@ -758,473 +1234,37 @@ pub async fn handle_agent_socket(
                 match msg {
                     Ok(Message::Text(text)) => match serde_json::from_str::<ClientMsg>(&text) {
                         Ok(parsed) => {
-                            // FR-69 P5c — every message has ONE owner
-                            // (`ClientMsg::namespace()`). Fleet's own arms run
-                            // below; `remote`'s and `network`'s run through the
-                            // handlers their modules registered on the core —
-                            // the tunnel relays, the overlay relay, the probe
-                            // report, the DERP ticket, SSH, key rotation, the
-                            // session stats. A handler hands back what it did
-                            // not consume, and that reaches the Hub's own
-                            // dispatch below exactly as before.
-                            let parsed = match parsed.namespace() {
-                                Owner::Fleet => parsed,
-                                owner => match state.agent_socket.handler(owner.id()) {
-                                    Some(handler) => match handler.handle(&actx, parsed).await {
-                                        Some(rest) => rest,
-                                        None => continue,
-                                    },
-                                    None => {
-                                        debug!(
-                                            %agent_id, owner = owner.id(),
-                                            "no agent-socket handler registered for this owner — the message reaches the Hub dispatch"
-                                        );
-                                        parsed
-                                    }
-                                },
-                            };
-                            // Fleet RPC. Rebinding through a `match` rather
-                            // than two `if let`s keeps `parsed` un-moved on
-                            // the fall-through path that still reaches the
-                            // Hub dispatch below.
-                            let parsed = match parsed {
-                                // A command's answer — resolve whoever is
-                                // parked on it, when this device is the one its
-                                // command went to (#4676). An unknown id is
-                                // normal: that caller already hit its deadline.
-                                ClientMsg::RpcResult {
-                                    request_id,
-                                    exit_code,
-                                    stdout,
-                                    stderr,
-                                    truncated,
-                                    duration_ms,
-                                    error,
-                                } => {
-                                    let delivery = state.rc_hub.deliver_exec_result(
-                                        agent_id,
-                                        &request_id,
-                                        roomler_ai_remote_control::models::ExecOutcome {
-                                            exit_code,
-                                            stdout,
-                                            stderr,
-                                            truncated,
-                                            duration_ms,
-                                            error,
-                                            // FR-94 — a worker's result says
-                                            // nothing about its identity; the
-                                            // audit's `ran_as` is the server's
-                                            // own routing decision.
-                                            ran_as: None,
-                                        },
-                                    );
-                                    results.say(agent_id, &request_id, delivery);
-                                    continue;
-                                }
-                                // A device asking to run something on ANOTHER
-                                // device (`roomler exec`). Spawned: the
-                                // target's command can take minutes and this
-                                // is the REQUESTING agent's read loop.
-                                ClientMsg::RpcExecRequest {
-                                    request_id,
-                                    target,
-                                    shell,
-                                    command,
-                                    timeout_ms,
-                                } => {
-                                    let state = state.clone();
-                                    let reply_tx = registered_tx.clone();
-                                    tokio::spawn(async move {
-                                        handle_agent_exec_request(
-                                            &state, tenant_id, agent_id, request_id, target, shell,
-                                            command, timeout_ms, reply_tx,
-                                        )
-                                        .await;
-                                    });
-                                    continue;
-                                }
-                                // FR-168 — a device asking to push an update
-                                // to OTHER devices (`roomler update push`).
-                                // Spawned: the targets' reads and rows take
-                                // time, and this is the REQUESTING agent's
-                                // read loop. `tenant_id` and `agent_id` are
-                                // this authenticated socket's, never the
-                                // frame's.
-                                ClientMsg::UpdateRequest {
-                                    request_id,
-                                    targets,
-                                    pin,
-                                } => {
-                                    let state = state.clone();
-                                    let reply_tx = registered_tx.clone();
-                                    tokio::spawn(async move {
-                                        let answer = crate::update_push::handle_request(
-                                            &state, tenant_id, agent_id, request_id, targets, pin,
-                                        )
-                                        .await;
-                                        if reply_tx.try_send(answer).is_err() {
-                                            warn!(%agent_id,
-                                                "rc:update.response undeliverable — origin WS gone");
-                                        }
-                                    });
-                                    continue;
-                                }
-                                // Remote config — the device's own account of
-                                // what it did with a pushed desired-config
-                                // (`docs/remote-config.md`). Recorded on the
-                                // agent row rather than in `config_audit`:
-                                // that collection holds the SERVER's decisions
-                                // and is authoritative, while this is a claim
-                                // by a host that may be compromised. Folding
-                                // them together would leave a reader unable to
-                                // tell which is which.
-                                //
-                                // ⚠️ `tenant_id` / `agent_id` come from the
-                                // authenticated WS, never the frame, so a
-                                // device can only report about itself.
-                                ClientMsg::ConfigStatus {
-                                    revision,
-                                    outcome,
-                                    live,
-                                    needs_restart,
-                                    held,
-                                    detail,
-                                } => {
-                                    let state = state.clone();
-                                    tokio::spawn(async move {
-                                        record_config_report(
-                                            &state,
-                                            tenant_id,
-                                            agent_id,
-                                            revision,
-                                            outcome,
-                                            live,
-                                            needs_restart,
-                                            held,
-                                            detail,
-                                        )
-                                        .await;
-                                    });
-                                    continue;
-                                }
-                                // FR-55 P4 — the device is going to sleep. It is
-                                // a goodbye: record why, then leave the loop so
-                                // the ordinary teardown runs NOW (the Hub
-                                // unregistration, the Offline write, the offline
-                                // transition), instead of the device reading
-                                // online until the receive deadline reaps a
-                                // socket nobody will answer. The agent closes its
-                                // side as well, so a server that cannot decode
-                                // the notice still sees the close.
-                                //
-                                // Inline, not spawned: the record must be on the
-                                // row before the offline event tells a dashboard
-                                // to look. ⚠️ `agent_id` is the authenticated
-                                // socket's, and the write is keyed by this
-                                // connection's hello (`conn_id`): a displaced
-                                // connection cannot mark a reconnected device
-                                // asleep.
-                                ClientMsg::AgentSleeping { power } => {
-                                    info!(
-                                        %agent_id,
-                                        policy = %power.policy,
-                                        on_ac = ?power.on_ac,
-                                        held = power.held,
-                                        "agent is going to sleep — closing its socket as the goodbye (FR-55 P4)"
-                                    );
-                                    let notice = roomler_ai_remote_control::models::SleepNotice {
-                                        at: bson::DateTime::now(),
-                                        power,
-                                    };
-                                    match state.agents.record_sleep(agent_id, &conn_id, &notice).await {
-                                        Ok(true) => {
-                                            announced_sleep = roomler_ai_remote_control::models::SleepView::of(
-                                                Some(&notice),
-                                                false,
-                                            );
-                                        }
-                                        Ok(false) => debug!(
-                                            %agent_id,
-                                            "sleep notice from a connection that no longer holds the row — not recorded"
-                                        ),
-                                        Err(e) => warn!(%agent_id, %e, "agent record_sleep failed"),
-                                    }
-                                    break SocketEnd::Sleep;
-                                }
-                                other => other,
-                            };
-                            // Phase 7: refresh last_seen_at on every heartbeat. Hub
-                            // dispatch is a no-op for AgentHeartbeat (handled here);
-                            // we still call dispatch so any future routing logic
-                            // (e.g. metrics fan-out) only needs one entry point.
-                            // Stats PR-1: destructure the fields BEFORE `parsed`
-                            // moves into dispatch — the sample ingest below needs
-                            // them. The legacy rss/cpu scalars are hardcoded 0 on
-                            // every shipped agent, so they are deliberately NOT
-                            // persisted (a real zero must stay distinguishable
-                            // from "not measured"; the v2 `sys` block covers it).
-                            let heartbeat_sessions = if let ClientMsg::AgentHeartbeat {
-                                active_sessions,
-                                sys,
-                                srflx_count,
-                                warm_relay,
-                                companion_version,
-                                caps,
-                                keep_busy,
-                                power,
-                                ..
-                            } = &parsed
+                            // Phase A-1 — refresh the presence claim, gated
+                            // on STILL holding the hub slot (an admin-kicked
+                            // agent whose socket lingers must not re-assert
+                            // a record the hub no longer serves).
+                            // #4062 — beside the loop, one at a time: a
+                            // Redis that does not answer must not hold the
+                            // device's next frame for the 3 s bound, and
+                            // the next heartbeat refreshes it anyway.
+                            // #5600 — as the heartbeat is read, not once its
+                            // writes are done: the record runs out after 90 s,
+                            // and then the other pods take a device for gone
+                            // that said all the while that it is there.
+                            if matches!(parsed, ClientMsg::AgentHeartbeat { .. })
+                                && state.rc_hub.is_agent_online(agent_id)
+                                && presence_refresh
+                                    .as_ref()
+                                    .is_none_or(|refresh| refresh.is_finished())
+                                && let (Some(redis), Some(token)) =
+                                    (&state.redis_pubsub, &presence_token)
                             {
-                                Some((
-                                    *active_sessions,
-                                    sys.clone(),
-                                    *srflx_count,
-                                    warm_relay.clone(),
-                                    companion_version.clone(),
-                                    caps.clone(),
-                                    (keep_busy.clone(), power.clone()),
-                                ))
-                            } else {
-                                None
-                            };
-                            if let Err(e) = state.rc_hub.dispatch(&ctx, parsed) {
-                                warn!(%agent_id, %e, "rc:* dispatch failed (agent)");
-                            }
-                            if let Some((
-                                active_sessions,
-                                sys,
-                                srflx_count,
-                                warm_relay,
-                                companion_version,
-                                caps,
-                                (keep_busy, power),
-                            )) = heartbeat_sessions
-                            {
-                                // FR-43 P2c — an agent announces changed
-                                // capabilities here because caps otherwise
-                                // travel only in `rc:agent.hello`, and a macOS
-                                // daemon's GUI worker attaches after that.
-                                //
-                                // ⚠️ `None` means "no news", NOT "no
-                                // capabilities": the stored blob must be left
-                                // alone, the same rule as `permissions`' own
-                                // `None` vs `Some([])`.
-                                if let Some(caps) = caps.as_ref()
-                                    && let Err(e) =
-                                        state.agents.update_capabilities(agent_id, caps).await
-                                {
-                                    warn!(%agent_id, %e, "agent update_capabilities failed");
-                                }
-                                // FR-85 P3 — the device's owner switches remote
-                                // recording on or off while connected, and the
-                                // agent re-announces its caps here. Without this
-                                // the hub would keep the hello's answer until the
-                                // next reconnect: an owner's OFF would still let
-                                // controllers ask for RECORD (the device refuses
-                                // them, but the grant should not say yes), and an
-                                // ON would do nothing. Same `None` rule as above.
-                                if let Some(caps) = caps.as_ref() {
-                                    state.rc_hub.set_agent_record_support(
-                                        agent_id,
-                                        crate::hub::RecordSupport::from_caps(caps),
-                                    );
-                                    // FR-99 — the owner switches privacy mode
-                                    // on or off while connected: the same
-                                    // reasoning, and an OFF must stop the
-                                    // next grant at once.
-                                    state.rc_hub.set_agent_privacy_support(
-                                        agent_id,
-                                        crate::hub::PrivacySupport::from_caps(caps),
-                                    );
-                                    // FR-101 P2 — and whether its prompt names
-                                    // `ask` features, for an agent that updated
-                                    // its words without reconnecting.
-                                    state.rc_hub.set_agent_asks_features(
-                                        agent_id,
-                                        caps.has_rpc(RpcCap::SessionPolicy),
-                                    );
-                                    // FR-101 P2b — and its floor: a new
-                                    // `off` reaches the next grant at once.
-                                    state.rc_hub.set_agent_device_session_policy(
-                                        agent_id,
-                                        caps.session_policy,
-                                    );
-                                    // FR-101 P4b-2 — and its idle word.
-                                    state.rc_hub.set_agent_enforces_idle(
-                                        agent_id,
-                                        caps.has_rpc(RpcCap::IdleTimeout),
-                                    );
-                                    // FR-99 P3b — and its lock word.
-                                    state.rc_hub.set_agent_honours_lock_on_end(
-                                        agent_id,
-                                        caps.has_rpc(RpcCap::LockOnEnd),
-                                    );
-                                    // FR-128 — and its `auto` word.
-                                    state.rc_hub.set_agent_honours_rc_overlay_auto(
-                                        agent_id,
-                                        caps.has_rpc(RpcCap::RcOverlayAuto),
-                                    );
-                                    // FR-94 — the SYSTEM service came up, was
-                                    // anchored, or went away while this worker
-                                    // stayed connected: route the next command
-                                    // by what the device says now.
-                                    state.rc_hub.set_agent_exec_system_support(
-                                        agent_id,
-                                        caps.has_rpc(RpcCap::ExecSystem),
-                                    );
-                                    // FR-105 — and its SSH word, for the
-                                    // same reason.
-                                    state.rc_hub.set_agent_ssh_system_support(
-                                        agent_id,
-                                        caps.has_rpc(RpcCap::SshSystem),
-                                    );
-                                    // FR-163 P2 — and its revoke word. The
-                                    // device reads its switch at each
-                                    // announcement, and the switch changes
-                                    // only with the daemon's environment or
-                                    // config, so at a restart.
-                                    state.rc_hub.set_agent_ssh_revoke(
-                                        agent_id,
-                                        caps.has_rpc(RpcCap::SshRevoke),
-                                    );
-                                    // FR-163 P2 — and its flow-end word, read
-                                    // at each announcement for the same reason.
-                                    state.rc_hub.set_agent_flow_end(
-                                        agent_id,
-                                        caps.has_rpc(RpcCap::TunnelFlowEnd),
-                                    );
-                                    // FR-92 — the owner re-allowed keep busy on
-                                    // the device, so its word reappeared: hand it
-                                    // the org's policy NOW, or a deny made while
-                                    // the word was absent would never reach it.
-                                    // Only on the reappearance — caps are also
-                                    // re-announced for the record word and the
-                                    // worker's permissions.
-                                    let keep_busy = advertises_keep_busy(caps);
-                                    let had_keep_busy = state
-                                        .rc_hub
-                                        .set_agent_keep_busy_support(agent_id, keep_busy);
-                                    if keep_busy && !had_keep_busy {
-                                        push_keep_busy_policy_on_connect(
-                                            &state,
-                                            tenant_id,
-                                            agent_id,
-                                            &registered_tx,
-                                        )
-                                        .await;
-                                    }
-                                }
-                                match state
-                                    .agents
-                                    .touch_heartbeat(
-                                        agent_id,
-                                        warm_relay.as_deref(),
-                                        companion_version.as_deref(),
-                                        keep_busy.as_ref(),
-                                        power.as_ref(),
-                                    )
-                                    .await
-                                {
-                                    // FR-92 P7 — the row as it was BEFORE this
-                                    // beat came back with the write: an edge
-                                    // between its brief and this one is a
-                                    // history row (the device's claim). Inline,
-                                    // not spawned: edges are rare, and two
-                                    // beats' edges must land in order.
-                                    //
-                                    // ⚠️ `tenant_id` / `agent_id` are the
-                                    // authenticated socket's, never the frame's.
-                                    Ok(Some(before)) => {
-                                        crate::keep_busy::record_device_edge(
-                                            &state,
-                                            tenant_id,
-                                            agent_id,
-                                            &before,
-                                            keep_busy.as_ref(),
-                                        )
-                                        .await;
-                                    }
-                                    Ok(None) => {
-                                        debug!(%agent_id, "heartbeat for a device row that is gone");
-                                    }
-                                    Err(e) => {
-                                        warn!(%agent_id, %e, "agent touch_heartbeat failed");
-                                    }
-                                }
-                                // C4 stage 2 (PR-B) — the warm leg mirrored onto
-                                // the overlay-node row is `network`'s write
-                                // (FR-69 P5c): its lifecycle does it.
-                                for (_, lc) in &lifecycles {
-                                    lc.heartbeat(&actx, warm_relay.as_deref()).await;
-                                }
-                                if state.settings.stats.enabled {
-                                    let unix = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_secs()
-                                        as i64;
-                                    // Wave 2 — the per-peer edges ride the
-                                    // same block; pulled out before `sys`
-                                    // is consumed below.
-                                    let mesh_links: Vec<bson::Document> = sys
-                                        .as_ref()
-                                        .map(|s| s.links.iter().map(mesh_link_doc).collect())
-                                        .unwrap_or_default();
-                                    let sys_doc = sys.map(|s| machine_sys_doc(&s, srflx_count));
-                                    if let Err(e) = state
-                                        .stats
-                                        .upsert_machine_sample(
-                                            tenant_id,
-                                            agent_id,
-                                            unix,
-                                            active_sessions,
-                                            sys_doc,
-                                        )
-                                        .await
+                                let (redis, token) = (redis.clone(), token.clone());
+                                let agent_hex = agent_hex.clone();
+                                presence_refresh = Some(tokio::spawn(async move {
+                                    if let Err(e) =
+                                        redis.agent_presence_set(&agent_hex, &token).await
                                     {
-                                        debug!(%agent_id, %e, "machine sample persist failed");
+                                        debug!(agent_id = %agent_hex, %e, "agent presence refresh failed");
                                     }
-                                    // Wave 2 — this agent's view of the
-                                    // mesh, replaced whole (one row per
-                                    // agent). Kept OUT of the minute
-                                    // buckets: it's current-state, not a
-                                    // time series, and the graph reads
-                                    // the newest snapshot per agent.
-                                    if !mesh_links.is_empty()
-                                        && let Err(e) = state
-                                            .stats
-                                            .upsert_mesh_snapshot(tenant_id, agent_id, &mesh_links)
-                                            .await
-                                    {
-                                        debug!(%agent_id, %e, "mesh snapshot persist failed");
-                                    }
-                                }
-                                // Phase A-1 — refresh the presence claim, gated
-                                // on STILL holding the hub slot (an admin-kicked
-                                // agent whose socket lingers must not re-assert
-                                // a record the hub no longer serves).
-                                // #4062 — beside the loop, one at a time: a
-                                // Redis that does not answer must not hold the
-                                // device's next frame for the 3 s bound, and
-                                // the next heartbeat refreshes it anyway.
-                                if state.rc_hub.is_agent_online(agent_id)
-                                    && presence_refresh
-                                        .as_ref()
-                                        .is_none_or(|refresh| refresh.is_finished())
-                                    && let (Some(redis), Some(token)) =
-                                        (&state.redis_pubsub, &presence_token)
-                                {
-                                    let (redis, token) = (redis.clone(), token.clone());
-                                    let agent_hex = agent_hex.clone();
-                                    presence_refresh = Some(tokio::spawn(async move {
-                                        if let Err(e) =
-                                            redis.agent_presence_set(&agent_hex, &token).await
-                                        {
-                                            debug!(agent_id = %agent_hex, %e, "agent presence refresh failed");
-                                        }
-                                    }));
-                                }
+                                }));
                             }
+                            ahead.put(parsed, text.len());
                         }
                         Err(e) => {
                             debug!(%agent_id, %e, "ignoring non-rc:* message on agent socket");
@@ -1238,6 +1278,54 @@ pub async fn handle_agent_socket(
                     _ => {}
                 }
             }
+        }
+    };
+    // #5600 — what was read before the device's own end of the socket is handled, in its
+    // order, before anything is torn down: a beat that is written after the teardown's
+    // Offline would say that the device is there. After any other end the messages that
+    // wait are dropped, as the ones that were not read yet are. The message in hand goes
+    // on to its end either way: a write that is given up half way can still land.
+    let end = if handled {
+        end
+    } else {
+        let hung_up = matches!(
+            end,
+            SocketEnd::StreamEnd
+                | SocketEnd::Close { .. }
+                | SocketEnd::CloseNoFrame
+                | SocketEnd::Error { .. }
+        );
+        let rest = if hung_up {
+            ahead.end();
+            tokio::select! {
+                biased;
+                _ = cancel.notified() => None,
+                rest = &mut handling => Some(rest),
+                () = tokio::time::sleep(REST_WITHIN) => None,
+            }
+        } else {
+            None
+        };
+        let rest = match rest {
+            Some(rest) => rest,
+            None => {
+                let dropped = ahead.stop();
+                if dropped > 0 {
+                    info!(
+                        %agent_id, dropped, cause = %end.cause(),
+                        "the agent WS ended with messages that wait; they are dropped"
+                    );
+                }
+                handling.await
+            }
+        };
+        match rest {
+            Some(Asleep(sleep)) => {
+                announced_sleep = sleep;
+                // Any other end stands: the teardown goes by it.
+                if hung_up { SocketEnd::Sleep } else { end }
+            }
+            None => end,
         }
     };
 
@@ -1267,6 +1355,15 @@ pub async fn handle_agent_socket(
     )
     .await;
 }
+
+/// #5600 — how long the messages that wait as a device ends its socket may take
+/// altogether. In this time they are handled, or the database is away, and then the
+/// device's next connection says everything anew.
+const REST_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// FR-55 P4 — the device said that it goes to sleep, which ends its socket; with what
+/// the row has of it, if it was written.
+struct Asleep(Option<roomler_ai_remote_control::models::SleepView>);
 
 /// #4685 — what a registered connection's [`teardown`] needs. The read
 /// loop's ends and the registration's refusal end through the same one.
@@ -2200,7 +2297,7 @@ pub async fn ws_upgrade_agent(
             stamp_unless_budget_ended(&state, agent_id, token_exp, permit.as_ref()).await;
             // FR-69 P5c — the socket is the fleet module's; the host keeps
             // the upgrade and the role gate (D7), the module runs the loop.
-            handle_agent_socket(
+            away::noticing(handle_agent_socket(
                 state.clone(),
                 socket,
                 agent_id,
@@ -2209,7 +2306,7 @@ pub async fn ws_upgrade_agent(
                 tid,
                 generation,
                 permit,
-            )
+            ))
             .await;
         })
 }

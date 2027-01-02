@@ -110,9 +110,12 @@ pub mod removal;
 pub mod resume_scope;
 /// FR-155 P1e — the work a token rotation's commit starts.
 pub mod rotation_work;
+mod said_in_vain;
 pub mod setup_diagnostics;
 pub mod setup_release;
 pub mod socket;
+/// #5600 — what a device has said and the socket's loop has not handled yet.
+mod socket_ahead;
 /// #3517 — how an agent socket ended, for its disconnect line.
 pub(crate) mod socket_end;
 pub mod tenant_hooks;
@@ -223,6 +226,8 @@ pub struct FleetState {
     /// Here, beside the agents', because both device lists read presence
     /// through fleet, and ONE live registry is what every reader must see.
     pub tunnel_client_sockets: Arc<agent::TunnelClientSockets>,
+    /// #5600 — the connections this pod ended because what their device said was lost.
+    pub said_in_vain_ends: Arc<said_in_vain::Ends>,
     /// P4 — per-tenant `device:presence` batching + member-list cache.
     pub presence_fanout: Arc<presence::PresenceFanout>,
     /// PR-1 rehome — owner-side per-agent nudge pacing (cooldown trio).
@@ -425,6 +430,7 @@ impl Module for FleetState {
             rc_hub,
             agent_presence_tokens: Arc::new(DashMap::new()),
             tunnel_client_sockets: Arc::new(agent::TunnelClientSockets::default()),
+            said_in_vain_ends: Arc::default(),
             presence_fanout: Arc::new(presence::PresenceFanout::default()),
             agent_nudge_cooldowns: Arc::new(DashMap::new()),
             agent_nudge_throttle: Arc::new(DashMap::new()),

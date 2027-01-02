@@ -9,7 +9,7 @@ use tracing::trace;
 #[derive(Debug, Error)]
 pub enum DaoError {
     #[error("MongoDB error: {0}")]
-    Mongo(#[from] mongodb::error::Error),
+    Mongo(#[source] mongodb::error::Error),
     #[error("BSON serialization error: {0}")]
     BsonSer(#[from] bson::ser::Error),
     #[error("BSON deserialization error: {0}")]
@@ -40,6 +40,13 @@ pub enum DaoError {
 }
 
 pub type DaoResult<T> = Result<T, DaoError>;
+
+impl From<mongodb::error::Error> for DaoError {
+    fn from(e: mongodb::error::Error) -> Self {
+        super::away::note(&e);
+        DaoError::Mongo(e)
+    }
+}
 
 impl DaoError {
     /// Whether a row was read and does not decode. Every other try reads the same row,

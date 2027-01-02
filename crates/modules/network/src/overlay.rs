@@ -658,24 +658,21 @@ async fn handle_overlay_join(
     // public key, and the half of a rotation the control plane can vouch for
     // (a `rc:agent.key_rotated` report is a claim; this join is the proof).
     // Stamped on every join, not only after a rotation, so the dashboard can
-    // always show the key. Best-effort, off the netmap path.
+    // always show the key. Best-effort, and awaited (#5600): where an outage
+    // of the database takes it, the join is not whole, and the device joins again.
     if let NodeIdentity::Agent(agent_id) = ident {
         let identity = roomler_ai_remote_control::models::OverlayIdentity {
             public_key: self_node.wg_public_key.clone(),
             key_epoch: self_node.key_epoch,
             joined_at: bson::DateTime::now(),
         };
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = st
-                .fleet
-                .agents
-                .record_overlay_identity(tenant_id, agent_id, &identity)
-                .await
-            {
-                warn!(%tenant_id, %agent_id, %e, "overlay.join: overlay_identity write failed");
-            }
-        });
+        let agents = &state.fleet.agents;
+        if let Err(e) = agents
+            .record_overlay_identity(tenant_id, agent_id, &identity)
+            .await
+        {
+            warn!(%tenant_id, %agent_id, %e, "overlay.join: overlay_identity write failed");
+        }
     }
 
     true

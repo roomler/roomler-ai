@@ -1140,6 +1140,13 @@ pub struct RcSettings {
     /// `ROOMLER__RC__TUNNEL_RESUME_SECS`.
     #[serde(default)]
     pub tunnel_resume_secs: u64,
+    /// #5600 — the least time, in seconds, from the database's first answer after an
+    /// outage to the end of a device's connection on which something was lost that the
+    /// device says only once (its join, a relayed address). The longest is 2.25 times it,
+    /// and a connection is not ended while a session, a command or a tunnel lives on it.
+    /// Default 16; 0 ends none. Env: `ROOMLER__RC__SAID_IN_VAIN_SECS`.
+    #[serde(default = "default_said_in_vain_secs")]
+    pub said_in_vain_secs: u64,
     /// FR-157 P2 — read a Mac's screen-worker word (`capabilities.gui_worker`):
     /// the `gui_workers` counts in the org and platform overviews, the device
     /// list's `?gui_worker=` filter, and the word in the device list's rows.
@@ -1322,6 +1329,10 @@ fn default_agent_token_ttl_secs() -> u64 {
     365 * 24 * 60 * 60
 }
 
+fn default_said_in_vain_secs() -> u64 {
+    16
+}
+
 fn default_access_recheck_secs() -> u64 {
     60
 }
@@ -1358,6 +1369,7 @@ impl Default for RcSettings {
             session_slots: false,
             session_resume_secs: 0,
             tunnel_resume_secs: 0,
+            said_in_vain_secs: default_said_in_vain_secs(),
             gui_worker_read: true,
             tunnel_instance_id: true,
             control_ws_handover: default_control_ws_handover(),
@@ -2066,6 +2078,7 @@ impl Settings {
             .set_default("rc.session_slots", false)?
             .set_default("rc.session_resume_secs", 0)?
             .set_default("rc.tunnel_resume_secs", 0)?
+            .set_default("rc.said_in_vain_secs", default_said_in_vain_secs())?
             .set_default("rc.gui_worker_read", true)?
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?

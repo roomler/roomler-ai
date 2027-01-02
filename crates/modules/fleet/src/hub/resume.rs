@@ -441,6 +441,22 @@ impl Hub {
             .and_then(|a| a.resume_window)
     }
 
+    /// #5600 — what this hub would end with the device's connection: a session that
+    /// [`Self::detach_agent_sessions`] would not keep, or a command whose caller waits.
+    pub(crate) fn ends_with_the_connection(&self, agent_id: ObjectId) -> Option<&'static str> {
+        let window = self.agent_resume_window(agent_id).is_some();
+        let session = self.inner.sessions.iter().any(|e| {
+            let s = e.value().lock();
+            s.agent_id == agent_id && !(window && super::hold::held_for_viewer(&s))
+        });
+        if session {
+            return Some("session");
+        }
+        let commands = self.exec_holders(None);
+        let command = commands.iter().any(|call| call.agent_id == agent_id);
+        command.then_some("command")
+    }
+
     /// The session, when this hub holds it for `agent_id`.
     fn held_for(
         &self,
