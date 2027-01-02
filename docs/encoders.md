@@ -682,7 +682,7 @@ tell a copy, #4921), each compared byte for byte with D3D11's `CopyResource` and
 | `cross_adapter:<cell>`, one per NVENC cell | the frame crosses a cross-adapter heap to a landing texture on the NVIDIA adapter unchanged, and that cell takes landed frames as its GPU input and encodes two |
 
 The cells are those whose GPU-input form the `gpu` phase proved
-(`proven_nvenc`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:512`), because the
+(`proven_nvenc`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:513`), because the
 route hands an encoder GPU frames. That phase proves a cell only where `zero_copy` admits it,
 and FR-132's default list ships empty, so on a host with the switch unset the child carries
 the frame to no cell and proves `copy_readback` alone. The state then reads `proven` with no
@@ -880,7 +880,7 @@ proved `copy_readback`; with it, every form proved, as the service's own run had
 ### The `gpu-shared` phase: a cell's GPU input on a second device (FR-167 R5)
 
 A QSV cell's GPU input is a frame pool derived from the capture's own D3D11 device
-(`QsvGpuInput::open`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:334`). A capture rebuild
+(`QsvGpuInput::open`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:335`). A capture rebuild
 (a lock edge, a desktop switch, `ACCESS_LOST`) makes a new device, and the encoder reopens on it
 (`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:3001`), which blocks for
 0.6-0.9 s on Iris Xe. R5 gives the encoder a device of its own
@@ -977,9 +977,9 @@ at every session's end.
 | ended clean with no answer | `failed: it ended with no answer` | `warn` |
 | never started: a probe child stuck in a driver, no path to its own binary, a failed spawn, no thread | `failed: not started: …` | `warn` |
 
-**The gate** (`shared_gate`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:201`).
+**The gate** (`shared_gate`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:202`).
 `gpu_input::plan` reads every gate at an encoder's open
-(`agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:132`). After the probe's proof and R17's landed
+(`agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:133`). After the probe's proof and R17's landed
 mark, a device that carries R5's mark (`shared_mark`,
 `agents/roomlerd/src/capture/gpu_shared.rs:134`) also needs the cell's `gpu-shared` proof from
 this process. Without it the cell takes CPU frames, `input_reason=unproven`, and the warn line's
@@ -2078,7 +2078,7 @@ flowchart LR
   subgraph gpu["GPU input (zero_copy, a proven QSV cell)"]
     A2[duplication surface] -->|CopyResource| B2[pool texture, same device]
     B2 -->|"VideoProcessorBlt, BT.601 limited"| C2[NV12 texture]
-    C2 -->|CopySubresourceRegion| D2[QSV pool slice]
+    C2 -->|"CopySubresourceRegion:<br/>the picture, then its edge"| D2["QSV pool slice (16-aligned)"]
     D2 -->|AV_PIX_FMT_QSV| E2[QSV]
   end
   subgraph wgc["GPU input (zero_copy, a proven NVENC cell)"]
@@ -2132,6 +2132,16 @@ The session reports which form it opened and why, on the heartbeat as
   only tag the stream). Measured on an M5 Pro, the test bars then decode
   within 2 code values of the CPU path in every plane, against 21 unmarked
   ([FR-118 §5.8](fr/FR-118-gpu-resident-frames.md#58-p5--videotoolbox-takes-the-iosurface-as-built-2026-10-29)).
+- **A QSV pool slice holds the picture's edge beyond the picture**
+  (`SliceCopy`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs`). FFmpeg makes
+  the slices 16-aligned, so below 1080 or 1800 rows a slice has 8 more, which
+  the stream's header hides. Hidden rows can still show: a viewer's GPU can make
+  the colour of the last visible row from that chroma row and the next one, and
+  zero is green in YUV (#4678 is the case seen, on `hevc_vaapi`). The converter
+  writes the picture's rectangle only, so the copy into the slice repeats the
+  last two rows and columns to the slice's edges. Two, because NV12 is copied by
+  whole 2×2 chroma blocks. At 1200 or 1600 rows there is nothing to write. For a
+  frame from memory FFmpeg does the same itself.
 - **Measured** ([FR-118 §9.3](fr/FR-118-gpu-resident-frames.md#93-ac3s-pairs-2026-10-28),
   `av1_qsv` at 1920×1200 and 60 fps on a moving test pattern, 20-minute legs
   on, off, on): capture + encode fell from 14.70 to 12.30 ms per frame, and the
