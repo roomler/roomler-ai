@@ -3341,7 +3341,9 @@ own, so no borrow of it is held while the keyframe is asked. R8's VP9-444 loop (
 take `gate`: its lock edge runs on the shell's side and its overlay on the capture reader's. Its
 stage's frame source takes `over`, at the take and at the keepalive, and its edge is the shell's
 `lock_gate`; its hooks count the edge's key frame as `gate` does (`LockEdge`), and
-`lock_overlay::warm` reads bench mode before the stage's thread starts. Each of the eight things
+`lock_overlay::warm` reads bench mode before the stage's thread starts. The FFmpeg data-channel
+pump takes `over` too, before its plan, and its stage's source is the same one
+([`rc-media-pipeline.md`](rc-media-pipeline.md#the-lock-overlay-on-the-ffmpeg-path-spc-42)). Each of the eight things
 `gate` does, and how the fold kept it, is listed in [`rc-media-pipeline.md` §12](rc-media-pipeline.md#the-second-part-the-captures-pace-above-60-4996). In bench mode only (`ROOMLERD_BENCH`, read once a process), the lock
 frame carries the frame-number marker bottom-left, as the synthetic source paints it, and its
 blocks are the frame's damage ([`lock_overlay.rs:159`](../agents/roomlerd/src/lock_overlay.rs#L159)).

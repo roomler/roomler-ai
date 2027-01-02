@@ -654,7 +654,7 @@ Two refactors ride with it, with no switch, since R8's first part (#5008) is on 
 
 | Copy | Was | Now |
 |---|---|---|
-| The overlay gate (CPY-16) | the lock's keyframe edge and its frame swap, copied in the RTP and VP9-444 pumps | `lock_overlay::gate`, which calls `lock_overlay::over`; R8's VP9-444 loop (#5009) takes `over` for its overlay and keeps its edge on the shell's `lock_gate` (below, as folded) |
+| The overlay gate (CPY-16) | the lock's keyframe edge and its frame swap, copied in the RTP and VP9-444 pumps | `lock_overlay::gate`, which calls `lock_overlay::over`; R8's VP9-444 loop (#5009) takes `over` for its overlay and keeps its edge on the shell's `lock_gate` (below, as folded), and so does the FFmpeg path ([below](#the-lock-overlay-on-the-ffmpeg-path-spc-42)) |
 | The cadence grid (C14) | the paced slot's arithmetic, copied in the RTP, VP9-444 and FFmpeg pumps and R8's encode stage | `capture::pace::PaceGrid`; each caller keeps its own wait, and a test holds the grid to the old copy at every rate to 240 |
 
 The pumps' lines fell with them (`scripts/rc-media-ratchet.baseline`).
@@ -681,6 +681,31 @@ the switch's first read and its line stay off the pass (FR-167 D28; the D28 scan
 The cells: `peer::vp9_stage::tests::a_lock_edge_counts_its_key_frame_once` (2), the three
 overlay cells of §14 (4, 5, 8), and `vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line` (the
 warm-up before `EncodeStage::spawn`).
+
+#### The lock overlay on the FFmpeg path (SPC-42)
+
+Every pump has the lock overlay, by the one gate, `lock_overlay::over`. The FFmpeg data-channel
+pump takes it as follows:
+
+| | Its own loop | On the encode stage |
+|---|---|---|
+| Where | after the frame is chosen, a capture or a keepalive, and before the plan reads it (`media_pump_ffmpeg_dc`, `peer.rs`) | `LockOverlay` around the capture's reader, as VP9's session has it; `encode_stage::under_lock` makes the two |
+| The lock's reading | one a pass, for the overlay and for the key frame at the lock's edge | the shell's store, by `FfmpegHooks` at each encoded frame and each tick, as VP9's hooks do |
+| The capture beneath | `last_good_frame`, which the overlay never replaces | `LockOverlay::beneath` |
+
+- **Sizes.** The overlay is painted at the frame's size, before the plan and its resample. The lock
+  is read on Windows only (`lock_state::observe`), where this arm's captures hand the screen at its
+  own size, so the plan reads the same screen on either side of a lock.
+- **GPU frames.** The overlay is a frame in memory. An encoder that runs on GPU frames takes it in
+  between and goes on. One that opens on the overlay opens for frames in memory, and the first GPU
+  frame after the unlock reopens it once.
+- **SystemContext** has no overlay, as in the other pumps (FR-164 D1).
+
+The cells are `peer::overlay_cells`: every path from a capture to a viewer's encoder passes the
+gate, read from the source, so a new pump or stage without it fails; the pump's order; the hooks'
+store; the sizes. `peer::overlay_cells::real_encoder` runs a whole session over a loopback channel
+with an encoder of the computer, and decodes what the far end received. It needs a graphics card
+and FFmpeg's H.264 decoder, and says by name when it does not run.
 
 The pair at 120 and 144 on neo16's WGC and the MacBook's scrap reads the capture's delivered
 rate and its period's spread, off and on.
@@ -1359,7 +1384,7 @@ What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
   thread asks for its clock before any open, and the pass samples the screen and the shell notes
   it, so VP9's own blocks call neither `note_frame` nor `note_sample`, and its opener asks no clock.
 - ⚠️ **While the host's screen is locked, the idle limit samples the overlay.** The stage's pass
-  samples the frame its source hands it, and VP9's source is `LockOverlay`, so while the lock holds
+  samples the frame its source hands it, and each codec's source is `LockOverlay`, so while the lock holds
   the sample is the overlay the viewer sees; the old pump's `note_frame` read the capture beneath
   it. A change behind the lock is not one a watcher is watching (`session_idle`'s rule), so on the
   stage it no longer keeps a locked session from reading idle. Input still counts while the lock
@@ -1734,7 +1759,7 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/stage.rs` | R8's encode stage: `EncodeStage`, `StageEvent`, `ExitWhy`, `StageWindow`, `EVENT_DEPTH`; its seams `StageBackend`, `StageOpener`, `FrameSource` (with `keepalive`, #5009 review M1), `PacketSink`, `Followers`; R7's sink as it takes it, `DcSinkPort` |
 | `agents/roomlerd/src/encode/controller.rs` | R8's session controller: `SessionController`, `RateMove`, `OpenerGrace`, `SessionFacts`, `Stepped` |
 | `agents/roomlerd/src/encode/stage_ffmpeg.rs` | the FFmpeg encoder on the stage: `FfmpegOpener`, `OpenFn` |
-| `agents/roomlerd/src/peer/encode_stage.rs` | the session shell: `ShellHooks`, `ShellState`, `ShellParts`, `prime`, `run`, `after_exit`, `FanOutTask`, `SHELL_TICK` |
+| `agents/roomlerd/src/peer/encode_stage.rs` | the session shell: `ShellHooks`, `ShellState`, `ShellParts`, `prime`, `run`, `after_exit`, `FanOutTask`, `SHELL_TICK`; the lock overlay as a stage's source, `LockOverlay` and `under_lock` |
 | `agents/roomlerd/src/peer/encode_stage_ffmpeg.rs` | FFmpeg's hooks into the shell: `FfmpegHooks`, `Counts`; R10b's opener by rows, `open_fn` |
 | `agents/roomlerd/src/media_share.rs` | the followers as the stage reaches them (I6): `FanOutSink`, `desync_followers`; an owner's followers for its plan, `followers_of` (#5009 review m3) |
 | `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `hand_over`, `HandOff`, `B_SYNC_MS`, `SESSION_SYNC_MS`, `MAX_SYNC_MS`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
@@ -1742,7 +1767,7 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `covers` (D31's one predicate), `proves_none`, `SettleOnUnwind`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
 | `agents/roomlerd/src/encode/stage_vp9.rs` | R8 part 2's libvpx on the stage: `VpxBackend`, `VpxOpener` (R10b: `bound`), `VpxSession`, `VpxTelemetry` |
-| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `refused`, `run`, `Vp9Hooks`, `LockOverlay`, `LockEdge`, `KeyframeAsks`; R12's one stage decision before the first open, `Staging` and `Opens` (#5033), whose stage reopen reads FR-167 D32's walk again (`Opens::restage`) |
+| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `refused`, `run`, `Vp9Hooks`, `LockEdge`, `KeyframeAsks`; R12's one stage decision before the first open, `Staging` and `Opens` (#5033), whose stage reopen reads FR-167 D32's walk again (`Opens::restage`) |
 | `agents/roomlerd/src/session_idle.rs` | FR-101's screen leg in two halves, for the stage's pass, which takes no lock (R8 part 1, every codec): `sample`, `note_sample`, `armed`, `Sample` |
 | `agents/roomlerd/src/encode/controller.rs` | R8 part 2's law: `RateLaw`, `vp9_ceiling_at`, `law_paced_fps`, `unbounded_plan`, `OpenerGrace`, `spent` |
 | `agents/roomlerd/src/capture/gate.rs` | R12's one rule for who paces a capture: `Pacer`, `pull_gates` |
