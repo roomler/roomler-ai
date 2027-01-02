@@ -145,10 +145,12 @@ trait Tasks {
 ///
 /// Then the task is looked at again, after a write that failed too: a `schtasks` that
 /// was ended may have written it. One that is the system's stays, on or off as it is
-/// by then. Any other, and one that cannot be read, is deleted. The answer is then an
-/// error that says what stood there and whether it is gone; the next update tries again.
+/// by then. Any other is deleted, and so is one that cannot be read, unless the first
+/// look found the system's. The answer is then an error that says what stood there and
+/// whether it is gone; the next update tries again.
 fn make_in(tasks: &mut impl Tasks, sc: &Path) -> Result<bool> {
-    let on = match tasks.find().context("reading the task that is there")? {
+    let before = tasks.find().context("reading the task that is there")?;
+    let on = match before {
         Found::Nothing => true,
         Found::Ours { on } => on,
         Found::Anothers => {
@@ -165,6 +167,17 @@ fn make_in(tasks: &mut impl Tasks, sc: &Path) -> Result<bool> {
             return written.and_then(|()| bail!("no task stands there after it was written"));
         }
         Ok(Found::Anothers) => "another account's task".to_string(),
+        // Only SYSTEM and Administrators can change the system's, so another program
+        // has its file open. Deleted, one that is off would be on after the next update.
+        Err(e) if matches!(before, Found::Ours { .. }) => {
+            tracing::warn!(
+                task = TASK_NAME,
+                error = %format!("{e:#}"),
+                "the task could not be read again after it was written, and stays: \
+                 it was the system's before"
+            );
+            return written.map(|()| on);
+        }
         Err(e) => format!("a task that cannot be read ({e:#})"),
     };
     let said = match tasks.delete() {
@@ -493,11 +506,33 @@ mod tests {
 
     #[test]
     fn a_task_that_cannot_be_read_after_the_write_is_deleted_and_said() {
-        let (answer, done) = written_over(Found::Nothing, Err("held"));
-        let said = answer.unwrap_err();
-        assert!(said.contains("cannot be read (held)"), "{said}");
-        assert!(said.contains("is deleted"), "{said}");
-        assert_eq!(done, ["make true", "delete"]);
+        for (found, did) in [
+            (Found::Nothing, vec!["make true", "delete"]),
+            (Found::Anothers, vec!["delete", "make true", "delete"]),
+        ] {
+            let (answer, done) = written_over(found, Err("held"));
+            let said = answer.unwrap_err();
+            assert!(said.contains("cannot be read (held)"), "{said}");
+            assert!(said.contains("is deleted"), "{said}");
+            assert_eq!(done, did, "{found:?}");
+        }
+    }
+
+    /// It was the system's before, so its file is held and it is nobody else's. Off
+    /// stays off.
+    #[test]
+    fn the_systems_task_that_cannot_be_read_after_the_write_stays() {
+        for on in [true, false] {
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+            let answer = roomler_log_capture::with_default(subscriber, || {
+                written_over(Found::Ours { on }, Err("held"))
+            });
+            assert_eq!(answer, (Ok(on), vec![format!("make {on}")]));
+            let said = log.text();
+            assert!(said.contains("could not be read again"), "{said}");
+            assert!(said.contains("held"), "{said}");
+        }
     }
 
     #[test]
