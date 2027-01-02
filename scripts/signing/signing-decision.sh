@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# What a run of release-agent.yml may sign, decided here and nowhere else. Its
-# validate-version job calls this and hands the answer on as outputs; the build
-# jobs only read them.
+# What a run of release-agent.yml, release-setup.yml or release-tunnel.yml may
+# sign, decided here and nowhere else. The validate-version job of each calls
+# this and hands the answer on as outputs; the build jobs only read them.
 #
 #   bash scripts/signing/signing-decision.sh <github.ref> [signing_mode] [sign_macos]
 #

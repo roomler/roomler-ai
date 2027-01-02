@@ -9,28 +9,21 @@
 # exemption. docs/fr/FR-21
 name: Release roomler-tunnel
 
-# Builds the `roomler-tunnel` CLI binary for the desktop targets the
-# operator might run on — Linux x86_64, Linux aarch64 (FR-97 P7b), macOS
-# (universal — x86_64 + aarch64), and Windows x86_64. Outputs a plain archive
-# (tar.gz / zip) per target, plus a `.deb` per Linux arch for Debian / Ubuntu
-# installs.
+# Builds the `roomler-tunnel` CLI for Linux x86_64 and aarch64 (FR-97 P7b),
+# macOS (universal) and Windows x86_64: an archive per target, a `.deb` per Linux
+# arch. roomler-tunnel has no libvpx, scrap or enigo: any default runner builds it.
 #
-# The Windows `roomler.exe` is Authenticode-signed via
-# ./.github/actions/sign-windows (the signing job carries `environment:
-# release` — the federated credential is bound to that GitHub environment);
-# the macOS universal binary is Developer-ID-signed + notarised (NOT stapled
-# — Apple cannot staple a bare Mach-O; the curl|tar install paths never set
-# the quarantine attribute, so this only matters for browser downloads on
-# offline Macs). See docs/code-signing.md.
+# The Windows `roomler.exe` is Authenticode-signed (sign-windows; the job's
+# `environment: release` is what the federated credential is bound to), the
+# macOS binary Developer-ID-signed + notarised, NOT stapled: Apple cannot
+# staple a bare Mach-O. A dispatch from any branch but master and bump-* is a
+# test build: it signs only what it names (scripts/signing/signing-decision.sh).
+# See docs/code-signing.md.
 #
 # Triggered by:
 #  - `git push` of a tag matching `tunnel-v*` → publishes a GitHub Release
 #  - `workflow_dispatch` with `version` + optional `publish_release` →
 #    artifacts only (30-day retention) unless `publish_release=true`.
-#
-# roomler-tunnel has NO native deps beyond what `webrtc-rs` brings (rustls,
-# pure Rust). No libvpx, no scrap, no enigo. Builds compile cleanly on every
-# target's default GitHub runner.
 
 on:
   push:
@@ -46,7 +39,7 @@ on:
         type: boolean
         default: false
       signing_mode:
-        description: 'Windows signing: auto (azure if configured) | azure | local (self-signed rehearsal) | off'
+        description: 'Windows signing: auto (azure on a tag, master and bump-*, off on any other branch) | azure | local (self-signed rehearsal) | off'
         type: choice
         options: [auto, local, azure, 'off']
         default: auto
@@ -54,13 +47,16 @@ on:
         description: 'Fail the job if artifacts end up unsigned (rehearses the release-tag gate)'
         type: boolean
         default: false
+      sign_macos:
+        description: 'A test build: sign the program with the Apple keys and have it notarised too (a tag, master and bump-* always do)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
-# P3e Phase 2: single-codegen-unit release artifacts — same rationale and
-# measurements as release-agent.yml's env block (CLI 21.29 -> 15.53 MiB,
-# -27.1%; LTO loses to this on both axes here, don't "upgrade" it).
+# P3e Phase 2: one codegen unit, as in release-agent.yml's env block (CLI 21.29
+# -> 15.53 MiB, -27.1%; LTO loses to this on both axes, don't "upgrade" it).
 env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
 
@@ -75,17 +71,20 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       is_release: ${{ steps.resolve.outputs.is_release }}
+      windows_signing: ${{ steps.resolve.outputs.windows_signing }} # these three: signing-decision.sh
+      macos_signing: ${{ steps.resolve.outputs.macos_signing }}
+      seed_reuse: ${{ steps.resolve.outputs.seed_reuse }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve version + tag
         id: resolve
         shell: bash
-        # Dispatch inputs reach the script through the environment, never via
-        # `${{ }}` interpolation into the shell — interpolation pastes the raw
-        # value into the script text, so it would EXECUTE. See release-agent.yml.
+        # Dispatch inputs come through the environment, never `${{ }}` in the script: see release-agent.yml.
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
           INPUT_PUBLISH_RELEASE: ${{ github.event.inputs.publish_release }}
+          INPUT_SIGNING_MODE: ${{ github.event.inputs.signing_mode }}
+          INPUT_SIGN_MACOS: ${{ github.event.inputs.sign_macos }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
@@ -123,6 +122,7 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}"         >> "$GITHUB_OUTPUT"
           echo "is_release=${is_release}" >> "$GITHUB_OUTPUT"
+          bash scripts/signing/signing-decision.sh "$GITHUB_REF" "$INPUT_SIGNING_MODE" "$INPUT_SIGN_MACOS" | tee -a "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
   # 1. Linux x86_64 — tarball + .deb (Debian / Ubuntu)
@@ -385,12 +385,12 @@ jobs:
         with:
           binary-path:          target/release-universal/roomler
           require:              ${{ needs.validate-version.outputs.is_release == 'true' }}
-          app-p12-base64:       ${{ secrets.APPLE_DEVELOPER_ID_APP_P12_BASE64 }}
-          installer-p12-base64: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_P12_BASE64 }}
-          cert-password:        ${{ secrets.APPLE_CERT_PASSWORD }}
-          api-key-id:           ${{ secrets.APPLE_API_KEY_ID }}
-          api-issuer-id:        ${{ secrets.APPLE_API_ISSUER_ID }}
-          api-key-p8-base64:    ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          app-p12-base64:       ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_DEVELOPER_ID_APP_P12_BASE64 || '' }}
+          installer-p12-base64: ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_DEVELOPER_ID_INSTALLER_P12_BASE64 || '' }}
+          cert-password:        ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_CERT_PASSWORD || '' }}
+          api-key-id:           ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_API_KEY_ID || '' }}
+          api-issuer-id:        ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_API_ISSUER_ID || '' }}
+          api-key-p8-base64:    ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_API_KEY_P8_BASE64 || '' }}
       - name: Pack tarball
         id: tar
         shell: bash
@@ -464,7 +464,7 @@ jobs:
         with:
           files:                    target\release\roomler.exe
           description:              'Roomler CLI'
-          mode:                     ${{ github.event.inputs.signing_mode || 'auto' }}
+          mode:                     ${{ needs.validate-version.outputs.windows_signing || 'off' }}
           require:                  ${{ needs.validate-version.outputs.is_release == 'true' || github.event.inputs.require_signing == 'true' }}
           expect-subject-contains:  ${{ vars.AZURE_SIGNING_EXPECT_SUBJECT }}
           endpoint:                 ${{ vars.AZURE_SIGNING_ENDPOINT }}

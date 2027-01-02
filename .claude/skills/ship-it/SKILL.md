@@ -97,7 +97,7 @@ The updater runs what it downloads as the daemon identity: root under systemd; o
 - **Nothing after payload signing may `cargo build`**: a relink strips signatures.
 - **VERSIONINFO comes from `build.rs` + `embed_resource::compile_for`. Never winres/winresource**: its link-lib leaks a second `RT_VERSION` into the Tauri EXEs.
 - **Rehearse with `signing_mode=off` dispatches, never with throwaway `agent-v*` tags.** `local` fails: no local cert is set (run 43676947954, #3901).
-- **A test build of `release-agent.yml` (any branch but `master` and `bump-*`) signs only what its dispatch names**: `signing_mode=azure` for Windows, `sign_macos=true` for the Mac. Tags, `master` and `bump-*` sign as ever.
+- **A test build of `release-agent.yml`, `release-setup.yml` or `release-tunnel.yml` (any branch but `master` and `bump-*`) signs only what its dispatch names**: `signing_mode=azure` for Windows, `sign_macos=true` for the Mac. Tags, `master` and `bump-*` sign as ever.
   - `scripts/signing/signing-decision.sh` decides it; a new signing step reads `validate-version`'s `windows_signing` or `macos_signing`, never the input, or CI's `signing-decision` job fails (`docs/code-signing.md` §5).
 - macOS is all-or-nothing on six `APPLE_*` secrets.
 - ⚠️ **Signing a `.app` re-signs its main executable**: with `--force` that replaces the binary's own signature, entitlements and all.
