@@ -159,14 +159,14 @@ exec roomlerd run
   ([`updater.rs:2164`](../agents/roomlerd/src/updater.rs#L2164)). Every run that
   is not a full removal restarts the service through the SCM
   (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
-  [`wix-perMachine/main.wxs:978-986`](../agents/roomlerd/wix-perMachine/main.wxs#L978-L986)),
+  [`wix-perMachine/main.wxs:980-988`](../agents/roomlerd/wix-perMachine/main.wxs#L980-L988)),
   which stops it when it is running and then starts it
   ([`win_service/environment.rs:424-440`](../agents/roomlerd/src/win_service/environment.rs#L424-L440)).
   A major upgrade stops it earlier, when the old product's removal runs
   `service stop --as-service --for-upgrade`, or `service uninstall --as-service`
   from a release before #5110, and since #5196 the new package stops it before
   that, so also where the install then fails or is cancelled with nothing replaced
-  ([`wix-perMachine/main.wxs:987-1000`](../agents/roomlerd/wix-perMachine/main.wxs#L987-L1000),
+  ([`wix-perMachine/main.wxs:989-1002`](../agents/roomlerd/wix-perMachine/main.wxs#L989-L1002),
   [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop
   ([`app.rs:6436-6444`](../agents/roomlerd/src/app.rs#L6436-L6444)), finds no

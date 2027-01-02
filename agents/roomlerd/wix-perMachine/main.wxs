@@ -936,6 +936,8 @@
           nothing. It ends the desktop app that runs from this folder and deletes its files,
           the entries for the sign-in that name it in this folder, the machine's and those of
           who is signed in, and the daemon's own firewall rule, by its name and its program.
+          A signed-in person's entry goes too where it names the app of a removed install:
+          asked as that person, neither the app nor a daemon beside it is there any more.
           The package's own files are Windows Installer's to delete.
           Every step has a limit, says in the log what stays, and Return="ignore".
         -->

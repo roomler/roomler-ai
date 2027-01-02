@@ -2044,7 +2044,7 @@ flowchart LR
     G -->|no| S["SweepLeftovers, once the<br/>uninstall has gone through"]
     S --> A["the desktop app is ended<br/>and its files are deleted"]
     S --> F["per user: the package's files, PATH,<br/>the shortcut, the registry values"]
-    S --> R["the entries for the sign-in and the<br/>firewall rule that name this folder"]
+    S --> R["the entries for the sign-in that name<br/>this folder or a removed install, and<br/>the firewall rule of this folder"]
 ```
 
 | | per-user package | per-Machine package |
@@ -2052,13 +2052,17 @@ flowchart LR
 | Runs as | the person who uninstalls | LocalSystem |
 | Ends the desktop app | of that person | of everybody who is signed in |
 | Entries for the sign-in | that person's | the machine's, and those of everybody who is signed in |
-| Which of them | the one that names the app in this folder, or a program that is gone from a fixed disk | those that name the app in this folder |
+| Which of them | the one that names the app in this folder, or a program that is gone from a fixed disk | those that name the app in this folder, and a signed-in person's that names the app of a removed install |
 | The package's own files | yes | no: Windows Installer deletes them, now or at the next start |
 | The firewall rule | with administrator rights, without which there is none | yes |
 
 - **By name, and in this folder alone.** The nine files of the package, what an update moved aside, and
   `roomler-desktop.exe` with its `.version`, `.new` and `.old` files. Any other file stays, and the folder with it.
   A firewall rule goes only where its name and its program are both ours. The `PATH` entry is the sweep's only where Windows Installer kept it for a version that failed; running programs are not told then, so an open Explorer hands the old `PATH` on until the next sign-in.
+- **An entry of a removed install** is one where `roomler-desktop.exe` is gone from a fixed disk and no `roomlerd.exe` is
+  beside it. The per-Machine package looks for both with the rights of the person whose entry it is, in that person's
+  session. A program that is there stays in the entry, whoever put it there. Any doubt leaves the entry, and so does a person who
+  is not signed in: Windows finds no program at the next sign-in, and starts nothing.
 - **Not in an upgrade, a repair or an uninstall that fails:** the second step is a commit action. None of it
   fails or holds up the uninstall: each part has a limit, and the log says what stays (`roomler_msi_ca: sweep:`).
 - **The failed version's record stays** in Windows Installer, and after a failure past `InstallFiles` in the list of
@@ -2474,7 +2478,7 @@ So the per-Machine package turns Restart Manager off for itself and stops what i
 | In the MSI | What it does |
 |---|---|
 | the property `MSIRESTARTMANAGERCONTROL=Disable` (`agents/roomlerd/wix-perMachine/main.wxs:381`) | no run of this package opens a Restart Manager session, so none ends a program |
-| `StopServiceForUpgrade` and `RestartServiceOnRollback`, now also on `Installed AND NOT (REMOVE="ALL")` (`main.wxs:995`) | a repair and a reinstall had no stop of their own (#3455). They stop the service before a file is replaced, the SystemContext action starts it again, and a rollback restarts it |
+| `StopServiceForUpgrade` and `RestartServiceOnRollback`, now also on `Installed AND NOT (REMOVE="ALL")` (`main.wxs:1063`) | a repair and a reinstall had no stop of their own (#3455). They stop the service before a file is replaced, the SystemContext action starts it again, and a rollback restarts it |
 | `SilentRunNeverRestarts` (`main.wxs:398`) | a run that would ask nobody (`/qn`, and `/passive`, which is `/qb!-` with `REBOOTPROMPT=S`) and names no `REBOOT` gets `REBOOT=ReallySuppress`: it ends 3010 where it needs a restart, and never restarts Windows by itself. `msiexec /f` takes no property, so its `/norestart` never reached the run (#3455), and neither does `/passive`'s: a repair with a basic UI (`/passive`, `/qb`) ends 3010 too |
 
 ```mermaid
@@ -2670,8 +2674,8 @@ there, by an action of the NEW package: it counts from the first update INTO a r
 
 | Action | Runs | Does |
 |---|---|---|
-| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:978`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:135`, `stop_first`) |
-| `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:981`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
+| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:980`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:135`, `stop_first`) |
+| `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:983`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
 
 ```mermaid
 flowchart TD
@@ -2924,9 +2928,9 @@ DLL, `agents/roomler-msi-ca`:
 
 | Action | Runs | Does |
 |---|---|---|
-| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:403`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:967`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
-| `SetRestoreServiceEnvironment` (`main.wxs:969`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
-| `RestoreServiceEnvironment` (`msi.rs:413`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:972`) | puts the carried entries back into the new service's `Environment` and writes it once |
+| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:403`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:969`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
+| `SetRestoreServiceEnvironment` (`main.wxs:1037`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
+| `RestoreServiceEnvironment` (`msi.rs:413`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:1040`) | puts the carried entries back into the new service's `Environment` and writes it once |
 
 Each SystemContext action restarts the service, so what was carried is in
 effect from its first start. The capture belongs to the NEW package, so the
@@ -3703,13 +3707,13 @@ each of which runs the launcher (FileKey `roomlerdw_exe`) with its verb:
 
 | Custom action | The verb | When it runs |
 |---|---|---|
-| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:552`, sequenced at `:1021`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
-| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:446`, `:1005`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
-| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:598`, `:1044`), and its rollback partner `RollbackSystemContext` (`:634`) | `enable-system-context`; the rollback runs the verb of the mode before the install, `enable-system-context` or `disable-system-context` ([#5113](#the-mode-a-rollback-puts-back-5113)) | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
-| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:673`, `:1047`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
-| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:697`, `:1050`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
-| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:466`, `:1053`) | `service uninstall --as-service` | an uninstall, before `RemoveFiles`. In an upgrade from a release before #5110 too: the old product's removal runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
-| `StopServiceForUpgrade` (`agents/roomlerd/wix-perMachine/main.wxs:506`, `:1061`), and its rollback partner `RestartServiceOnRollback` (`:527`) | `service stop --as-service --for-upgrade`; the rollback runs `restart-service --timeout-secs 60` | an upgrade from a release that has #5110: the old product's removal, before `RemoveFiles`. Since #5122 a repair and a reinstall too, by the installed product's own table |
+| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:552`, sequenced at `:1023`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
+| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:446`, `:1007`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
+| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:598`, `:1046`), and its rollback partner `RollbackSystemContext` (`:634`) | `enable-system-context`; the rollback runs the verb of the mode before the install, `enable-system-context` or `disable-system-context` ([#5113](#the-mode-a-rollback-puts-back-5113)) | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
+| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:673`, `:1049`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
+| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:697`, `:1052`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
+| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:466`, `:1055`) | `service uninstall --as-service` | an uninstall, before `RemoveFiles`. In an upgrade from a release before #5110 too: the old product's removal runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
+| `StopServiceForUpgrade` (`agents/roomlerd/wix-perMachine/main.wxs:506`, `:1063`), and its rollback partner `RestartServiceOnRollback` (`:527`) | `service stop --as-service --for-upgrade`; the rollback runs `restart-service --timeout-secs 60` | an upgrade from a release that has #5110: the old product's removal, before `RemoveFiles`. Since #5122 a repair and a reinstall too, by the installed product's own table |
 
 The order is the built MSI's `InstallExecuteSequence`, not the order of the file.
 `CleanupLegacyPerUser` and `RegisterService` are both `After='InstallFiles'`, and WiX v3 (which
@@ -6933,7 +6937,7 @@ daemon stops by itself: it marks the run as ended well (`terminate_signal`) and 
 exit routes and its DNS steer out of the Mac (`purge_after_daemon`, both in `app.rs`). One
 that still runs 5 s later (`exit timeout` in `launchctl print`) is killed. CI's macOS 15
 runner reads that whenever the package changes, and also that launchd starts a program
-with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4387-4439`).
+with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4392-4444`).
 
 The plist is written beside the one in place and moved over it, so a copy that fails
 leaves the old one whole.

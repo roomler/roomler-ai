@@ -3597,7 +3597,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # #5633, #5631 — what a person who is signed in meets at an uninstall and a repair.
+  # #5633, #5631, #5356 — what a person who is signed in meets at an uninstall and a repair.
   # The accounts here have a session of their own, which the jobs above have not: the
   # account's own task starts the daemon there, and the installer's questions are on that
   # person's screen. A job of its own, because signing in takes most of a minute each time.
@@ -3626,11 +3626,16 @@ jobs:
           $msi = @(Get-ChildItem $from -Recurse -Filter 'branch-*-peruser.msi')
           if ($msi.Count -ne 1) { throw "want one per-user MSI, found $($msi.Count)" }
           'PER_USER_MSI=' + $msi[0].FullName | Out-File -FilePath $env:GITHUB_ENV -Append
+          'PER_MACHINE_MSI=' + (Join-Path $from 'pm-msi\pm-7.msi') | Out-File -FilePath $env:GITHUB_ENV -Append
           [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
       - name: "The per-User package: an uninstall asks nobody to close Roomler, and a repair goes through while it runs (#5633, #5631)"
         timeout-minutes: 30
         shell: pwsh
         run: ./scripts/installer-smoke/watched.ps1 ./scripts/installer-smoke/user-uninstall.ps1 -Seconds 1620 -Build $env:PER_USER_MSI
+      - name: "The per-Machine package: an uninstall with two people signed in, and no entry for the sign-in of a removed install (#5356)"
+        timeout-minutes: 12
+        shell: pwsh
+        run: ./scripts/installer-smoke/watched.ps1 ./scripts/installer-smoke/two-people.ps1 -Seconds 600 -Build $env:PER_MACHINE_MSI
       - name: "Windows Installer lost no helper process of its own (#5367)"
         if: ${{ !cancelled() }}
         timeout-minutes: 3
