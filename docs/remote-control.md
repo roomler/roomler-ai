@@ -1097,10 +1097,10 @@ an `exec` must not light the screen. The two log lines that show it working:
 (`was_asleep=true`), then `capture: the first frame after waking the display`.
 A locked Mac wakes to its lock screen, which is what the viewer sees.
 
-⚠️ **A Windows display that is off hands out its last picture, and says nothing**
-(#5632). Windows composes nothing for it. Desktop Duplication is refused or
-silent, and GDI goes on answering each ask with the whole frame it last had, so a
-viewer saw a lock screen whose clock stood still, sent as live video. Windows
+⚠️ **A Windows display that is off may hand out its last picture, and says
+nothing** (#5632). Windows may draw nothing more for it. Desktop Duplication is
+refused or silent, and GDI goes on answering each ask with the whole frame it last
+had, so a viewer saw a lock screen whose clock stood still, sent as live video. Windows
 says whether the display of a session is on (`GUID_SESSION_DISPLAY_STATUS`), and
 a session's capture on Windows opens with that
 (`agents/roomlerd/src/capture/display.rs`, `opening`) and runs behind a
@@ -1112,18 +1112,25 @@ a session's capture on Windows opens with that
 | on | locked, or at its sign-in screen | kept on while a session's capture runs: one `PowerRequestDisplayRequired` a process, which Windows drops itself when the process dies |
 | off | unlocked, or its lock cannot be read | neither. An unlocked computer is not woken and not held |
 | off, whatever the reason | any | no frame goes out. The viewer is told after 2 s (`rc:media-waiting`, `display_wake`), and the first live frame takes the notice away |
-| off, and the picture changes all the same | any | the frames go on: Windows' word is wrong there |
+| off, and the picture goes on all the same | any | the frames go on: that picture is live |
 | Windows does not say | any | as before #5632 |
 
-- **Windows' word is checked against the picture.** A host with no monitor or a
-  virtual display can say "off" and go on composing. So the capture behind a dark
-  display is looked at once a second, and no frame of it goes out. A picture that
-  changes between two looks (`session_idle::signatures`, 9216 points, the same
-  capture arm and size) proves the word wrong: the frames go on, one log line says
-  so, and no capture of the process believes that "off" again until Windows has
-  said something else. The old picture of a dark display never changes. The first
-  3 s prove nothing, and neither does a look that fails; its error stays in the
-  gate, so a dark display starts no reopens.
+- **"Off" is a hint that the picture may be old; a picture that goes on is the
+  proof that it is not.** Windows Server 2022 and 2025 went on drawing an unlocked
+  desktop in the dark, as GDI read it (hosted computers, 2027-01-02); a host with no
+  monitor may too. So the capture behind a dark display is looked at once a second,
+  and no frame of it goes out. A picture that changes between two looks
+  (`session_idle::signatures`, 9216 points, the same capture arm and size) is live:
+  the frames go on, for every capture that runs beside it, and one log line says so.
+  The first 3 s prove nothing, and neither does a look that fails; its error stays in
+  the gate, so a dark display starts no reopens.
+- **The proof belongs to that "off" and to the lock it was made under.** Locked in
+  the dark, the same computer may draw nothing more, and its last picture would go
+  out as live. So another word of Windows ends the proof, and so does another reading
+  of the lock or of the desktop that input is on (a lock, a UAC prompt, a screen
+  saver with a desktop of its own). Then the dark is looked at anew. While nothing
+  reads the lock, no change is a proof. A computer that locks in the middle of a
+  session is not woken for it: the viewer gets the notice.
 - **A look may take the only new picture.** Desktop Duplication hands out changes
   alone. Silent in the dark, it can have one as Windows composes again, before the
   word "on" has arrived, and a look takes it. So the last look's picture is kept, one
@@ -1155,8 +1162,8 @@ a session's capture on Windows opens with that
 The lines that show it: `capture: the display was off and the computer locked, or
 at its sign-in screen; turned on for a viewer` (`on=true`), `power: a viewer is
 watching a locked computer`, where it does not read as locked `it is not woken,
-and the viewer is told`, where the picture proved Windows wrong `Windows says
-that the display is off, but the picture changes`, and where the last look's picture
+and the viewer is told`, where the picture goes on in the dark `the display is
+off, but its picture goes on, so it is live`, and where the last look's picture
 went out `nothing has changed since the last look at the dark display`.
 The rules are tested in `capture::display::tests`, on every OS. No cell reaches the
 Windows calls.

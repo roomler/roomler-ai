@@ -2,10 +2,10 @@
 // Copyright (C) 2026 G ROX EOOD
 //! #5632 — a viewer, and a Windows display that is off.
 //!
-//! Windows composes nothing for a display its idle timer switched off. Desktop
-//! Duplication is refused or says nothing, and GDI goes on handing out the last
-//! picture there was, a whole frame on every ask: a viewer saw a lock screen
-//! whose clock stood still, sent as live video.
+//! Windows may draw nothing more for a display that its idle timer switched
+//! off. Desktop Duplication is refused or says nothing, and GDI goes on handing
+//! out the last picture there was, a whole frame on every ask: a viewer saw a
+//! lock screen whose clock stood still, sent as live video.
 //!
 //! So a session's capture on Windows opens here ([`opening`]) and runs behind a
 //! [`DisplayGate`]:
@@ -16,15 +16,22 @@
 //! | on | locked, or at its sign-in screen | kept on for as long as a session's capture runs |
 //! | off | unlocked, or its lock not known | neither: an unlocked computer is not woken and not held |
 //! | off, whatever the reason | any | no frame; the viewer is told ([`WaitFor::DisplayWake`]) |
+//! | off, and the picture goes on | any | the frames go on: that picture is live |
 //! | not known | any | nothing here: as before #5632 |
 //!
-//! - **The picture can prove Windows wrong.** A host with no monitor, a virtual
-//!   display or a driver that came back may say "off" and go on composing. So
-//!   the dark is looked at once a second ([`LOOK_EVERY`]), with no frame handed
-//!   out, and a picture that changes between two looks ends it: the frames go
-//!   on, and that "off" is not believed again, by any capture of the process,
-//!   until Windows has said something else ([`Words`]). The old picture of a
-//!   dark display never changes.
+//! - **"Off" is a hint that the picture may be old; a picture that goes on is
+//!   the proof that it is not.** Windows Server goes on drawing an unlocked
+//!   desktop in the dark, as GDI reads it, and a host with no monitor may too.
+//!   So the dark is looked at once a second ([`LOOK_EVERY`]), with no frame
+//!   handed out, and a picture that changes between two looks ends it: the
+//!   frames go on, for every capture that runs beside this one too.
+//! - **The proof belongs to that "off" and to the lock it was made under**
+//!   ([`Words`]). Locked in the dark, the same computer may draw nothing more,
+//!   and its last picture would go out as live. So another word of Windows, and
+//!   another reading of the lock or of the desktop that input is on (a lock, a
+//!   UAC prompt, a screen saver with a desktop of its own), ends the proof, and
+//!   the dark is looked at anew. While nothing reads the lock, no change is a
+//!   proof. Nothing is woken for it: see **Once**.
 //! - **A look may take the only new picture** ([`Kept`]). Desktop Duplication
 //!   hands out changes: silent in the dark, it can have one as Windows
 //!   composes again, before the word "on" is here. The last picture of a look
@@ -52,7 +59,7 @@
 //! `ROOMLERD_MEDIA_WAITING=0` nothing would tell the viewer, so the frames go
 //! on as before there; the wake and the hold stay.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -190,37 +197,62 @@ impl<H> Keep<H> {
 }
 
 /// Whether the display is turned on for a capture that opens. `off`: Windows
-/// says so, and no picture proved it wrong.
+/// says so, and no picture went on all the same.
 fn wakes(fresh: bool, off: bool, guarded: bool) -> bool {
     fresh && off && guarded
 }
 
-/// What Windows said of the display last, and the "off" a changing picture
-/// proved wrong. Each new word has a number, so an "off" that follows an "on"
-/// is another one.
+/// What the lock reads, as far as a proof is bound to it: whether the computer
+/// is locked (`None`: no answer), and whether input is on the person's desktop.
+type LockRead = (Option<bool>, bool);
+
+/// What Windows said of the display last, and the "off" under which the picture
+/// went on. Each new word has a number, and so has the word that stands when
+/// the lock reads otherwise: an "off" that follows an "on" or a lock is another
+/// one, and no proof reaches over either.
 struct Words {
     /// The word's number, and the word as Windows gave it.
     last: AtomicU64,
-    /// The number of the "off" that was proved wrong; 0 is none.
+    /// The number of the "off" under which the picture went on; 0 is none.
     disproved: AtomicU32,
+    /// The [`LockRead`] of now, as a number of its own, or [`Self::UNREAD`].
+    lock: AtomicU8,
 }
 
 impl Words {
     const NOT_SAID: u32 = u32::MAX;
+    const UNREAD: u8 = 0;
 
     const fn new() -> Self {
         Self {
             last: AtomicU64::new(Self::NOT_SAID as u64),
             disproved: AtomicU32::new(0),
+            lock: AtomicU8::new(Self::UNREAD),
         }
     }
 
     /// Windows' callback. The same word again is no new one.
     fn say(&self, state: u32) {
+        self.next(|last| (last != state).then_some(state));
+    }
+
+    /// The lock as it reads now; `None` while nothing reads it. The same
+    /// reading again changes nothing.
+    fn lock_reads(&self, read: Option<LockRead>) {
+        let read = read.map_or(Self::UNREAD, |(locked, on_the_desktop)| {
+            1 + u8::from(on_the_desktop) + 2 * locked.map_or(0, |locked| 1 + u8::from(locked))
+        });
+        if self.lock.swap(read, Ordering::AcqRel) != read {
+            self.next(Some);
+        }
+    }
+
+    /// The word that follows the last one, under a number of its own.
+    fn next(&self, word: impl Fn(u32) -> Option<u32>) {
         let _ = self
             .last
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
-                (last as u32 != state).then(|| (((last >> 32) + 1) << 32) | u64::from(state))
+                word(last as u32).map(|word| (((last >> 32) + 1) << 32) | u64::from(word))
             });
     }
 
@@ -228,7 +260,7 @@ impl Words {
         Screen::said(self.last.load(Ordering::Acquire) as u32)
     }
 
-    /// The number of the "off" that stands, unless it was proved wrong.
+    /// The number of the "off" that stands, unless the picture went on under it.
     fn off(&self) -> Option<u32> {
         let last = self.last.load(Ordering::Acquire);
         let number = (last >> 32) as u32;
@@ -237,8 +269,13 @@ impl Words {
             .then_some(number)
     }
 
-    fn disprove(&self, off: u32) {
-        self.disproved.store(off, Ordering::Release);
+    /// The picture went on under that "off". Whether frames may go out now: not
+    /// while nothing reads the lock, nor when the lock changed since.
+    fn disprove(&self, off: u32) -> bool {
+        if self.lock.load(Ordering::Acquire) != Self::UNREAD {
+            self.disproved.store(off, Ordering::Release);
+        }
+        self.off().is_none()
     }
 }
 
@@ -247,8 +284,8 @@ impl Words {
 trait Host: Send {
     /// The number of the "off" for which frames are to stop.
     fn off(&self) -> Option<u32>;
-    /// The picture changed under that "off".
-    fn disprove(&self, off: u32);
+    /// The picture changed under that "off". Whether that ends it.
+    fn disprove(&self, off: u32) -> bool;
 }
 
 /// The last picture that a look at a dark display took. It is never older than
@@ -264,6 +301,9 @@ struct Kept {
 
 /// A dark display, as its capture is looked at.
 struct Dark {
+    /// The "off" it belongs to. Under another one the picture may be another
+    /// (locked, a desktop turns black), which is no proof.
+    off: u32,
     since: tokio::time::Instant,
     look_at: tokio::time::Instant,
     /// The last look that counts: the arm that took it, and the picture's
@@ -273,8 +313,9 @@ struct Dark {
 }
 
 impl Dark {
-    fn new(now: tokio::time::Instant) -> Self {
+    fn new(off: u32, now: tokio::time::Instant) -> Self {
         Self {
+            off,
             since: now,
             look_at: now,
             seen: None,
@@ -334,19 +375,23 @@ impl DisplayGate {
         }
     }
 
-    /// No frame, except the one that proves the "off" wrong. An error of a
+    /// No frame, except the one that proves the picture live. An error of a
     /// look proves nothing and goes no further: the pump would open the capture
     /// again, and again, on a display that is off. One that still stands when
     /// the dark ends reaches the pump then.
     async fn in_the_dark(&mut self, off: u32) -> Result<Option<Frame>> {
         self.lit = None;
         let now = tokio::time::Instant::now();
-        let dark = self.dark.get_or_insert_with(|| {
-            tracing::info!(
-                "capture: the display is off; no frame until it is on again, and the viewer is told (#5632)"
-            );
-            Dark::new(now)
-        });
+        let dark = match self.dark.take() {
+            Some(dark) if dark.off == off => dark,
+            _ => {
+                tracing::info!(
+                    "capture: the display is off; no frame until it is on again, and the viewer is told (#5632)"
+                );
+                Dark::new(off, now)
+            }
+        };
+        let dark = self.dark.insert(dark);
         if now < dark.look_at {
             tokio::time::sleep(DARK_POLL).await;
             return Ok(None);
@@ -366,16 +411,15 @@ impl DisplayGate {
         };
         frame.damage = Damage::Unknown;
         let rung = self.inner.rung();
-        if !dark.changes(rung, &frame, now) {
+        if !dark.changes(rung, &frame, now) || !self.host.disprove(off) {
             dark.kept = Some(Kept { rung, frame });
             return Ok(None);
         }
-        self.host.disprove(off);
         self.dark = None;
         tracing::info!(
             backend = self.inner.backend(),
             rung,
-            "capture: Windows says that the display is off, but the picture changes; the frames go on, and this \"off\" is not believed again (#5632)"
+            "capture: the display is off, but its picture goes on, so it is live; the frames go on until Windows' word or the lock changes (#5632)"
         );
         Ok(Some(frame))
     }
@@ -658,8 +702,8 @@ mod win {
             WORDS.off()
         }
 
-        fn disprove(&self, off: u32) {
-            WORDS.disprove(off);
+        fn disprove(&self, off: u32) -> bool {
+            WORDS.disprove(off)
         }
     }
 
@@ -676,6 +720,8 @@ mod win {
             let lock = match &shared.lock {
                 Some((lock, _)) if !began.first => lock.clone(),
                 _ => {
+                    // Nobody read it between the last capture and this one.
+                    WORDS.lock_reads(None);
                     let (tell, lock) = watch::channel(None);
                     let end = CancellationToken::new();
                     tokio::spawn(watch_the_lock(system, began.run, end.clone(), tell));
@@ -768,6 +814,8 @@ mod win {
             let (mut lock, _monitor) = crate::lock_state::spawn_monitor(&end).await;
             loop {
                 let seen = *lock.borrow_and_update();
+                let locked = seen.console.state().map(|s| s == LockState::Locked);
+                WORDS.lock_reads(Some((locked, !seen.desktop_locked())));
                 let _ = tell.send(Some(seen));
                 let guarded = system && is_guarded(seen).await;
                 if system {
@@ -791,6 +839,7 @@ mod win {
         }
         // The monitor ended before the captures did: the lock is not known any
         // more, which counts as unlocked.
+        WORDS.lock_reads(None);
         let _ = tell.send(None);
         shared().keep.read(run, false, || None);
     }
@@ -861,8 +910,8 @@ mod tests {
         fn off(&self) -> Option<u32> {
             Words::off(self)
         }
-        fn disprove(&self, off: u32) {
-            Words::disprove(self, off);
+        fn disprove(&self, off: u32) -> bool {
+            Words::disprove(self, off)
         }
     }
 
@@ -876,6 +925,7 @@ mod tests {
     impl Rig {
         fn new(said: u32) -> Self {
             let words = Arc::new(Words::new());
+            words.lock_reads(UNLOCKED);
             words.say(said);
             Self::beside(words)
         }
@@ -956,6 +1006,8 @@ mod tests {
 
     const OFF: u32 = 0;
     const ON: u32 = 1;
+    const UNLOCKED: Option<LockRead> = Some((Some(false), true));
+    const LOCKED: Option<LockRead> = Some((Some(true), false));
 
     /// The fault: GDI hands out the old picture on every ask. While the
     /// display is off no frame goes out, however long it takes, the pump is
@@ -978,11 +1030,11 @@ mod tests {
         assert_eq!(r.gate.waits_for(), Some(WaitFor::DisplayWake));
     }
 
-    /// Windows says "off" on a host that goes on composing (no monitor, a
-    /// virtual display, a driver that came back): the picture changes, so the
-    /// frames go on, for this capture and for the next one of the process.
+    /// Windows says "off" on a host that goes on drawing (Windows Server with
+    /// nobody locked, no monitor, a virtual display): the picture changes, so it
+    /// is live and the frames go on, for this capture and for one beside it.
     #[tokio::test(start_paused = true)]
-    async fn a_picture_that_changes_proves_the_off_wrong() {
+    async fn a_picture_that_goes_on_in_the_dark_is_live() {
         let mut r = Rig::new(OFF);
         assert_eq!(r.frames_in(6.0).await, 0);
         r.screen().picture = 8;
@@ -1008,6 +1060,75 @@ mod tests {
         assert!(r.frames_in(1.0).await > 1);
         r.words.say(OFF);
         assert_eq!(r.frames_in(60.0).await, 0);
+    }
+
+    /// The proof was made on an unlocked desktop. Locked under the same "off",
+    /// the computer draws nothing more, and the picture that GDI goes on giving
+    /// is the old one: not a frame of it goes out, and the viewer is told. So
+    /// with a UAC prompt, with no answer on the lock, and with nobody reading
+    /// it. Unlocked again, the dark is looked at anew.
+    ///
+    /// Red: the proof bound to the "off" alone, as before this cell.
+    #[tokio::test(start_paused = true)]
+    async fn a_proof_ends_with_the_lock_it_was_made_under() {
+        let uac = Some((Some(false), false));
+        for then in [LOCKED, uac, Some((None, false)), Some((None, true)), None] {
+            let mut r = Rig::new(OFF);
+            r.frames_in(6.0).await;
+            r.screen().picture = 8;
+            assert!(r.frames_in(1.2).await > 1);
+            r.words.lock_reads(UNLOCKED);
+            assert!(r.frames_in(1.0).await > 1, "the same reading again");
+
+            r.words.lock_reads(then);
+            assert_eq!(r.frames_in(60.0).await, 0, "{then:?}");
+            r.words.lock_reads(UNLOCKED);
+            assert_eq!(r.frames_in(60.0).await, 0, "unlocked again after {then:?}");
+            r.screen().picture = 9;
+            assert!(r.frames_in(1.2).await > 1, "and proved anew");
+        }
+    }
+
+    /// A lock turns the picture into another one, once: black, or the lock
+    /// screen as it was drawn last. That is no picture that goes on.
+    ///
+    /// Red: the look from before the lock compared with the one after it.
+    #[tokio::test(start_paused = true)]
+    async fn the_picture_that_a_lock_leaves_proves_nothing() {
+        let mut r = Rig::new(OFF);
+        assert_eq!(r.frames_in(30.0).await, 0);
+        r.words.lock_reads(LOCKED);
+        r.screen().picture = 0;
+        assert_eq!(r.frames_in(60.0).await, 0);
+        r.screen().picture = 1;
+        assert!(
+            r.frames_in(1.2).await > 1,
+            "a lock screen that goes on is live"
+        );
+    }
+
+    /// While nothing reads the lock, a lock would be missed, so no change is a
+    /// proof. And a lock that came while a look was under way is not missed.
+    #[tokio::test(start_paused = true)]
+    async fn with_nobody_reading_the_lock_no_change_is_a_proof() {
+        let mut r = Rig::new(OFF);
+        r.words.lock_reads(None);
+        for picture in 0..30 {
+            r.screen().picture = picture;
+            assert_eq!(r.frames_in(1.0).await, 0);
+        }
+        r.words.lock_reads(UNLOCKED);
+        assert_eq!(r.frames_in(6.0).await, 0);
+        r.screen().picture = 40;
+        assert!(r.frames_in(1.2).await > 1);
+
+        let words = Words::new();
+        words.lock_reads(UNLOCKED);
+        words.say(OFF);
+        let off = words.off().expect("dark");
+        words.lock_reads(LOCKED);
+        assert!(!words.disprove(off));
+        assert!(words.off().is_some_and(|now| now != off));
     }
 
     /// A capture that fails on a dark display, as Desktop Duplication does: no
