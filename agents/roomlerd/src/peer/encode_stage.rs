@@ -42,6 +42,7 @@ use tracing::{info, warn};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::peer_connection::RTCPeerConnection;
 
+use crate::capture::display::Locks;
 use crate::capture::stage::Motion;
 use crate::encode::controller::{GraceEnded, Path, SessionController, SessionFacts, Stepped};
 use crate::encode::governor::{AppliedBitrate, RateGovernor};
@@ -235,6 +236,8 @@ pub(crate) struct ShellState {
     pub first_frame_noted: bool,
     pub frames_encoded: u64,
     pub events_lost: u64,
+    /// FR-93 P3e — a capture waiting on its host (a display switched off).
+    capture_wait: super::CaptureWait,
     win_send_wait: crate::media_inflight::SendWaitSince,
     published_epoch: Option<u64>,
 }
@@ -279,6 +282,7 @@ pub(crate) struct ShellParts {
 impl ShellState {
     pub(crate) fn new(p: ShellParts) -> Self {
         let readings = p.lock_state_rx.borrow().readings();
+        let capture_wait = super::CaptureWait::of(p.session_id, &p.control_dc);
         ShellState {
             session_id: p.session_id,
             codec_label: p.codec_label,
@@ -324,6 +328,7 @@ impl ShellState {
             first_frame_noted: false,
             frames_encoded: 0,
             events_lost: 0,
+            capture_wait,
             win_send_wait: crate::media_inflight::SendWaitSince::default(),
             published_epoch: None,
         }
@@ -348,6 +353,13 @@ impl ShellState {
             } else {
                 w.on_keepalive();
             }
+        }
+        // #5632 — as the old pumps do at each real frame.
+        if real {
+            let waits = self.capturer.waits_for();
+            // The stage lets go of its own encoder.
+            self.capture_wait
+                .took(Locks::now(), waits, Some(&*self.pipeline));
         }
         hooks.on_captured(real, motion, damage_pm, self);
     }
@@ -921,6 +933,12 @@ impl ShellState {
                 u32::try_from(self.pipeline.follower_count()).unwrap_or(u32::MAX),
             );
         }
+        // #5632 — the stage encodes nothing while its capture waits on the host
+        // (`Taken::Empty` with `waiting`), so the viewers are told here, as the
+        // old pumps tell them at an empty (FR-93 P3e). Its last picture is its own.
+        let waits = self.capturer.waits_for();
+        self.capture_wait
+            .hold(waits, Some(&*self.pipeline), &mut None, || ());
         self.transport_recheck(hooks).await;
         // P5 — a viewer joining or leaving refreshes the badge.
         let viewers = 1 + self.pipeline.follower_count();

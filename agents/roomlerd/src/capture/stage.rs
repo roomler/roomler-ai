@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
+use super::display::Locks;
 use super::{
     CaptureArm, CaptureUnavailable, CaptureUnavailableCode, Damage, Frame, ReopenBackoff,
     ScreenCapture, WaitFor,
@@ -452,6 +453,8 @@ pub struct Staged {
     pub frame: Frame,
     /// When the stage's capture returned it.
     pub captured_at: Instant,
+    /// #5632 — the number of locks in the dark as the stage asked for it.
+    pub(crate) locks: Locks,
     /// Every capture this frame stands for, oldest first: the frames it
     /// replaced on the slot, then its own.
     pub motion: Vec<Motion>,
@@ -465,13 +468,14 @@ impl Staged {
     /// A frame as the stage captured it, its motion judged now (§6.2: damage
     /// is judged on the stage), as the pump's area leg judges it: on the frame
     /// as captured, before any downscale.
-    pub fn new(frame: Frame, captured_at: Instant) -> Self {
+    pub(crate) fn new(frame: Frame, captured_at: Instant, locks: Locks) -> Self {
         let area_pm = frame
             .damage
             .area_permille(frame.width as u64 * frame.height as u64);
         Self {
             frame,
             captured_at,
+            locks,
             motion: vec![Motion {
                 at: captured_at,
                 area_pm,
@@ -730,9 +734,12 @@ impl Facts {
         facts
     }
 
-    /// What moves, after an ask.
+    /// What moves, after an ask. A wait that nobody is told of is none here
+    /// (#5632): the encode stage sends no keepalive while its capture waits,
+    /// and the pumps' own loops go on with theirs there
+    /// (`peer::CaptureWait::hold`).
     fn moved(&mut self, capture: &dyn ScreenCapture) {
-        self.waits_for = capture.waits_for();
+        self.waits_for = capture.waits_for().filter(|_| super::waits_are_told());
         self.readback_totals = capture.readback_totals();
         self.frames_unchanged = capture.frames_unchanged();
     }
@@ -791,6 +798,31 @@ impl Shared {
 
     fn facts(&self) -> Facts {
         *lock(&self.facts)
+    }
+
+    /// What the capture waits for, for who reads the stage. #5632 — the facts are of
+    /// the last ask, so on Windows the lock of now counts beside them.
+    fn waits_for(&self) -> Option<WaitFor> {
+        let waits = self.facts().waits_for;
+        #[cfg(any(target_os = "windows", test))]
+        let waits = super::display::by_now(waits);
+        waits
+    }
+
+    /// What a reader took from the slot, for both of them. #5632 — a frame whose number
+    /// of locks in the dark has moved goes to nobody, and is counted with the drained
+    /// ones: a reader that was held up meanwhile comes back to it.
+    fn taken(&self, staged: Option<Staged>) -> Option<Staged> {
+        let old = staged.as_ref().is_some_and(|staged| staged.locks.moved());
+        if old {
+            self.count_drained(staged.as_ref());
+        }
+        staged.filter(|_| !old)
+    }
+
+    fn count_drained(&self, staged: Option<&Staged>) {
+        let lost = staged.map_or(0, |s| s.replaced.saturating_add(1));
+        self.drained.fetch_add(lost, Ordering::Relaxed);
     }
 
     fn wait_ended(&self, within: Duration) -> bool {
@@ -970,7 +1002,7 @@ impl StageReader {
     /// The newest frame and what the stage read of it, waiting until
     /// `deadline`: [`StagedCapture::next_frame`]'s answer, on this thread.
     pub fn take_blocking(&mut self, deadline: Instant) -> Result<Option<(Frame, Took)>> {
-        match self.shared.slot.take_blocking(deadline) {
+        match self.shared.taken(self.shared.slot.take_blocking(deadline)) {
             Some(staged) => Ok(Some((
                 staged.frame,
                 Took {
@@ -1005,9 +1037,9 @@ impl StageReader {
         self.shared.command(|c| c.cap = Some(target));
     }
 
-    /// The capture waits for something ([`ScreenCapture::waits_for`]).
-    pub fn waiting(&self) -> bool {
-        self.shared.facts().waits_for.is_some()
+    /// What the capture waits for ([`ScreenCapture::waits_for`]).
+    pub fn waits_for(&self) -> Option<WaitFor> {
+        self.shared.waits_for()
     }
 
     /// [`Stage::hold`].
@@ -1076,7 +1108,8 @@ impl StagedCapture {
 impl ScreenCapture for StagedCapture {
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
         let deadline = Instant::now() + TAKE_WAIT;
-        match self.shared.slot.take_until_async(deadline).await {
+        let staged = self.shared.slot.take_until_async(deadline).await;
+        match self.shared.taken(staged) {
             Some(staged) => {
                 *lock(&self.shared.took) = Some(Took {
                     captured_at: staged.captured_at,
@@ -1125,7 +1158,10 @@ impl ScreenCapture for StagedCapture {
     }
 
     fn waits_for(&self) -> Option<WaitFor> {
-        self.shared.facts().waits_for
+        if self.unavailable.is_some() {
+            return None;
+        }
+        self.shared.waits_for()
     }
 
     fn unavailable(&self) -> Option<&CaptureUnavailable> {
@@ -1438,6 +1474,13 @@ impl Run {
         (self.ladder)(from, to, why);
     }
 
+    /// What the slot holds goes to nobody.
+    fn drain(&mut self) {
+        self.released_at = None;
+        let drained = self.shared.slot.drain();
+        self.shared.count_drained(drained.as_ref());
+    }
+
     /// The capture says the screen is as it was: a frame withheld when the
     /// gate opened is the screen now, and goes to the pump stamped now.
     fn hand_over_withheld(&mut self) {
@@ -1544,6 +1587,7 @@ impl Run {
             }
 
             let asked = Instant::now();
+            let locks = Locks::now();
             let got = tokio::select! {
                 biased;
                 _ = stop.cancelled() => return,
@@ -1596,13 +1640,13 @@ impl Run {
                     }
                     // A withheld frame is replaced like any other.
                     self.released_at = None;
-                    let replaced =
-                        self.shared
-                            .slot
-                            .publish_with(Staged::new(frame, now), |new, mut old| {
-                                new.absorb(&mut old);
-                                old
-                            });
+                    let replaced = self.shared.slot.publish_with(
+                        Staged::new(frame, now, locks),
+                        |new, mut old| {
+                            new.absorb(&mut old);
+                            old
+                        },
+                    );
                     // Freed here, on the stage's thread, not the pump's.
                     if let Some(old) = replaced {
                         counts.replaced += 1;
@@ -1618,8 +1662,21 @@ impl Run {
                     // A capture that says "unchanged" at once (scrap's acquire
                     // of 0) never says Idle: a frame withheld at the gate is
                     // the screen now once a cadence interval has passed with no
-                    // fresh one. A parked capture keeps it until it wakes.
-                    if why == WaitWhy::AtOnce
+                    // fresh one. A parked capture keeps it until it wakes,
+                    // except one whose viewer is to have its last picture
+                    // (#5632).
+                    if cfg!(any(target_os = "windows", test))
+                        && why == WaitWhy::Parked(WaitFor::DisplayWake)
+                    {
+                        // #5632 — a dark display of a locked Windows computer.
+                        self.drain();
+                    }
+                    let goes_out = match why {
+                        WaitWhy::AtOnce => true,
+                        WaitWhy::Parked(why) => why.over_a_picture(),
+                        WaitWhy::NoFirstFrame => false,
+                    };
+                    if goes_out
                         && self
                             .released_at
                             .is_some_and(|at| at.elapsed() >= self.cadence.interval())
@@ -1731,24 +1788,28 @@ impl Run {
         // reopen comes here: a lost capture, again after a reopen too, and
         // the transport flip's `reopen_at`. FR-167 #5036 — what it drops is
         // counted for the pump's heartbeat: the frame and those it replaced.
-        self.released_at = None;
-        let drained = self.shared.slot.drain();
-        let lost = drained.map_or(0, |s| s.replaced.saturating_add(1));
-        self.shared.drained.fetch_add(lost, Ordering::Relaxed);
-        drop(old);
+        self.drain();
         let stop = self.shared.stop.clone();
-        if let Some(backoff) = backoff {
+        // #5632 — let go of here, and the flip waits for its thread on Windows.
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return None,
+            _ = super::pace::dc_let_go(true, old, backoff) => {}
+        }
+        let waits = Arc::new(tokio::sync::Notify::new());
+        let mut open =
+            std::pin::pin!(super::OPEN_WAITS.scope(waits.clone(), (self.opener)(self.fps)));
+        let mut fresh = loop {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => return None,
-                _ = tokio::time::sleep(backoff.delay()) => {}
+                fresh = &mut open => break fresh,
+                // #5632 — told by the open, so no picture goes out under it.
+                _ = waits.notified() => {
+                    self.facts.waits_for = Some(WaitFor::DisplayWake);
+                    self.publish_facts();
+                }
             }
-        }
-        let open = (self.opener)(self.fps);
-        let mut fresh = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return None,
-            fresh = open => fresh,
         };
         if stop.is_cancelled() {
             return None;
@@ -1798,7 +1859,13 @@ impl Run {
         } else {
             self.rung = to;
         }
+        // #5632 — what the old capture waited for stands until the new one has
+        // answered an ask, which a shut gate can put off for long: with nothing
+        // to wait for, the pump would call the picture live, or send its last
+        // one again under a notice that a frame takes away.
+        let waited_for = self.facts.waits_for;
         self.facts = Facts::of(&*fresh);
+        self.facts.waits_for = self.facts.waits_for.or(waited_for);
         self.publish_facts();
         // Once the new facts are written: the pump sends `rc:video-info`
         // again, with the new capture's arm (#3918).
@@ -2128,7 +2195,7 @@ mod tests {
         while present_at.min(pump_at) <= end {
             if present_at <= pump_at {
                 if cadence.admit(present_at) {
-                    slot.publish(Staged::new(frame_moving(1), present_at));
+                    slot.publish(Staged::new(frame_moving(1), present_at, Locks::now()));
                 }
                 let ask = cadence
                     .next_tick()
@@ -2201,9 +2268,10 @@ mod tests {
                     align.asked();
                     align.note_ask(c);
                     cadence.admit(at);
-                    slot.publish_with(Staged::new(frame_moving(1), at), |new, mut old| {
-                        new.absorb(&mut old)
-                    });
+                    slot.publish_with(
+                        Staged::new(frame_moving(1), at, Locks::now()),
+                        |new, mut old| new.absorb(&mut old),
+                    );
                     align.follow(&mut cadence, due);
                     free_at = at;
                 } else {
@@ -2645,7 +2713,13 @@ mod tests {
             w: 1000,
             h: 100,
         };
-        let staged = |y, at| Staged::new(frame_of(1000, 1000, Damage::Tracked(vec![rect(y)])), at);
+        let staged = |y, at| {
+            Staged::new(
+                frame_of(1000, 1000, Damage::Tracked(vec![rect(y)])),
+                at,
+                Locks::now(),
+            )
+        };
         let fold = |new: &mut Staged, mut old: Staged| {
             new.absorb(&mut old);
             old
@@ -2689,11 +2763,14 @@ mod tests {
             new.absorb(&mut old);
             old
         };
-        slot.publish_with(Staged::new(frame_moving(100), t0), fold);
+        slot.publish_with(Staged::new(frame_moving(100), t0, Locks::now()), fold);
         assert_eq!(slot.try_take().expect("a frame").replaced, 0, "none");
         let n = MAX_MOTION as u64 + 60;
         for i in 0..n {
-            slot.publish_with(Staged::new(frame_moving(100), t0 + ms(i)), fold);
+            slot.publish_with(
+                Staged::new(frame_moving(100), t0 + ms(i), Locks::now()),
+                fold,
+            );
         }
         let taken = slot.try_take().expect("a frame");
         assert_eq!(
@@ -2702,7 +2779,10 @@ mod tests {
             "the motion stops at its cap"
         );
         assert_eq!(u64::from(taken.replaced), n - 1, "the count does not");
-        slot.publish_with(Staged::new(frame_moving(100), t0 + ms(n)), fold);
+        slot.publish_with(
+            Staged::new(frame_moving(100), t0 + ms(n), Locks::now()),
+            fold,
+        );
         assert_eq!(slot.try_take().expect("a frame").replaced, 0, "a new count");
     }
 
@@ -2744,7 +2824,7 @@ mod tests {
         let mut fast_flips = Vec::new();
         let mut fast_major = 0;
         for (at, area) in &captures {
-            let staged = Staged::new(frame_moving(*area), *at);
+            let staged = Staged::new(frame_moving(*area), *at, Locks::now());
             let (_, judged, major) =
                 took(&staged).judge(&mut fast, |flip, _| fast_flips.push((*at, flip)));
             assert!(judged, "a tracked capture is the area leg's");
@@ -2758,9 +2838,12 @@ mod tests {
         let mut slow_flips = Vec::new();
         let mut slow_notes = 0;
         for (n, (at, area)) in captures.iter().enumerate() {
-            slot.publish_with(Staged::new(frame_moving(*area), *at), |new, mut old| {
-                new.absorb(&mut old);
-            });
+            slot.publish_with(
+                Staged::new(frame_moving(*area), *at, Locks::now()),
+                |new, mut old| {
+                    new.absorb(&mut old);
+                },
+            );
             if n % 3 == 2 {
                 let taken = slot.try_take().expect("a frame");
                 slow_notes += taken
@@ -2801,7 +2884,11 @@ mod tests {
                 w,
                 h: h / 2,
             };
-            Staged::new(frame_of(w, h, Damage::Tracked(vec![rect])), at)
+            Staged::new(
+                frame_of(w, h, Damage::Tracked(vec![rect])),
+                at,
+                Locks::now(),
+            )
         };
         let took = |s: &Staged| Took {
             captured_at: s.captured_at,
@@ -2820,7 +2907,11 @@ mod tests {
         assert!(major, "half the frame, twice");
 
         let mut newer = half(1000, 1000, t0 + ms(16));
-        newer.absorb(&mut Staged::new(frame_of(1000, 1000, Damage::Unknown), t0));
+        newer.absorb(&mut Staged::new(
+            frame_of(1000, 1000, Damage::Unknown),
+            t0,
+            Locks::now(),
+        ));
         let (_, judged, _) = took(&newer).judge(&mut lifted(t0), |_, _| {});
         assert!(!judged, "an untracked capture is the bytes leg's");
     }
@@ -2914,6 +3005,8 @@ mod tests {
         asked_at: Mutex<Vec<Instant>>,
         /// `monitor_count` calls: scrap and WGC enumerate the displays for it.
         monitor_counts: AtomicUsize,
+        /// What every fake waits for.
+        waits: Mutex<Option<WaitFor>>,
         /// What every fake answers from now on, in place of its script.
         next: Mutex<Option<Ask>>,
         /// The thread each ask ran on.
@@ -2923,6 +3016,9 @@ mod tests {
         /// How many fakes were live when each open ran.
         live_at_open: Mutex<Vec<usize>>,
         ladder: Mutex<Vec<(String, String)>>,
+        /// #5632 — the test's words of the display, for the stage's thread
+        /// (`display::tests::Mine::elsewhere`).
+        words: Option<Box<dyn Fn() + Send + Sync>>,
         fps: Mutex<Vec<u32>>,
         caps: Mutex<Vec<Option<(u32, u32)>>>,
     }
@@ -2994,6 +3090,9 @@ mod tests {
             lock(&self.seen.asked_at).push(Instant::now());
             let n = self.seen.asks.fetch_add(1, Ordering::SeqCst) + 1;
             lock(&self.seen.asked_on).push(thread_name());
+            if let Some(words) = &self.seen.words {
+                words();
+            }
             let scripted = self.script.pop_front().unwrap_or(self.then);
             let ask = (*lock(&self.seen.next)).unwrap_or(scripted);
             match ask {
@@ -3049,6 +3148,87 @@ mod tests {
         fn paced_by_stage(&self) -> bool {
             self.paced
         }
+        fn waits_for(&self) -> Option<WaitFor> {
+            *lock(&self.seen.waits)
+        }
+    }
+
+    /// #5632 — the frame that ends a wait is handed over after the wait's end
+    /// is known: the encode stage's shell reads the wait on its own tick,
+    /// which can fall between the frame's take and the word of it, and would
+    /// tell the viewers of a wait that is over.
+    ///
+    /// Red: in `run`, the facts read and published after the frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_frame_that_ends_a_wait_comes_after_the_wait_s_end() {
+        /// Waits until it is woken, and then has one frame. Its answer to
+        /// `waits_for` takes its time once it waits no more, so a frame handed
+        /// over before that answer is taken before it.
+        struct Waking {
+            woken: Arc<AtomicBool>,
+            frame: Option<Frame>,
+            waits: bool,
+        }
+        #[async_trait::async_trait]
+        impl ScreenCapture for Waking {
+            async fn next_frame(&mut self) -> Result<Option<Frame>> {
+                tokio::time::sleep(ms(2)).await;
+                if !self.woken.load(Ordering::SeqCst) {
+                    self.waits = true;
+                    return Ok(None);
+                }
+                self.waits = false;
+                Ok(self.frame.take())
+            }
+            fn monitor_count(&self) -> u8 {
+                1
+            }
+            fn refresh_hz(&self) -> Option<u16> {
+                None
+            }
+            fn waits_for(&self) -> Option<WaitFor> {
+                if self.waits {
+                    return Some(WaitFor::DisplayWake);
+                }
+                std::thread::sleep(ms(50));
+                None
+            }
+        }
+
+        let woken = Arc::new(AtomicBool::new(false));
+        let capture = Waking {
+            woken: woken.clone(),
+            frame: Some(frame_moving(10)),
+            waits: false,
+        };
+        let seen = Arc::new(Seen::default());
+        let again = opener(&seen, |_| Box::new(NoopCapture::new()));
+        let (_pump, stage) = start(Box::new(capture), 60, "wake", again, Box::new(|_, _, _| {}));
+        // Held to the end: dropped, it ends the stage.
+        let stage = stage.expect("a stage");
+        let mut reader = stage.reader();
+        let read = reader.shared.clone();
+        assert!(
+            until(Duration::from_secs(5), || read.facts().waits_for.is_some()).await,
+            "the capture waits"
+        );
+        woken.store(true, Ordering::SeqCst);
+        let waiting = tokio::task::spawn_blocking(move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                if let Ok(Some(_)) = reader.take_blocking(Instant::now() + ms(100)) {
+                    return Some(reader.waits_for().is_some());
+                }
+            }
+            None
+        })
+        .await
+        .expect("the take");
+        assert_eq!(
+            waiting,
+            Some(false),
+            "the wait is over when its frame is there"
+        );
     }
 
     /// An opener that records how many fakes were live when it ran, and opens
@@ -3268,6 +3448,10 @@ mod tests {
             capture.unavailable().map(|r| r.code),
             Some(CaptureUnavailableCode::Permission)
         );
+        // #5632 — and it waits for no display.
+        let words = crate::capture::display::words_are_mine();
+        words.locked_in_the_dark();
+        assert_eq!(capture.waits_for(), None);
         assert_eq!(
             *lock(&seen.ladder),
             vec![("fake".to_string(), "none".to_string())]
@@ -3275,6 +3459,36 @@ mod tests {
         assert_eq!(stage.take_rungs(), 1);
         assert_eq!(seen.live.load(Ordering::SeqCst), 0, "and nothing is held");
         drop((capture, stage));
+    }
+
+    /// #5632 — every capture fails, so the stage rests for 2 s before the fourth
+    /// one. The pump lets go of it meanwhile: the stage's thread ends at once, and
+    /// opens none.
+    ///
+    /// Red: the stop heard only after the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stage_that_rests_after_a_failure_ends_at_its_stop() {
+        let seen = Arc::new(Seen::default());
+        let fails = |seen: &Arc<Seen>| -> Box<dyn ScreenCapture> {
+            Fake::new("fake", &[], Ask::Fail, seen)
+        };
+        let (capture, stage) = start(
+            fails(&seen),
+            60,
+            "test03s",
+            opener(&seen, fails),
+            ladder(&seen),
+        );
+        let opens = || lock(&seen.live_at_open).len();
+        assert!(
+            until(ms(10_000), || opens() == 2
+                && seen.live.load(Ordering::SeqCst) == 0)
+            .await
+        );
+        drop((capture, stage));
+        // The opener is the thread's, and holds the other reference.
+        assert!(until(ms(1_000), || Arc::strong_count(&seen) == 1).await);
+        assert_eq!(opens(), 2);
     }
 
     /// FR-93 P6c — the person at the screen stopped the share: the pump's own
@@ -3672,6 +3886,162 @@ mod tests {
         drop((capture, stage));
     }
 
+    /// #5632 — a frame kept through the hold, and the display is off. Where the
+    /// computer is unlocked it goes to the pump, as with the display on. Where it
+    /// does not read as unlocked it goes to nobody, not once the display is on
+    /// either.
+    ///
+    /// Red: in `run`, a parked capture's frame never handed over, always, or left
+    /// in the slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_frame_goes_over_in_a_wait_that_lies_over_a_picture_alone() {
+        for (why, goes) in [(WaitFor::DisplayOld, true), (WaitFor::DisplayWake, false)] {
+            let seen = Arc::new(Seen::default());
+            let first = Fake::new("fake", &[], Ask::Frame, &seen);
+            let (mut capture, stage) = start(
+                first,
+                20,
+                "test14c",
+                opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+                ladder(&seen),
+            );
+            let stage = stage.expect("a stage");
+            let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+            tokio::time::sleep(ms(120)).await;
+            stage.hold();
+            *lock(&seen.next) = Some(Ask::Empty);
+            *lock(&seen.waits) = Some(why);
+            tokio::time::sleep(ms(100)).await;
+            stage.pace(None);
+            let got = ask_until(&mut capture, ms(700), is_frame).await;
+            assert_eq!(matches!(got, Ok(Some(_))), goes, "{why:?}");
+            *lock(&seen.waits) = None;
+            let got = ask_until(&mut capture, ms(700), is_frame).await;
+            assert!(!matches!(got, Ok(Some(_))), "{why:?}: and no more of it");
+            drop((capture, stage));
+        }
+    }
+
+    /// #5632 — a stage asks nothing while its gate is shut, so what its capture
+    /// waits for is as it was at the last ask: of an unlocked dark display, or of one
+    /// that was on. The computer is locked in the dark meanwhile: who reads the
+    /// stage hears of that.
+    ///
+    /// Red: `waits_for` from the facts alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lock_in_the_dark_reaches_who_reads_a_stage_whose_gate_is_shut() {
+        for waits in [Some(WaitFor::DisplayOld), None] {
+            let words = crate::capture::display::words_are_mine();
+            let seen = Arc::new(Seen::default());
+            let first = Fake::new("fake", &[], Ask::Frame, &seen);
+            let (mut capture, stage) = start(
+                first,
+                20,
+                "test14d",
+                opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+                ladder(&seen),
+            );
+            let stage = stage.expect("a stage");
+            let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+            *lock(&seen.next) = Some(Ask::Empty);
+            *lock(&seen.waits) = waits;
+            tokio::time::sleep(ms(200)).await;
+            stage.hold();
+            tokio::time::sleep(ms(100)).await;
+            let asks = seen.asks.load(Ordering::SeqCst);
+            assert_eq!(capture.waits_for(), waits);
+            words.locked_in_the_dark();
+            assert_eq!(capture.waits_for(), Some(WaitFor::DisplayWake), "{waits:?}");
+            assert_eq!(seen.asks.load(Ordering::SeqCst), asks, "nothing is asked");
+            drop((capture, stage));
+        }
+    }
+
+    /// #5632 — the pump, or the encode stage, is held up while the display goes off, the
+    /// computer is locked and the display comes on again. The frame that waits on the
+    /// slot goes to nobody, by either take, and is counted as a drained one. The next
+    /// frame goes out.
+    ///
+    /// Red: the number not asked at a take, or not counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reader_held_up_through_a_lock_in_the_dark_takes_the_next_frame() {
+        for blocking in [false, true] {
+            let words = crate::capture::display::words_are_mine();
+            let seen = Arc::new(Seen {
+                words: Some(words.elsewhere()),
+                ..Seen::default()
+            });
+            let first = Fake::new("fake", &[], Ask::Frame, &seen);
+            let (mut capture, stage) = start(
+                first,
+                60,
+                "test14e",
+                opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+                ladder(&seen),
+            );
+            let stage = stage.expect("a stage");
+            let mut reader = stage.reader();
+            let mut takes = async || {
+                if blocking {
+                    let taken = reader.take_blocking(Instant::now() + TAKE_WAIT);
+                    taken.map(|taken| taken.map(|(frame, _)| frame))
+                } else {
+                    capture.next_frame().await
+                }
+            };
+            assert!(
+                until(ms(2000), || seen.asks.load(Ordering::SeqCst) >= 3).await,
+                "frames come"
+            );
+            *lock(&seen.next) = Some(Ask::Empty);
+            tokio::time::sleep(ms(100)).await;
+            words.off_locked_and_on();
+            assert!(matches!(takes().await, Ok(None)), "blocking {blocking}");
+            assert!(stage.take_drained() >= 1, "blocking {blocking}");
+            *lock(&seen.next) = None;
+            let deadline = Instant::now() + ms(2000);
+            while !is_frame(&takes().await) {
+                assert!(Instant::now() < deadline, "blocking {blocking}");
+            }
+            drop((capture, stage));
+        }
+    }
+
+    /// #5632 — all of that goes by while the stage's capture is asked. Its frame goes to
+    /// nobody.
+    ///
+    /// Red: the number read after the ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lock_in_the_dark_during_an_ask_of_the_stage_counts() {
+        let words = crate::capture::display::words_are_mine();
+        let seen = Arc::new(Seen {
+            words: Some(words.elsewhere()),
+            ..Seen::default()
+        });
+        *lock(&seen.next) = Some(Ask::Empty);
+        let first = Fake::new("fake", &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test14f",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let asks = || seen.asks.load(Ordering::SeqCst);
+        assert!(until(ms(2000), || asks() >= 1).await, "it asks");
+        *lock(&seen.next) = Some(Ask::Blocking(ms(300)));
+        let before = asks();
+        // The second one from here on is such an ask.
+        assert!(until(ms(2000), || asks() >= before + 2).await);
+        *lock(&seen.next) = Some(Ask::Empty);
+        words.off_locked_and_on();
+        assert!(until(ms(2000), || asks() >= before + 4).await, "it is over");
+        assert_eq!(stage.as_ref().expect("a stage").take_drained(), 0);
+        assert!(matches!(capture.next_frame().await, Ok(None)));
+        assert!(stage.as_ref().expect("a stage").take_drained() >= 1);
+        drop((capture, stage));
+    }
+
     /// #3272 (§6.9) — a capture that falls back inside itself, as the
     /// SYSTEM-context capture falls from DXGI to GDI, is one ladder step and
     /// one rung, with no reopen, and so is its climb back; its backend reads
@@ -3941,11 +4311,15 @@ mod tests {
         let seen = Arc::new(Seen::default());
         let (mut capture, stage) = held_with_a_frame_waiting("test24", &seen).await;
         let last = seen.asks.load(Ordering::SeqCst) as u64;
+        let flips = Instant::now();
         stage.reopen_at(20);
         assert!(
             until(ms(3000), || capture.backend() == "other").await,
             "the stage reopened while the gate held"
         );
+        // #5632 — the old capture's thread has let go by then.
+        let waits = flips.elapsed() >= super::super::pace::LET_GO_WITHIN;
+        assert!(waits || !cfg!(target_os = "windows"));
         stage.pace(None);
         nothing_from_before_the_reopen(&mut capture, last).await;
         drop((capture, stage));
@@ -4363,7 +4737,7 @@ mod tests {
             // #5011 M1: the reopen with no stage states it. FR-167 D32 (#5025):
             // the old capture held aside, the hold read again, and the open made
             // on that hold (no `unstaged` kept from the pump's first read).
-            "else { let mut old = Some(capturer); if pace_capture { drop(old.take()); } \
+            "else { let mut old = capture::pace::dc_let_go(pace_capture, capturer, None).await; \
              pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, true); \
              if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture); \
              capturer = capture::open_async(target_fps, downscale, \

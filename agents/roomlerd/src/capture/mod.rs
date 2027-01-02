@@ -12,6 +12,22 @@
 
 use anyhow::Result;
 
+/// #5632 — a line of the log, and a `debug!` one in an open's further tries in
+/// the dark ([`display`]), which come every few seconds, perhaps for a night.
+#[allow(
+    unused_macros,
+    reason = "the arms of this build decide who says something"
+)]
+macro_rules! unless_again {
+    ($level:ident, $($line:tt)*) => {
+        if $crate::capture::TryAgain::now() {
+            tracing::debug!($($line)*)
+        } else {
+            tracing::$level!($($line)*)
+        }
+    };
+}
+
 #[cfg(feature = "scrap-capture")]
 pub mod scrap_backend;
 
@@ -77,6 +93,34 @@ pub mod hires_wait;
 
 /// FR-119 P2b-3 — the captured display's refresh rate, per OS.
 pub mod refresh;
+
+/// #5632 — a session's capture on a Windows display that is off.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod display;
+/// Elsewhere nothing here says that a display came on: a plain wait, and a number of
+/// locks in the dark that never moves.
+#[cfg(not(any(target_os = "windows", test)))]
+pub(crate) mod display {
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct Locks;
+    impl Locks {
+        pub(crate) fn now() -> Self {
+            Self
+        }
+        pub(crate) fn moved(self) -> bool {
+            false
+        }
+        pub(crate) fn differs(self, _: Self) -> bool {
+            false
+        }
+    }
+    pub fn lit() -> Option<tokio::time::Instant> {
+        None
+    }
+    pub async fn rest(wait: std::time::Duration, _: Option<tokio::time::Instant>) {
+        tokio::time::sleep(wait).await;
+    }
+}
 
 /// FR-16 L4 — the frame marker (a 12-bit number and a CRC-4 as luma blocks)
 /// the synthetic source and `roomlerd probe-target` paint and the viewer reads.
@@ -370,6 +414,19 @@ impl Frame {
                 unreachable!("a pooled frame was replaced by its bytes just above")
             }
         }
+    }
+
+    /// #5632 — whether [`Self::cpu`] has to read the pixels back from the card.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn is_on_the_card(&self) -> bool {
+        #[cfg(all(
+            target_os = "windows",
+            any(feature = "mf-encoder", feature = "wgc-capture")
+        ))]
+        if let FrameData::Gpu(_) = &self.data {
+            return true;
+        }
+        false
     }
 }
 
@@ -3290,6 +3347,44 @@ pub(crate) fn x_connect_local<Why>(
     Err(none)
 }
 
+/// #5632 — what an open says where there is no output to capture at all, in
+/// scrap's own words. Every other refusal is of a display that is there, or
+/// cannot be told from one.
+#[cfg(any(feature = "scrap-capture", target_os = "windows", test))]
+pub(crate) const NO_OUTPUT: &str = "no primary display: entity not found";
+
+tokio::task_local! {
+    /// #5632 — where a capture stage opens its capture again, and hears that the
+    /// open waits for a dark display ([`display`]): the viewer is told so, and the
+    /// stage's pump would send its last picture again, which ends that word.
+    pub(crate) static OPEN_WAITS: std::sync::Arc<tokio::sync::Notify>;
+}
+
+/// #5632 — an open's further try runs, for as long as one of these is held.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct TryAgain;
+
+static TRIES_AGAIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl TryAgain {
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn begin() -> Self {
+        TRIES_AGAIN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+
+    #[allow(dead_code, reason = "the arms of this build decide who asks")]
+    pub(crate) fn now() -> bool {
+        TRIES_AGAIN.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+}
+
+impl Drop for TryAgain {
+    fn drop(&mut self) {
+        TRIES_AGAIN.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// FR-80 — the reason a session will produce no pixels, carried by the
 /// fallback capturer so every pump can ask instead of each one re-deriving it.
 #[derive(Debug, Clone)]
@@ -3490,10 +3585,13 @@ pub(crate) fn classify_capture_failure(
 /// forever. Grows 500 ms → 1 s → … → 10 s per CONSECUTIVE failure; a
 /// quiet spell (> 30 s since the last error — i.e. capture recovered
 /// and ran) resets to 500 ms so an isolated mode-change hiccup keeps
-/// the old snappy recovery.
+/// the old snappy recovery. #5632 — so does a Windows display that has come on
+/// since the last error: what failed in the dark says nothing of a lit screen.
 pub struct ReopenBackoff {
     cur: std::time::Duration,
     last_error: Option<std::time::Instant>,
+    /// [`display::lit`] at the last error.
+    lit: Option<tokio::time::Instant>,
 }
 
 impl ReopenBackoff {
@@ -3505,7 +3603,18 @@ impl ReopenBackoff {
         Self {
             cur: Self::FLOOR,
             last_error: None,
+            lit: display::lit(),
         }
+    }
+
+    /// Record an error NOW and wait before reopening: the ladder's step, or, once
+    /// its first one is over, until the display comes on.
+    pub async fn rest(&mut self) {
+        let was = std::mem::replace(&mut self.lit, display::lit());
+        if self.lit != was {
+            self.last_error = None;
+        }
+        display::rest(self.delay(), self.lit).await;
     }
 
     /// Record an error NOW and return how long to sleep before reopening.
@@ -3616,7 +3725,24 @@ pub async fn open_async(
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        // No open here waits for a person: there is no portal off Linux.
+        // #5632 — a display that is off: turned on first where the computer is
+        // locked, and told to the viewer wherever it stays off. One that finds no
+        // capture in the dark waits, and the viewer is told that too.
+        let display = display::opening(open.session).await;
+        let mut capturer = open_with(target_fps, downscale, pointer, open);
+        let Some(display) = display else {
+            return capturer;
+        };
+        if capturer.unavailable().is_some() {
+            let again = move || open_with(target_fps, downscale, pointer, open);
+            capturer = display.or_later(capturer, on_wait, again).await;
+        }
+        display.gate(capturer)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         // No open here waits for a person: there is no portal off Linux.
         drop(on_wait);
@@ -3636,6 +3762,14 @@ pub struct OpenWait {
     pub why: WaitFor,
 }
 
+/// Whether a viewer is told what a running capture waits for (FR-93 P2d-2's
+/// switch, `ROOMLERD_MEDIA_WAITING`). Where nobody is told, no pump may stop
+/// its keepalives for a wait: a viewer with neither a notice nor a picture
+/// makes its session anew every ~10 s.
+pub(crate) fn waits_are_told() -> bool {
+    tunnel_core::env::flag("MEDIA_WAITING", true)
+}
+
 /// FR-93 P5b — what an open (or, P3e, a running capture) waits for someone
 /// to do at the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3649,8 +3783,15 @@ pub enum WaitFor {
     Unlock,
     /// FR-93 P3e — wake the display: the compositor switched it off (GNOME's
     /// idle blank), so DRM has no scanout to read. Input wakes it, the
-    /// viewer's too where it reaches the host.
+    /// viewer's too where it reaches the host. #5632 — and a Windows display
+    /// that is off (`capture::display`).
     DisplayWake,
+    /// #5632 — the display of an unlocked Windows computer is off, and its frames go
+    /// on: some of what they show does, and some stands still. The viewer is told
+    /// that the picture may be old, until the display is on. It holds nothing back:
+    /// the sender goes on as with any picture. `display_wake` on the wire, with
+    /// `shown`.
+    DisplayOld,
     /// FR-93 P5f — bring this user's session back on screen: the seat shows
     /// the login screen or another user's session (a user switch), and a
     /// per-user install captures only its own user's session, which its
@@ -3676,6 +3817,14 @@ pub enum WaitFor {
     /// for a moment after it. `display_wake` on the wire, with words that say
     /// so.
     GuardDark,
+}
+
+impl WaitFor {
+    /// #5632 — whether the viewer has a picture all the same, and the wait is only
+    /// a word over it.
+    pub(crate) fn over_a_picture(self) -> bool {
+        self == Self::DisplayOld
+    }
 }
 
 /// FR-93 P6c — a capture error that means the person at the screen stopped
@@ -3951,14 +4100,18 @@ fn open_with(
                     return Box::new(c);
                 }
                 Err(e) => {
-                    tracing::warn!(
+                    unless_again!(
+                        warn,
                         error = %format!("{e:#}"),
                         "wgc capture unavailable — falling back to scrap (DXGI)"
                     );
                 }
             }
         } else {
-            tracing::info!("ROOMLERD_CAPTURE=scrap — skipping WGC, using DXGI via scrap");
+            unless_again!(
+                info,
+                "ROOMLERD_CAPTURE=scrap — skipping WGC, using DXGI via scrap"
+            );
         }
     }
     // FR-36 — DRM/KMS: read the scanout plane below the compositor. This is
@@ -4276,7 +4429,8 @@ fn open_with(
         Err(e) => {
             let detail = format!("{e:#}");
             let classified = classify_capture_failure(detail.clone(), wayland_arm_failure);
-            tracing::warn!(
+            unless_again!(
+                warn,
                 error = %detail,
                 code = classified.code.wire(),
                 "scrap capture unavailable — falling back to NoopCapture"

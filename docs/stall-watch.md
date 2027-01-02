@@ -193,6 +193,9 @@ WARN FFmpeg DC pump STALL — one pass exceeded the budget session_id=… codec_
   says how much.
 - **`work_ms` is what was judged**, `iter_ms` is the wall clock. A large gap
   between them is capture or pace — idle by design.
+- **A `recapture_ms` of minutes or hours is a wait, not a stall**: an open that found no
+  capture while a Windows display was off, and that its viewer was told of
+  ([remote-control.md §5.1a](remote-control.md)). Its one pass reads so at its end.
 - **One line per 2 s at most**: the heartbeat's `pump_stalls` counts every
   stall, logged or not, and `iter_ms_max` is the worst pass of the window.
 - A pass is logged at the top of the NEXT pass, so a line timestamp is the end

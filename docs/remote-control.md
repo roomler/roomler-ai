@@ -1097,6 +1097,105 @@ an `exec` must not light the screen. The two log lines that show it working:
 (`was_asleep=true`), then `capture: the first frame after waking the display`.
 A locked Mac wakes to its lock screen, which is what the viewer sees.
 
+⚠️ **With a Windows display off, some of its picture goes on and some stands still**
+(#5632). On Windows 11 one picture held two programs' windows that were right to the
+second, a browser's page as it stood when the display went off, and the taskbar's clock
+at that minute. So a change proves nothing for the rest of the picture, and no rule here
+tries to tell an old picture from a live one. Windows does say whether the display of a
+session is on (`GUID_SESSION_DISPLAY_STATUS`), and that word alone counts. A session's
+capture on Windows opens with it (`agents/roomlerd/src/capture/display.rs`, `opening`)
+and runs behind a `DisplayGate`:
+
+| the display | the computer | what happens |
+|---|---|---|
+| off, when a session's first capture opens | locked, or at its sign-in screen | turned on, once: `SetThreadExecutionState(ES_DISPLAY_REQUIRED)`, 13 to 66 ms in the lab. No input is made and nothing is unlocked |
+| on | locked, or at its sign-in screen | kept on while a session's capture runs: one `PowerRequestDisplayRequired` a process, which Windows drops itself when the process dies |
+| off | unlocked | the session goes on as with the display on, frames and keepalives at their own rate, and the viewer is told over the picture that it, or a part of it, may be old (`rc:media-waiting`, `display_wake`, with `shown`), until it hears `rc:media-live` |
+| off | locked, at its sign-in screen, or its lock not known | the viewer gets no picture, and after 2 s is told what wakes the computer (the same message without `shown`). The first live frame takes the notice away |
+| Windows does not say | any | as before #5632 |
+
+- **One place decides** what goes out of a dark display (`Now::dark`). Nothing but
+  Windows' "on" ends the notice over a picture. Where Windows never says it although
+  the screen is lit, the notice stays for the whole session.
+- **A wholly black picture of the dark is none.** Desktop Duplication hands one out as
+  the display goes off, and on Windows Server 2025 and Windows 11 nothing after it,
+  while GDI reads the screen all the time. So the viewer keeps the picture it has, or
+  hears that there is none yet. And the SYSTEM worker does not count that picture as a
+  delivery, so GDI comes within 2 s, as where the duplication is silent, and it stays
+  until the display is on (`system_context/capture_pump.rs`). The same counts for the
+  first picture of a duplication that opens within 5 s after the "on". Otherwise a
+  black window of a lit display is a picture, and so is what GDI says is black.
+- **The notice over a picture** is said at the first frame or empty that reads the dark
+  display, once, and again before its hour runs out (`CaptureWait::says_old`,
+  `peer.rs`). A viewer that joins hears it at once. No frame ends it on the page
+  (`mediaWaitingAfterTick`, `useRemoteControl.ts`): the daemon says `rc:media-live` at
+  the first frame of a display that is on, or without one after the capture has waited
+  for nothing for 1 s. Who was told is kept by session (`peer/old_picture.rs`), because
+  a codec that is switched in the dark brings another pump, and a viewer that shares the
+  picture has none of its own.
+- **Under it everything else is as with the display on.** The page's watchdog runs, and
+  a silent owner's followers go to a pump of their own. A still screen costs the same
+  keepalives all night.
+- **On a locked computer whose display is off the viewer gets no picture and is told
+  what wakes it**, also where it is locked in the dark (`lock_overlay::cover`). After the
+  "on" the capture is asked half a second later, when the screen is drawn, and the
+  encoders open anew. Of an unlocked computer the first frame after the "on" can still be
+  partly old, for about 0.3 s.
+- **The first picture after the "on" is a new one**, also where nobody asked for a picture
+  while the computer was locked. Each picture carries the number of locks in the dark from
+  its capture (`display::Locks`), and one whose number has moved goes out no more: not from
+  WGC's slot, not from a capture stage's, and not as the picture a sender keeps for its
+  keepalives, in whose place the lock frame comes until the next picture. A lock that is
+  first read within 1.5 s after the "on" counts as one in the dark. Nothing of this is on
+  Linux or macOS.
+- **An open that finds no capture in the dark waits** (`opens_in_the_dark`). Where the
+  per-user worker has Desktop Duplication alone, a dark display can refuse it until it
+  is on. It tries again, one try at a time and every 5 s, off the runtime's threads, and
+  the viewer is told what it waits for. It ends with the capture that opens, with its
+  session, or 5 s after the display is on, with the open's own reason. A session that had
+  a picture waits as long as the dark lasts, and a viewer who comes meanwhile joins it
+  (`docs/multi-org.md`). A session's first open waits 60 s at most, and not at all where
+  there is no output (`capture::NO_OUTPUT`). The SYSTEM worker does not wait: GDI gives
+  it a picture. Where a pump's own reopen ends without a capture, its viewers hear why,
+  as at a first open (`says_why_none`).
+- **A reopen lets go of the old capture first** (`capture::pace::dc_let_go`), or the old
+  one would hold the duplication that the new one asks for. And the hold of the display
+  and the watch of the lock outlive a capture by 15 s, so a reopen finds both as they
+  were (`Shared::end`).
+- **Who wakes.** Only the SYSTEM worker, for a session's first capture. A capture that
+  opens beside another, or within 15 s of the last one's end, is a second viewer or a
+  reopen. An `exec`, an SSH session, a tunnel and a recording's own capture open nothing
+  here. A recording holds what Windows hands out, and nothing in it says that the display
+  was off.
+- **Off in the middle of a session**, the display stays off. The viewer's own mouse or a
+  key wakes it, as at the computer. The notice stops neither, and it does not ask for
+  them where the viewer may send no input (`mediaWaitingHint`, `useRemoteControl.ts`).
+- **The hold follows the lock**: a lock in the middle of a session takes it, an unlock
+  lets go of it, the next lock takes it again. The lock's reading has no word for the
+  sign-in screen with nobody signed in, so there the session's account is asked beside
+  it. A per-user install neither wakes nor holds; its padlock (§5.1d) comes with the
+  display.
+- **The page** shows the notice over a picture as a band at its top, *This picture may be
+  old: the display is asleep*, and the other one as an overlay over the whole stage. An
+  older page knows neither `shown` nor `rc:media-live`, and its notice ends with the next
+  frame. So the page goes out before the daemon.
+- **A capture that fails in the dark** at every ask is opened again at the pump's own
+  pace, 10 s at the slowest, with one warning each time. Windows' "on" ends that wait
+  (`ReopenBackoff::rest`), and the pace begins anew at 0.5 s.
+- **Kill switch:** `ROOMLERD_WIN_DISPLAY_WAKE=0` is all of it off. With
+  `ROOMLERD_MEDIA_WAITING=0` no viewer could be told, so the frames go on as before; the
+  wake and the hold stay.
+
+The lines that show it: `capture: the display was off and the computer locked, or at its
+sign-in screen; turned on for a viewer` (`on=true`), `power: a viewer is watching a locked
+computer`, `it is not woken, and the viewer is told`, `the display is off and the computer
+unlocked; its frames go on`, `the computer does not read as unlocked; no frame goes out`,
+and at the end `the display is no longer dark`. As the notice over a picture ends: `the
+picture is live again; telling the viewer`. An open that waits: `the display is off and no
+capture opens`, and `the open no longer waits for the dark display`, with `end`, the
+seconds and the tries. The rules are tested in `capture::display::tests` and
+`peer::old_picture::tests`, on every OS. No cell reaches the Windows calls.
+
 ⚠️ **A `CGDisplayStream` is released only after it reports `Stopped`.**
 `CGDisplayStreamStop` is asynchronous, and upstream scrap released the stream
 on the next line. A frame delivery CoreGraphics had already queued then ran

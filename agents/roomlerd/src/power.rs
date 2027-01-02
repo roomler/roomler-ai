@@ -503,7 +503,7 @@ impl<H: Send + 'static> Drop for PowerKeeper<H> {
 }
 
 /// What the display assertions are called in `pmset -g assertions`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const DISPLAY_REASON: &str = "roomler: a remote viewer is watching this screen";
 
 /// macOS — the screen a remote viewer is watching has to be ON.
@@ -585,6 +585,50 @@ impl Drop for DisplayAwake {
             imp::release(h);
         }
     }
+}
+
+/// #5632 — Windows: the display stays on while a viewer watches a computer
+/// that is locked or stands at its sign-in screen. Taken and let go by
+/// `capture::display` alone, which holds one at most; Windows lets go of it
+/// itself when the process dies. An unlocked computer's display is not held.
+#[cfg(windows)]
+pub(crate) struct ScreenHold(Option<imp::Handle>);
+
+#[cfg(windows)]
+impl ScreenHold {
+    /// `None` when Windows refuses the request: the display then goes off at
+    /// its own timer, and the viewer is told.
+    pub(crate) fn take() -> Option<Self> {
+        match imp::acquire_display(DISPLAY_REASON) {
+            Ok(h) => {
+                tracing::info!(
+                    "power: a viewer is watching a locked computer — its display stays on while they do (#5632)"
+                );
+                Some(Self(Some(h)))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "power: could not keep the display on for a viewer (#5632)");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ScreenHold {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            imp::release(h);
+            tracing::info!("power: the display is free to go off at its own timer again (#5632)");
+        }
+    }
+}
+
+/// #5632 — Windows: turn the display on, once, for a viewer
+/// (`capture::display` says when).
+#[cfg(windows)]
+pub(crate) fn wake_display() -> bool {
+    imp::wake_display()
 }
 
 /// Run the keeper for the process lifetime.
@@ -848,19 +892,41 @@ mod imp {
     // TYPE are under `System::Power`, while the reason CONTEXT that describes
     // them is under `System::Threading`.
     use windows_sys::Win32::System::Power::{
-        GetSystemPowerStatus, PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired,
-        PowerSetRequest, SYSTEM_POWER_STATUS,
+        ES_DISPLAY_REQUIRED, GetSystemPowerStatus, POWER_REQUEST_TYPE, PowerClearRequest,
+        PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
+        PowerSetRequest, SYSTEM_POWER_STATUS, SetThreadExecutionState,
     };
     use windows_sys::Win32::System::Threading::{
         POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
     };
 
-    pub struct Handle(HANDLE);
+    pub struct Handle(HANDLE, POWER_REQUEST_TYPE);
     // SAFETY: a power-request HANDLE is just a kernel handle; it is not bound
-    // to the creating thread, and we only ever touch it from the keeper.
+    // to the creating thread, and each is only ever touched by its one owner.
     unsafe impl Send for Handle {}
 
     pub fn acquire(reason: &str) -> std::io::Result<Handle> {
+        acquire_typed(PowerRequestSystemRequired, reason)
+    }
+
+    /// #5632 — a request that keeps a display that is ON from going off at its
+    /// idle timer. It turns none on: [`wake_display`] does.
+    pub fn acquire_display(reason: &str) -> std::io::Result<Handle> {
+        acquire_typed(PowerRequestDisplayRequired, reason)
+    }
+
+    /// #5632 — turn the display on, once: what a moved mouse does to it, with
+    /// no input made. Without `ES_CONTINUOUS` the call holds nothing and
+    /// leaves the thread as it was: it starts the display's idle timer anew,
+    /// so any thread may make it, and a display request cannot stand in for it
+    /// (a request leaves a dark display dark). It works from the session the
+    /// display shows, and does nothing from session 0. It unlocks nothing.
+    pub fn wake_display() -> bool {
+        // SAFETY: no pointer and no precondition; 0 is the failure answer.
+        unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) != 0 }
+    }
+
+    fn acquire_typed(kind: POWER_REQUEST_TYPE, reason: &str) -> std::io::Result<Handle> {
         // ⚠️ `PowerCreateRequest`, NOT `SetThreadExecutionState`: the latter is
         // per-THREAD, so it is tied to whichever tokio worker happened to run
         // the call and is documented as unreliable from a service — which is
@@ -881,7 +947,7 @@ mod imp {
             return Err(std::io::Error::last_os_error());
         }
         // SAFETY: `h` is the handle just created.
-        let ok = unsafe { PowerSetRequest(h, PowerRequestSystemRequired) };
+        let ok = unsafe { PowerSetRequest(h, kind) };
         if ok == 0 {
             let e = std::io::Error::last_os_error();
             // SAFETY: closing the handle we just created.
@@ -890,14 +956,15 @@ mod imp {
             }
             return Err(e);
         }
-        Ok(Handle(h))
+        Ok(Handle(h, kind))
     }
 
     pub fn release(h: Handle) {
-        // SAFETY: `h.0` was created by `acquire` and set once; clearing an
-        // already-clear request is harmless, and `Handle` is not `Copy`.
+        // SAFETY: `h.0` was created by `acquire_typed` and set once to
+        // `h.1`; clearing an already-clear request is harmless, and `Handle`
+        // is not `Copy`.
         unsafe {
-            PowerClearRequest(h.0, PowerRequestSystemRequired);
+            PowerClearRequest(h.0, h.1);
             CloseHandle(h.0);
         }
     }

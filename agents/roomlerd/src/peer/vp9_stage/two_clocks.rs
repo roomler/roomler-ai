@@ -383,8 +383,8 @@ impl<F: FrameSource> FrameSource for Recorded<F> {
     fn set_output_cap(&mut self, cap: Option<(u32, u32)>) {
         self.inner.set_output_cap(cap);
     }
-    fn waiting(&self) -> bool {
-        self.inner.waiting()
+    fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+        self.inner.waits_for()
     }
     fn hold(&self) {
         self.inner.hold();
