@@ -45,7 +45,7 @@ logs ERROR from every target. Three directives are added whatever the spec says:
 `turn::client::relay_conn=error` (`crates/agent-core/src/logging.rs:541`),
 `tunnel_core::overlay::sockbuf=info` (`crates/agent-core/src/logging.rs:552`) and
 `tunnel_core::overlay::route_guard=info` (`crates/agent-core/src/logging.rs:564`), the
-target of the overlay route guard's INFO lines (#4380, #5318,
+target of the overlay route guard's INFO lines (#4380, #5318, #5371,
 [overlay-communication.md §8](overlay-communication.md#8-failure-handling)).
 
 ## Transport

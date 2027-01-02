@@ -259,21 +259,21 @@ brings the old `100.65.0.5 ↔ 100.65.0.6` pair back.
 
 **C2 — #1237, the sibling route war (independent; do first).** Two facts from the design pass:
 each per-org adapter already holds a **narrowed** on-link `/(96+plen)` v6 address
-(`agents/roomlerd/src/overlay.rs:770–772` → `tun.rs:8144–8159`), but `defend_self_route` (`tun.rs:6551`) evicted and
+(`agents/roomlerd/src/overlay.rs:770–772` → `tun.rs:8170–8185`), but `defend_self_route` (`tun.rs:6569`) evicted and
 asserted the **whole /96** on every adapter — the damage was the route-change notification storm, not
 a routing hole; and the same missing notion of "own adapters" made `non_overlay_v4_addrs`
-(`tun.rs:6289`) count the sibling's address as a foreign CGNAT address, so the primary's
+(`tun.rs:6299`) count the sibling's address as a foreign CGNAT address, so the primary's
 **block floor was silently withheld** on multi-org hosts. Since #1246 `defend_self_route` defends only
-the adapter's narrowed prefix (`tun.rs:6595–6603`), and the whole /96 only with its switch off
-(`OVERLAY_V6_DEFEND_NARROW=0`, `tun.rs:5049`; the branch at `tun.rs:6598–6601`).
+the adapter's narrowed prefix (`tun.rs:6613–6621`), and the whole /96 only with its switch off
+(`OVERLAY_V6_DEFEND_NARROW=0`, `tun.rs:5059`; the branch at `tun.rs:6616–6619`).
 - Own-adapter registry in tunnel-core (`tun.rs` `mod system`: `OWN_TUNS: Mutex<BTreeMap<luid,
   if_name>>`, registered at the end of `SystemTun::up_with`, deregistered in a new `Drop`;
   `is_own_luid`/`own_if_names`; alias belt `IF_NAME`, `IF_NAME-*` for a second process).
 - Exempt own LUIDs in `evict_competing_v4/v6` (`crates/tunnel-core/src/overlay/tun.rs:3413`,
   `:3629`), `evict_foreign_in_block_v4` (`:3507`), `foreign_in_block_fp` (`:3571`); exclude own
   if_names in `non_overlay_v4_addrs`; `evict_warn` gains `competitor_alias`. (Shipped: the three
-  eviction helpers ask `route_belongs_to_us` (`:5453`) where they compared `!= ours`,
-  `foreign_in_block_fp` asks `adapter_is_ours` (FR-68 C2(a)), `non_overlay_v4_addrs` (`:6289`) counts
+  eviction helpers ask `route_belongs_to_us` (`:5463`) where they compared `!= ours`,
+  `foreign_in_block_fp` asks `adapter_is_ours` (FR-68 C2(a)), `non_overlay_v4_addrs` (`:6299`) counts
   every roomler adapter as its own, and the eviction warn carries `competitor_alias` (`:3333`).)
 - Nobody asserts the whole /96: defend `derive_overlay_v6(connected_v4.net)` masked to
   `v6_onlink_plen` (byte-identical for legacy single-org; longest-prefix still beats AnyConnect's

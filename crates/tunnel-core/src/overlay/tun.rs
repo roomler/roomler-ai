@@ -4352,6 +4352,13 @@ mod system {
     }
 
     #[cfg(target_os = "linux")]
+    impl std::os::fd::AsRawFd for LinuxTun {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            std::os::fd::AsRawFd::as_raw_fd(&self.0)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     impl std::ops::Deref for LinuxTun {
         type Target = tun::Device;
 
@@ -4435,6 +4442,9 @@ mod system {
         /// holder once instead of on every wave.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         subnet_held: std::sync::Mutex<Vec<String>>,
+        /// #5371 — the derived IPv6 address, written again after IPv6 was off.
+        #[cfg(target_os = "linux")]
+        kept_v6: Arc<crate::overlay::link_v6::Kept>,
         /// #4125 — the read path's hand-back of a packet for this utun's own
         /// address, and its count ([`Self::self_delivered`]).
         #[cfg(target_os = "macos")]
@@ -6367,12 +6377,18 @@ mod system {
             // Dual-stack: the derived overlay v6 on the ULA /96, an OS call, best-effort
             // like the metric pin: a failure leaves the node v4-only. #5318 — kept first.
             #[cfg(target_os = "linux")]
-            super::keep_v6_over_a_down(std::os::fd::AsRawFd::as_raw_fd(&**dev));
+            super::keep_v6_over_a_down(std::os::fd::AsRawFd::as_raw_fd(&*dev));
             #[cfg(target_os = "windows")]
             let tun_luid = dev.tun_luid();
             #[cfg(not(target_os = "windows"))]
             let tun_luid = 0u64;
             assign_derived_v6(opts.ip, &if_name, tun_luid, opts.v6_onlink_plen);
+            #[cfg(target_os = "linux")]
+            let kept_v6 = Arc::new(crate::overlay::link_v6::Kept::at_bring_up(
+                &if_name,
+                crate::overlay::router::derive_overlay_v6(opts.ip),
+                opts.v6_onlink_plen,
+            ));
 
             // Program WFP so the overlay's inbound survives a GPO-locked
             // Defender Firewall (Tailscale's approach). Best-effort: a
@@ -6540,6 +6556,8 @@ mod system {
                 utun_block_state: std::sync::Mutex::new(utun_block.into_iter().collect()),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 subnet_held: std::sync::Mutex::new(Vec::new()),
+                #[cfg(target_os = "linux")]
+                kept_v6,
                 #[cfg(target_os = "macos")]
                 self_delivery,
                 #[cfg(target_os = "macos")]
@@ -6850,7 +6868,10 @@ mod system {
             }
         }
 
-        /// rc.278 — see [`TunIo::defend_self_route`]. Windows-only: a VPN's
+        /// #5371 — Linux: our IPv6 address, written again after IPv6 was off
+        /// ([`link_v6::Kept`](crate::overlay::link_v6)).
+        ///
+        /// rc.278 — see [`TunIo::defend_self_route`]. Windows alone: a VPN's
         /// metric-1 `/32` for OUR OWN overlay address out-ranks the metric-256
         /// on-link route Windows derives from the interface address, diverting
         /// every packet meant for us into the corp tunnel. Same eviction the
@@ -6909,7 +6930,12 @@ mod system {
                     winroute::ensure(luid, std::net::IpAddr::V4(net), plen, ula_metric).ok();
                 }
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "linux")]
+            {
+                let _ = self_ip;
+                self.kept_v6.look(self.dev.clone()).await;
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             let _ = self_ip;
         }
 
@@ -13459,9 +13485,10 @@ mod subnet_held_line_tests {
 /// connected route, the peers' road, back itself. An address somebody takes
 /// away while the link is up stays away.
 ///
-/// Best-effort, once a device: where the kernel cannot be told, one line says
-/// what a down will do, on the target the packaged log keeps, and the bring-up
-/// goes on.
+/// Best-effort: where the kernel cannot be told, one line says what a down will
+/// do, on the target the packaged log keeps, and the bring-up goes on. The
+/// route guard then writes the address again (#5371, `link_v6`), some seconds
+/// after the link is up.
 #[cfg(all(target_os = "linux", feature = "overlay-l3"))]
 fn keep_v6_over_a_down(tun: std::os::fd::RawFd) {
     if let Err(why) = ask_to_keep_v6(tun) {
@@ -13469,7 +13496,7 @@ fn keep_v6_over_a_down(tun: std::os::fd::RawFd) {
             target: crate::overlay::ROUTE_GUARD_LOG,
             %why,
             "overlay: the kernel was not told to keep the IPv6 address: a down of this link takes \
-             it until the daemon's next start"
+             it, and it is written again some seconds after the link is up"
         );
     }
 }
@@ -13479,7 +13506,26 @@ fn keep_v6_over_a_down(tun: std::os::fd::RawFd) {
 /// daemon ends. So it is not written on one that stays: a TUN somebody made
 /// beforehand (`ip tuntap add`). A value that is not 0 is an administrator's.
 #[cfg(all(target_os = "linux", feature = "overlay-l3"))]
-fn ask_to_keep_v6(tun: std::os::fd::RawFd) -> std::io::Result<()> {
+pub(super) fn ask_to_keep_v6(tun: std::os::fd::RawFd) -> std::io::Result<()> {
+    let (name, outlives_us) = own_link(tun)?;
+    if outlives_us {
+        return Err(std::io::Error::other("another program made the interface"));
+    }
+    let folder = std::path::Path::new("/proc/sys/net/ipv6/conf").join(name);
+    if !folder.exists() {
+        return Ok(()); // no IPv6 here, and the address's own line says so
+    }
+    let value = folder.join("keep_addr_on_down");
+    if std::fs::read_to_string(&value)?.trim() == "0" {
+        std::fs::write(&value, "1")?;
+    }
+    Ok(())
+}
+
+/// The name of the interface behind `tun`, by the kernel's word, and whether it
+/// outlives us. An error: the interface is gone.
+#[cfg(all(target_os = "linux", feature = "overlay-l3"))]
+pub(super) fn own_link(tun: std::os::fd::RawFd) -> std::io::Result<(String, bool)> {
     // SAFETY: an all-zero `ifreq` is a valid value of a plain C struct.
     let mut ours: libc::ifreq = unsafe { std::mem::zeroed() };
     // SAFETY: `tun` is an open TUN descriptor; the kernel fills `ours`.
@@ -13489,18 +13535,11 @@ fn ask_to_keep_v6(tun: std::os::fd::RawFd) -> std::io::Result<()> {
     // SAFETY: the kernel answers a NUL-terminated name, and the flags.
     let (name, flags) = unsafe {
         let name = std::ffi::CStr::from_ptr(ours.ifr_name.as_ptr());
-        (name.to_string_lossy(), ours.ifr_ifru.ifru_flags)
+        (
+            name.to_string_lossy().into_owned(),
+            ours.ifr_ifru.ifru_flags,
+        )
     };
-    if libc::c_int::from(flags) & libc::IFF_PERSIST != 0 {
-        return Err(std::io::Error::other("another program made the interface"));
-    }
-    let folder = std::path::Path::new("/proc/sys/net/ipv6/conf").join(&*name);
-    if !folder.exists() {
-        return Ok(()); // no IPv6 here, and the address's own line says so
-    }
-    let value = folder.join("keep_addr_on_down");
-    if std::fs::read_to_string(&value)?.trim() == "0" {
-        std::fs::write(&value, "1")?;
-    }
-    Ok(())
+    let outlives_us = libc::c_int::from(flags) & libc::IFF_PERSIST != 0;
+    Ok((name, outlives_us))
 }
