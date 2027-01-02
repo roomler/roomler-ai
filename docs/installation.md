@@ -357,7 +357,7 @@ own. The companion's page puts "Enrollment failed: " or "Re-enrollment failed: "
 before what its command returns (`agents/roomler-desktop/src/front/onboarding.js:201`,
 `:177`), so the command no longer says it too. The server refuses a second use
 of a token with 401 "This enrollment token has already been used"
-(`crates/core/src/error.rs:178`), and an enrollment with a new token for the same
+(`crates/core/src/error.rs:202`), and an enrollment with a new token for the same
 machine finds the row the lost answer made (`crates/modules/fleet/src/agent.rs:404-410`),
 so a new token is all `roomlerd enroll` and the companion need. A pushed join has
 no token the device could send again: each push mints a new one, and the

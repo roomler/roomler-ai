@@ -1753,7 +1753,7 @@ way, a stale NAT, proxy or middlebox state on that one flow, or a writer that se
 nothing. It does not see #5041's hypothesis B, a reply lost before it reaches the
 socket's pod:
 - the cross-pod path: Redis pub/sub and the relay (`crates/modules/remote/src/relay.rs:180-215`);
-- the Hub's channel and its pump (`crates/api/src/compose.rs:750-767`).
+- the Hub's channel and its pump (`crates/api/src/compose.rs:758-775`).
 
 Such a socket answers every ping, no deadline fires, and the remote-control ladder
 behaves as before. A redial would not reach B anyway: the dial carries `tid=`
@@ -2463,8 +2463,8 @@ empty grep can be the file's boundary rather than the absence of a disconnect. M
 those lines were one DEBUG line per item: two for each request, one for each peer of an
 overlay fan-out, one for each inserted row and one for each WS message sent or received.
 Since #4402 they write at TRACE, except a request's finished line for a 4xx, a 5xx or an
-answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a fan-out pass writes one
-`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2382`).
+answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a pass over a network writes one
+`overlay: delta fanned out` line with its counts (`crates/modules/network/src/teller.rs:553`).
 The other part of the size was colour codes. The server coloured every line whatever its output
 was, and in the first hour after that change the codes were 41 % of the busier pod's bytes. It
 now colours only when stdout is a terminal and `NO_COLOR` is unset or empty
@@ -2581,8 +2581,8 @@ stateDiagram-v2
   admission of its client's join over it (`after_join`,
   `crates/modules/network/src/tunnel.rs:446`). A join is admitted once its node's row is
   written and kept, past the owner's settlement (`handle_overlay_join` answers `true`,
-  `crates/modules/network/src/overlay.rs:275`, through
-  `relay_overlay_msg_from_node_judged`, `:104`). A join the overlay refuses is no work: the
+  `crates/modules/network/src/overlay.rs:277`, through
+  `relay_overlay_msg_from_node_judged`, `:106`). A join the overlay refuses is no work: the
   socket stays as it was, waiting and held against its number. A socket the budget ended
   first enters no session, and its loop drops it. A join the overlay admits on a socket
   the budget ended while the join ran is not work either: the loop drops the socket, and
@@ -2688,7 +2688,7 @@ stateDiagram-v2
   budget's end, and the budget's end is asked once that read has answered and neither
   goodbye was due (`crates/modules/network/src/tunnel.rs:3571`).
 - **The level a pod runs at is the setting's** (`from_setting`,
-  `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:537`). The build's
+  `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:526`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
   A tunnel client's and the relay's sockets are ended at `act` only where their role's
   settings are set. A person's seats go as far as the level since P2,
@@ -2917,7 +2917,7 @@ connection ends, and a mark kept after its connection's close goes at the next c
 while a keep for a connection whose sender has closed keeps nothing. The pod's table ends
 a person's idle seat at `act` and none at
 `shadow` (`at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling`,
-`crates/api/src/state.rs:635`), and the table's own test holds the same with the hour's
+`crates/api/src/state.rs:624`), and the table's own test holds the same with the hour's
 `seats.level` (`a_persons_seats_go_as_far_as_the_tables_level_and_the_hour_says_it`,
 `crates/core/src/ws/budget.rs:2744`).
 The table keeps a replaced socket that carries a call past its time, wakes its task when

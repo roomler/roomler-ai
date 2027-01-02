@@ -371,6 +371,10 @@ mod org_session_cap_tests;
 mod overlay_fan_log_tests;
 #[cfg(test)]
 mod overlay_growth_tests;
+/// #5564 — a device that joins beside another ends with it, whichever of the
+/// server's messages was made first.
+#[cfg(test)]
+mod overlay_join_order_tests;
 /// One change in a network costs the same queries whatever its size.
 #[cfg(test)]
 mod overlay_reading_tests;

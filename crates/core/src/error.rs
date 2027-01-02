@@ -8,12 +8,16 @@ use axum::{
 };
 use roomler_ai_services::auth::AuthError;
 use roomler_ai_services::dao::base::{DaoError, duplicate_key_site};
+use roomler_ai_services::dao::network_reads::Unread;
 use serde::Serialize;
 
 /// The answer to a collision no route put in words. A route that knows what
 /// collided says so itself; every other one answers this, in place of MongoDB's
 /// text, which names the database, the collection, the index and the value.
 const DUPLICATE_KEY_ANSWER: &str = "That already exists";
+
+/// The answer when a row of an overlay network does not decode.
+const NETWORK_UNREAD_ANSWER: &str = "The network could not be read";
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -144,6 +148,26 @@ impl From<DaoError> for ApiError {
     }
 }
 
+/// #5564 — a row that is not in a form this server knows is no mistake of the
+/// caller's: a 500, and which row it is and what the decoder said stay in the
+/// server's log.
+impl From<Unread> for ApiError {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Failed(e) => e.into(),
+            Unread::OddRow {
+                collection,
+                row,
+                why,
+            } => {
+                let row = row.map(tracing::field::display);
+                tracing::error!(%collection, row, %why, "a network could not be read for a caller");
+                ApiError::Internal(NETWORK_UNREAD_ANSWER.to_string())
+            }
+        }
+    }
+}
+
 /// #4187 — `?` on a body taken as `Result<Json<T>, JsonRejection>` answers
 /// as the extractor would have ([`ApiError::JsonBody`]).
 impl From<JsonRejection> for ApiError {
@@ -227,6 +251,29 @@ index: email_1 dup key: { email: \"victim@corp.example\" }";
             conflict_text(DaoError::DuplicateKey(wrapped)),
             DUPLICATE_KEY_ANSWER
         );
+    }
+
+    /// #5564 — a row that does not decode is a 500 that names neither the
+    /// collection, nor the row, nor what the decoder said.
+    #[tokio::test]
+    async fn a_row_that_does_not_decode_is_the_server_s_affair() {
+        let row = bson::oid::ObjectId::new();
+        let unread = Unread::OddRow {
+            collection: "overlay_policies".to_string(),
+            row: Some(row),
+            why: "invalid type: integer".to_string(),
+        };
+        let answer = ApiError::from(unread).into_response();
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(body.contains(NETWORK_UNREAD_ANSWER), "{body}");
+        for detail in ["overlay_policies", &row.to_hex(), "invalid type"] {
+            assert!(!body.contains(detail), "{detail} in {body}");
+        }
+        // A query that failed keeps the answer it has everywhere else.
+        let failed = ApiError::from(Unread::Failed(DaoError::NotFound));
+        assert!(matches!(failed, ApiError::NotFound(_)), "{failed}");
     }
 
     /// #3328 — every enrollment door answers a refused spend in these two

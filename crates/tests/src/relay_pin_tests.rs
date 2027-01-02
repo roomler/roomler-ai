@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use bson::{doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_mod_network::overlay::{
-    PairChurn, arm_grant, churn_note_request, pair_key, release_overlay_node,
+    PairChurn, arm_grant, churn_note_request, pair_key, release_overlay_node, server_relay_verdict,
 };
 use roomler_ai_remote_control::models::NodeRef;
 use tokio_tungstenite::tungstenite::Message;
@@ -747,14 +747,15 @@ async fn has_come_to_it(stall: &MongoStall) {
     panic!("nobody reads what is held");
 }
 
-/// The last verdict on each of `peers` that reaches this end within `wait`, in a netmap or a
-/// delta: an agent goes by the one that came last. Empty for a peer of which none came.
-async fn last_verdicts<const N: usize>(
+/// The verdict on each of `peers` in every netmap and delta that reaches this end within
+/// `wait` and has a row for one of them: an agent goes by the one that came last. Empty for a
+/// peer that has no row in it.
+async fn verdicts<const N: usize>(
     ws: &mut Ws,
     peers: [ObjectId; N],
     wait: Duration,
-) -> [String; N] {
-    let mut last = std::array::from_fn(|_| String::new());
+) -> Vec<[String; N]> {
+    let mut all = Vec::new();
     let deadline = tokio::time::Instant::now() + wait;
     while let Ok(Some(Ok(m))) = tokio::time::timeout_at(deadline, ws.next()).await {
         let Message::Text(txt) = m else { continue };
@@ -764,13 +765,18 @@ async fn last_verdicts<const N: usize>(
             "rc:overlay.netmap_delta" => &v["upserts"],
             _ => continue,
         };
-        for row in rows.as_array().into_iter().flatten() {
-            if let Some(i) = peers.iter().position(|p| row["node_id"] == p.to_hex()) {
-                last[i] = row["relay_strategy"].as_str().unwrap_or("none").into();
-            }
+        let on = |peer: ObjectId| {
+            let mut rows = rows.as_array().into_iter().flatten();
+            let row = rows.find(|row| row["node_id"] == peer.to_hex());
+            row.map(|row| row["relay_strategy"].as_str().unwrap_or("none").into())
+                .unwrap_or_default()
+        };
+        let here = peers.map(on);
+        if here.iter().any(|verdict: &String| !verdict.is_empty()) {
+            all.push(here);
         }
     }
-    last
+    all
 }
 
 /// Four nodes of one org, A to D in the order they joined. A's report has ended the pin of A
@@ -816,30 +822,48 @@ impl TwoPins {
         }
     }
 
-    /// The server puts rows for B together, and waits for a read that the cell holds. Now the
-    /// pin of A and B comes back, the one of B and C ends, and B hears of both. Then the rows
-    /// go out, behind those two words, and must not take them back.
+    /// The server reads the network for B, and waits at a read that the cell holds. Now the
+    /// pin of A and B comes back and the one of B and C ends, on the server alone: what it has
+    /// to say of them comes behind this reading. The rows that are made from the reading say
+    /// what stands when they go out, and the ones behind them do not take it back.
     async fn the_rows_for_b_say_what_stands(mut self) {
         let [a, b, c] = [self.ids[0], self.ids[1], self.ids[2]];
         has_come_to_it(&self.stall).await;
         let _derp_a = derp_answers(&self.app, &self.tokens[0], a, 4).await;
-        let back = verdict_for(&mut self.ws[1], a, FIVE_S).await;
-        assert_eq!(back.as_deref(), Some("derp"), "the pin of A and B is back");
         relay_request_reporting(&mut self.ws[2], b, true).await;
-        let over = verdict_for(&mut self.ws[1], c, FIVE_S).await;
-        assert!(
-            over.as_deref()
-                .is_some_and(|v| v.starts_with("single-relay")),
-            "the pin of B and C has ended: {over:?}"
-        );
+        self.the_server_has(b, a, "derp").await;
+        self.the_server_has(b, c, "single-relay").await;
+        assert!(self.stall.waiting() > 0, "the reading still waits");
 
         self.stall.release();
         let three_s = Duration::from_secs(3);
-        let [on_a, on_c] = last_verdicts(&mut self.ws[1], [a, c], three_s).await;
-        assert!(
-            on_a == "derp" && on_c.starts_with("single-relay"),
-            "B's last word on A is {on_a:?}, and on C {on_c:?}"
-        );
+        let told = verdicts(&mut self.ws[1], [a, c], three_s).await;
+        assert!(!told.is_empty(), "B got no row of either");
+        for [on_a, on_c] in &told {
+            assert!(
+                (on_a.is_empty() || on_a == "derp")
+                    && (on_c.is_empty() || on_c.starts_with("single-relay")),
+                "B's words on A and C, in their order: {told:?}"
+            );
+        }
+        let first = &told[0];
+        assert!(first.iter().all(|v| !v.is_empty()), "{told:?}");
+    }
+
+    /// The verdict of a pair, as the server would stamp it now, begins with `verdict`.
+    async fn the_server_has(&self, to: ObjectId, about: ObjectId, verdict: &str) {
+        let nodes = &net(&self.app).overlay_nodes;
+        let to = nodes.base.find_by_id(to).await.unwrap();
+        let about = nodes.base.find_by_id(about).await.unwrap();
+        for _ in 0..60 {
+            let now = server_relay_verdict(net(&self.app), &to, &about);
+            let now = serde_json::to_value(now).unwrap();
+            if now.as_str().is_some_and(|now| now.starts_with(verdict)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the server's verdict is not {verdict}");
     }
 }
 

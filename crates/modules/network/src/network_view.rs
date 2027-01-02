@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-//! One reading of a network, for everything that one join or one change tells
-//! its devices.
+//! One reading of a network, for everything that one pass tells its devices
+//! ([`crate::teller`]).
 //!
 //! A message about a device is shaped for the one that gets it, and the
 //! shaping needs the receiver's owner, the owner's roles and the presence of
@@ -13,16 +13,20 @@
 //! ([`roomler_ai_services::dao::network_reads::NetworkReads`]). Between the first
 //! message and the last nothing more is read, so all receivers of a change hear
 //! the same state.
+//!
+//! A reading is whole or it is none. What could not be read is not guessed:
+//! the caller tells nobody anything and reads again.
 
 use std::collections::{HashMap, HashSet};
 
 use bson::{DateTime, oid::ObjectId};
+use futures::future::try_join;
 use roomler_ai_remote_control::{
-    models::{NodeRef, OverlayAclMode, OverlayNode},
+    models::{NodeRef, OverlayAclMode, OverlayNetwork, OverlayNode},
     signaling::NetmapPeer,
 };
-use roomler_ai_services::dao::base::DaoError;
-use tracing::{error, warn};
+use roomler_ai_services::dao::network_reads::Unread;
+use tracing::warn;
 use tunnel_core::policy::OverlaySource;
 
 use crate::{
@@ -31,8 +35,19 @@ use crate::{
     relay_marks::LiveNodes,
 };
 
+/// What a full list carries beside the rows, read only when one is due.
+#[derive(Debug, Default)]
+pub(crate) struct ForLists {
+    /// The network's blocks, in order; none for one from before the registry.
+    pub blocks: Vec<String>,
+    pub magic_domain: Option<String>,
+    pub nameservers: Vec<String>,
+}
+
 pub struct NetworkView {
+    network: OverlayNetwork,
     nodes: Vec<OverlayNode>,
+    for_lists: ForLists,
     acl: AclCtx,
     /// Who is there now, by node id.
     reach: HashMap<ObjectId, bool>,
@@ -44,37 +59,31 @@ pub struct NetworkView {
 
 impl NetworkView {
     /// Read the network: its row and its nodes, then what stands behind the
-    /// nodes, then, only where the ACL compares them, the owners' roles.
+    /// nodes and, for `lists`, what a full list carries beside them, then, only
+    /// where the ACL compares them, the owners' roles.
     ///
-    /// What a failed read does is what it did when each receiver was read for
-    /// itself:
-    /// - The posture or the rules: the ACL is off for this reading
-    ///   ([`crate::overlay::load_acl`] says why netmaps fail open).
-    /// - When a device was last heard: every device counts as there.
+    /// The queries go out two by two and not all at once: the readings share the
+    /// database's connections with everything else
+    /// ([`crate::teller`]'s limits count on it).
     ///
-    /// The nodes, and the owners and roles while the ACL compares them, are an
-    /// error: with no owner at all, every device that a rule names by its owner
-    /// would be taken from everybody at once. The caller then tells nobody, as
-    /// it does when it cannot read the nodes. One row among them that does not
-    /// say what is asked of it is no error: that one device has no owner then,
-    /// so only the rules for every device match it.
+    /// Any of them that fails is an error for the whole reading. A posture that
+    /// could not be read is not "off", and with no owner at all, every device
+    /// that a rule names by its owner would be taken from everybody at once. One
+    /// row among them that does not say what is asked of it is no error: that one
+    /// device has no owner then, so only the rules for every device match it.
     pub async fn read(
         state: &NetworkState,
         tenant_id: ObjectId,
         network_id: ObjectId,
-    ) -> Result<Self, DaoError> {
+        lists: bool,
+    ) -> Result<Self, Unread> {
         let reads = &state.network_reads;
-        let (network, nodes) = tokio::join!(
+        let (network, nodes) = try_join(
             reads.network(network_id),
-            reads.nodes(tenant_id, network_id)
-        );
-        let nodes = nodes?;
-        let open = |e: DaoError| {
-            error!(%tenant_id, %e, "overlay acl: read failed; failing OPEN (netmap shaping)");
-        };
-        let mode = network
-            .map_err(open)
-            .map_or(OverlayAclMode::Off, |n| n.acl_mode);
+            reads.nodes(tenant_id, network_id),
+        )
+        .await?;
+        let mode = network.acl_mode;
         let gating = !matches!(mode, OverlayAclMode::Off);
 
         let mut agents = Vec::new();
@@ -88,42 +97,38 @@ impl NetworkView {
                 NodeRef::TunnelClient { .. } => {}
             }
         }
-        let (agents, tunnel_clients, policies) = tokio::join!(
-            reads.agents(&agents),
-            reads.tunnel_client_owners(&tunnel_clients),
-            async {
-                if gating {
-                    reads.policies(tenant_id).await
-                } else {
-                    Ok(Vec::new())
-                }
+        let the_rest = async {
+            let owners = reads.tunnel_client_owners(&tunnel_clients).await?;
+            let policies = if gating {
+                reads.policies(tenant_id).await?
+            } else {
+                Vec::new()
+            };
+            let mut for_lists = ForLists::default();
+            if lists {
+                for_lists.blocks = reads.blocks(network_id).await?;
+                (for_lists.magic_domain, for_lists.nameservers) =
+                    reads.magic_dns(tenant_id).await?;
             }
-        );
-        let acl = policies
-            .map_err(open)
-            .map_or_else(|()| AclCtx::off(), |policies| AclCtx { mode, policies });
+            Ok::<_, Unread>((owners, policies, for_lists))
+        };
+        let agents = async { Ok(reads.agents(&agents).await?) };
+        let (agents, (tunnel_clients, policies, for_lists)) = try_join(agents, the_rest).await?;
+        let acl = AclCtx { mode, policies };
 
         let cutoff =
             DateTime::from_millis(DateTime::now().timestamp_millis() - NODE_STALE_AFTER_MS);
-        let fresh: Option<HashMap<ObjectId, bool>> = match &agents {
-            Ok(rows) => Some(
-                rows.iter()
-                    .map(|(id, a)| (*id, a.last_seen_at.is_some_and(|at| at > cutoff)))
-                    .collect(),
-            ),
-            Err(e) => {
-                warn!(%e, "overlay: agent freshness query failed; failing open");
-                None
-            }
-        };
+        let fresh: HashMap<ObjectId, bool> = agents
+            .iter()
+            .map(|(id, a)| (*id, a.last_seen_at.is_some_and(|at| at > cutoff)))
+            .collect();
         let reach = nodes
             .iter()
-            .filter_map(|n| Some((n.id?, is_up(n, fresh.as_ref()))))
+            .filter_map(|n| Some((n.id?, is_up(n, Some(&fresh)))))
             .collect();
 
         let mut sources = HashMap::new();
         if acl.gating() {
-            let (agents, tunnel_clients) = (agents?, tunnel_clients?);
             let owner = |node: &OverlayNode| match &node.node_ref {
                 NodeRef::Agent { agent_id } => agents.get(agent_id).and_then(|a| a.owner_user_id),
                 NodeRef::TunnelClient { tunnel_client_id } => {
@@ -154,11 +159,52 @@ impl NetworkView {
         }
         Ok(Self {
             live: LiveNodes::of(&nodes),
+            network,
             nodes,
+            for_lists,
             acl,
             reach,
             sources,
         })
+    }
+
+    /// A reading made by hand: `owners` by node id, each of them a member
+    /// without a role. `heard` is [`is_up`]'s.
+    #[cfg(test)]
+    pub(crate) fn made(
+        network: OverlayNetwork,
+        nodes: Vec<OverlayNode>,
+        policies: Vec<roomler_ai_remote_control::models::OverlayPolicy>,
+        owners: &HashMap<ObjectId, ObjectId>,
+        heard: Option<&HashMap<ObjectId, bool>>,
+    ) -> Self {
+        let ids = || nodes.iter().filter_map(|n| Some((n.id?, n)));
+        let source = |node_id: ObjectId| OverlaySource {
+            node_id,
+            owner_user_id: owners.get(&node_id).copied(),
+            role_ids: Vec::new(),
+        };
+        Self {
+            acl: AclCtx {
+                mode: network.acl_mode,
+                policies,
+            },
+            reach: ids().map(|(id, n)| (id, is_up(n, heard))).collect(),
+            sources: ids().map(|(id, _)| (id, source(id))).collect(),
+            live: LiveNodes::of(&nodes),
+            for_lists: ForLists::default(),
+            network,
+            nodes,
+        }
+    }
+
+    pub(crate) fn network(&self) -> &OverlayNetwork {
+        &self.network
+    }
+
+    /// Empty when the reading was not for lists.
+    pub(crate) fn for_lists(&self) -> &ForLists {
+        &self.for_lists
     }
 
     /// The network's live nodes, oldest first.

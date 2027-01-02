@@ -580,6 +580,8 @@ flowchart LR
 | `overlay_block_carve_failed` | An org got no address block of its own and shares the default range |
 | `overlay_block_grown` | An org's network filled its blocks and got one more: expected as orgs grow |
 | `overlay_block_registry_pressure` | The registry of address blocks is nearly used up |
+| `overlay_not_told`, `overlay_told_again` | The devices of a network could not be told what changed in it, and the server tries again, 1 s to 30 s apart: a line as that begins, one more at most every 10 minutes, and one when they are told again. The line says why. When a row of the database is the reason, it names the collection, and `row` is the row's id |
+| `overlay_told_late` | A change in a network waited longer than 5 s before the devices were told; at most every 10 minutes |
 | `redis_subscriber_deaf` | A pod's Redis subscription stopped hearing its own probe, and was made again |
 
 - **How a line gets in** (`crates/api/src/alert_record.rs`): a `tracing` layer beside the one that

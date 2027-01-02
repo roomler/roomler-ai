@@ -355,7 +355,7 @@ admitted ends with it, on every pod.** The spec is
 | a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:67`; the request, `crates/modules/remote/src/controller.rs:927`; the resume, `:1250` |
 | the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 whatever its state and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:79`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:52` |
 | a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1591` |
-| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3993` |
+| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3468` |
 | a tunnel client, on every path that asks | admitted only while its owner is a member of its org, read at each call | `tunnel_admission::admission`, `crates/modules/network/src/tunnel_admission.rs:91` ([below](#a-tunnel-client-ends-with-its-owners-membership)) |
 
 - **Read where it decides, with no switch.** Each gate reads the membership at its
@@ -460,7 +460,7 @@ roles do not.
   422 came before the gate. The tunnel-policy writes, and the overlay ACL's create,
   update and mode, take the body as `Result<Json<T>, JsonRejection>` and read it
   with `let Json(body) = body?;` straight after the gate. `ApiError::JsonBody`
-  (`crates/core/src/error.rs:55`) answers it exactly as the extractor did, the
+  (`crates/core/src/error.rs:59`) answers it exactly as the extractor did, the
   status and the plain-text words, so a holder sees no change. The extractor
   still buffers and parses the bytes before the handler runs, as `Bytes` would;
   what waits for the gate is its answer. The overlay ACL's half is pinned in
@@ -526,7 +526,7 @@ is seen (#4187, #4218, #4254).
   id its gate does not need (a bit's gate asks about one org, so that org's id is
   parsed first). A caller the gate refuses gets the gate's answer, whatever the body
   is. A caller it lets through gets what the extractor answered, the status and the
-  plain-text words (`ApiError::JsonBody`, `crates/core/src/error.rs:55`), whatever the
+  plain-text words (`ApiError::JsonBody`, `crates/core/src/error.rs:59`), whatever the
   id is, as before.
 - **Where it holds.** Every gated write of the api crate and of every module:
   - `network` (#4187, #4218): the overlay ACL and tunnel-policy writes, the route and
