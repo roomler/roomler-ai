@@ -1,5 +1,5 @@
 diff --git a/crates/tunnel-core/src/overlay/path.rs b/crates/tunnel-core/src/overlay/path.rs
-index 5ddb4b0003..f8c2d32d65 100644
+index 5ddb4b0003..194780853c 100644
 --- a/crates/tunnel-core/src/overlay/path.rs
 +++ b/crates/tunnel-core/src/overlay/path.rs
 @@ -81,2 +81,3 @@ use std::time::{Duration, Instant};
@@ -258,7 +258,7 @@ index 5ddb4b0003..f8c2d32d65 100644
 +            ([80, 1_600, 0], [8, 160, 0]),
              ([40, 800, 0], [3, 40, 3_420]),
 -            ([61, 620, 2_670], [8, 80, 3_480]),
-+            ([61, 620, 2_670], [6, 60, 3_500]),
++            ([61, 620, 2_670], [6, 60, 3_510]),
          ];
 diff --git a/crates/tunnel-core/src/overlay/runtime.rs b/crates/tunnel-core/src/overlay/runtime.rs
 index 4047c2af7c..f8502322a8 100644
@@ -370,14 +370,14 @@ index eb1b0c24e2..c0b5128621 100644
 +                    self.remember_if_dark(wg, &nid, e, now);
                      self.book_follow(&nid, e.tier, super::follow::carrier_was_silent(wg, e, now))
 diff --git a/crates/tunnel-core/src/overlay/runtime/follow.rs b/crates/tunnel-core/src/overlay/runtime/follow.rs
-index 60b657a74a..0b93ed4da2 100644
+index 60b657a74a..7146e01860 100644
 --- a/crates/tunnel-core/src/overlay/runtime/follow.rs
 +++ b/crates/tunnel-core/src/overlay/runtime/follow.rs
 @@ -153,2 +153,6 @@ pub(super) fn only_handshakes_pass(wg: &WgDevice, e: &Installed) -> bool {
  
-+/// #5648 — a direct carrier that brought nothing later than this after it went in never
-+/// carried the pair. The sweep looks each 5 s, so what it calls 10 s was 5 to 10.
-+const DARK_AT_ONCE: Duration = Duration::from_secs(10);
++/// #5648 — a direct carrier that brought nothing later than 10 s after it went in never
++/// carried the pair. The sweep notes a packet up to one tick after it came: 5 s more.
++const DARK_AT_ONCE: Duration = Duration::from_secs(15);
 +
  /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
 @@ -312,2 +316,30 @@ impl OverlayRuntime {
@@ -806,7 +806,7 @@ index 60b657a74a..0b93ed4da2 100644
              let dial = self.probes.remove(&self.nid)?;
 +            self.twice = self.b.test_waits(&self.pk_a);
              self.b.drop_direct_probe(&self.pk_a).await;
-@@ -2025,2 +2344,392 @@ mod tests {
+@@ -2025,2 +2344,400 @@ mod tests {
  
 +    /// #5648 — a path that passes a handshake and the first packets behind it, and from 8 to 10 s
 +    /// on nothing at all, the next handshake included. Each dial latched, so the strikes of the
@@ -844,8 +844,8 @@ index 60b657a74a..0b93ed4da2 100644
 +    async fn a_path_that_went_dark_is_remembered_by_the_end_that_follows() {
 +        for (heard_s, now_too, hs_done, dark) in [
 +            (0, false, true, true),
-+            (9, false, true, true),
-+            (12, false, true, false),
++            (14, false, true, true),
++            (17, false, true, false),
 +            (0, true, true, false),
 +            (0, false, false, false),
 +        ] {
@@ -970,11 +970,17 @@ index 60b657a74a..0b93ed4da2 100644
 +        let mut p = Pair::new().await;
 +        p.both_on_derp().await;
 +        p.lost_data_once(DirectTier::Public);
-+        p.a_answers_through_the_hop().await;
-+        p.hop.as_ref().unwrap().lose.store(3, Ordering::Relaxed);
++        let lose = p.hop.as_ref().unwrap().lose.clone();
++        lose.store(3, Ordering::Relaxed);
 +        let t0 = Instant::now();
 +        p.b_walks_to_the_hop(DirectTier::Public, path::Incumbent::Relay)
 +            .await;
++        // A's own keepalive must not be what is seen here: its probe is as old as B's fourth
++        // question, as in the field, and sends one 25 s after that.
++        while lose.load(Ordering::Relaxed) > 0 {
++            tokio::time::sleep(Duration::from_millis(50)).await;
++        }
++        p.a_answers_through_the_hop().await;
 +        while p.b.probe_asked_again(&p.pk_a).is_none() {
 +            assert!(
 +                t0.elapsed() < Duration::from_secs(20),
@@ -1196,6 +1202,8 @@ index 60b657a74a..0b93ed4da2 100644
 +    fn the_second_question_finds_no_probe_of_the_first() {
 +        let gone = crate::overlay::lifecycle::ACCEPTED_PROBE_DEADLINE + FALLBACK_TICK;
 +        assert!(SECOND_QUESTION_AFTER > gone, "{gone:?}");
++        // And a path that is remembered as dark was dark by then.
++        assert!(SECOND_QUESTION_AFTER >= DARK_AT_ONCE);
 +    }
 +
      /// The same where only the data of the end that dials is lost.
@@ -1345,7 +1353,7 @@ index e06bd3887f..80b7080861 100644
 +| `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. Since #5648 also the address of a path that went dark right behind its handshake, and the next dial to a remembered address from a relay has to be answered twice ([why](overlay-nat-traversal.md#a-path-that-goes-dark-right-behind-its-handshake)). It acts on its own node only |
  | `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
 diff --git a/docs/overlay-nat-traversal.md b/docs/overlay-nat-traversal.md
-index 51ea17f277..9990026053 100644
+index 51ea17f277..dc89105850 100644
 --- a/docs/overlay-nat-traversal.md
 +++ b/docs/overlay-nat-traversal.md
 @@ -1003,3 +1003,4 @@ up and the question was answered, the give-up is remembered for the **address**
@@ -1480,7 +1488,7 @@ index 51ea17f277..9990026053 100644
 +| both of these | 80 | 8 | 1600 | 160 | 0 | 0 |
  | one on the LAN which loses data, and a second one that works | 40 | 3 | 800 | 40 | 0 | 3420 |
 -| one on the LAN which loses data, and one on srflx that works | 61 | 8 | 620 | 80 | 2670 | 3480 |
-+| one on the LAN which loses data, and one on srflx that works | 61 | 6 | 620 | 60 | 2670 | 3500 |
++| one on the LAN which loses data, and one on srflx that works | 61 | 6 | 620 | 60 | 2670 | 3510 |
  
  And over 14000 made-up worlds of 2 hours each, with addresses that come, go, lose data and heal,
 -net changes on both sides and unanswered dials, in seconds an hour:

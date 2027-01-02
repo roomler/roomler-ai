@@ -17,7 +17,7 @@ env:
 jobs:
   cells:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false, fetch-depth: 1 }

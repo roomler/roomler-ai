@@ -33,6 +33,7 @@ FAULTS = [
     ("the give-up remembers nothing", E, GIVE_UP, '                "own-penalty"\n', [DARK]),
     ("the follow remembers nothing", F, MOVED, "", [FOLLOWS]),
     ("a path that carried for a while counts too", F, "heard <= DARK_AT_ONCE && ", "", [CARRIED, FOLLOWS]),
+    ("what the sweep notes up to 5 s late does not count", F, "const DARK_AT_ONCE: Duration = Duration::from_secs(15);", "const DARK_AT_ONCE: Duration = Duration::from_secs(10);", [FOLLOWS]),
     ("what came since the sweep is not asked", F, "heard <= DARK_AT_ONCE && !wg.peer_heard_since_the_sweep(&e.pubkey);", "heard <= DARK_AT_ONCE;", [FOLLOWS]),
     ("a path that never latched counts too", F, "self.data_proof && e.is_direct && e.hs_done;", "self.data_proof && e.is_direct;", [FOLLOWS]),
     ("a network change of our own counts too", F, "latched && dark && !moved", "latched && dark", [OWN]),
@@ -64,7 +65,7 @@ FAULTS = [
     ("every address is forgotten", P, ".extract_if(.., |l| l.ip == ip)", ".extract_if(.., |_| true)", [GONE]),
     ("the second question after 10 s", G, "pub(crate) const SECOND_QUESTION_AFTER: Duration = Duration::from_secs(15);", "pub(crate) const SECOND_QUESTION_AFTER: Duration = Duration::from_secs(10);", [CONST]),
 ]
-lines, bad = [], 0
+lines, bad, ran = [], 0, 0
 
 
 def say(s):
@@ -74,7 +75,7 @@ def say(s):
 
 def run(what, cells, want, least, threads):
     """`want`: exactly these of `cells` fail, and they run at all."""
-    global bad
+    global bad, ran
     t = time.time()
     p = subprocess.run(CARGO + cells + ["--test-threads=%d" % threads, "--nocapture"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     failed = sorted(set(re.findall(r"^    (\S+::tests::\S+)$", p.stdout, re.M)))
@@ -97,8 +98,9 @@ def sh(*a):
 
 if sys.argv[1] == "cells":
     subprocess.run(["git", "apply", "--index", "lab/pair-goes-dark/mend.patch"], check=True)
-    if not run("with the mend, its cells", NEW, [], len(NEW), 2):
-        print("RESULT: not as planned, the rest is not run")
+    run("with the mend, its cells", NEW, [], len(NEW), 2)
+    if ran < len(NEW):
+        print("RESULT: it does not build, the rest is not run")
         sys.exit(1)
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         f.write("stands=yes\n")
