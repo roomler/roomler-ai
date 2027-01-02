@@ -18,7 +18,7 @@ fleet, and what the watch itself costs (measured, FR-65 AC1).
 | | |
 |---|---|
 | Verdict + bookkeeping | `encode::stall` (`agents/roomlerd/src/encode/stall.rs`) — a pure module on the **default** feature set, so `cargo test -p roomlerd --lib` covers it although the pump is behind `ffmpeg-encoder` |
-| The pump's sites | `peer.rs:7406` (the watch), `:7418` (the one phase list), `:8066` (the pass boundary), `:11164` (the heartbeat's rebase) |
+| The pump's sites | `peer.rs:7406` (the watch), `:7418` (the one phase list), `:8067` (the pass boundary), `:11164` (the heartbeat's rebase) |
 | Kill switch | `pump_stall_watch` / `ROOMLERD_PUMP_STALL_WATCH=0` (`encode/mod.rs:593`), restart required |
 | The bar | `pump_stall_warn_ms` / `ROOMLERD_PUMP_STALL_WARN_MS`, default 100 (`encode/mod.rs:681`) |
 | Its own cost | `roomlerd stall-watch-cost` (`stall.rs:608`, §8) |
@@ -63,22 +63,22 @@ eleven exist only for the watch and cost nothing when it is off.
 
 | Phase | What it times | Work? | Timed when the watch is off? | Since |
 |---|---|---|---|---|
-| `capture` | `capturer.next_frame().await` (`peer.rs:8903`) — mostly **waiting for the screen to change**. With `capture_stage` on (FR-135 R4b) it is the take from the capture stage's slot, at most 16 ms, and the capture's own wait runs on the stage's thread ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) | no | yes (heartbeat average) | rc.88 |
-| `scale` | the downscale to the plan's box (`peer.rs:9605`) | yes | yes | P7 |
+| `capture` | `capturer.next_frame().await` (`peer.rs:8904`) — mostly **waiting for the screen to change**. With `capture_stage` on (FR-135 R4b) it is the take from the capture stage's slot, at most 16 ms, and the capture's own wait runs on the stage's thread ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) | no | yes (heartbeat average) | rc.88 |
+| `scale` | the downscale to the plan's box (`peer.rs:9608`) | yes | yes | P7 |
 | `encode` | the encode round trip (`peer.rs:10367`) | yes | yes | rc.88 |
 | `send` | framing and the hand-off to the send task (`peer.rs:10621`) | yes | yes | rc.88 |
 | `apply` | a rate/dims change to an encoder that already exists (`timed_apply!`) | yes | yes | FR-65 P0 |
-| `open` | opening an encoder, first or rebuilt (`peer.rs:9743`) | yes | yes | #1279 |
-| `pace` | the cadence sleep when the encoder cannot hold the rate (`peer.rs:8887`) | **no** | no | #1327 |
+| `open` | opening an encoder, first or rebuilt (`peer.rs:9746`) | yes | yes | #1279 |
+| `pace` | the cadence sleep when the encoder cannot hold the rate (`peer.rs:8888`) | **no** | no | #1327 |
 | `stats` | the ICE pair and LAN-reason stats reads | yes | no | #1327 |
 | `ctrl` | the control DC's lock and `rc:video-info` send | yes | no | #1327 |
-| `swap` | adopting a finished background rebuild (`peer.rs:8226`) | yes | no | #1327 |
-| `gate` | the backpressure gate, including its skip-and-sleep (`peer.rs:8763`) | yes | no | #1327 |
+| `swap` | adopting a finished background rebuild (`peer.rs:8227`) | yes | no | #1327 |
+| `gate` | the backpressure gate, including its skip-and-sleep (`peer.rs:8764`) | yes | no | #1327 |
 | `dc_lock` | waiting for the video DataChannel's mutex after an encode (`peer.rs:10567`) | yes | no | 2026-10-30 |
-| `enc_cmd` | encoder commands other than encode/apply/open: keyframe requests, the dims spec (`peer.rs:9488`, `:9900`, `:9918`, `:9937`) | yes | no | 2026-10-30 |
-| `close` | dropping an encoder — which **joins its thread** (`peer.rs:8108`, `:8416`, `:9837`, `:9970`) | yes | no | 2026-10-30 |
-| `recapture` | rebuilding the capturer: a flip's reopen, the error arm's backoff + reopen (`peer.rs:8374`, `:9192`). With `capture_stage` on, only the flip's ask to the stage: the stage reopens on its own thread, after an error too | yes | no | 2026-10-30 |
-| `poll` | an empty poll's 2 ms sleep, or the yield while the display is held (`peer.rs:9012`, `:9157`) | yes | no | 2026-10-30 |
+| `enc_cmd` | encoder commands other than encode/apply/open: keyframe requests, the dims spec (`peer.rs:9491`, `:9903`, `:9921`, `:9941`) | yes | no | 2026-10-30 |
+| `close` | dropping an encoder — which **joins its thread** (`peer.rs:8109`, `:8417`, `:9840`, `:9970`) | yes | no | 2026-10-30 |
+| `recapture` | rebuilding the capturer: a flip's reopen, the error arm's backoff + reopen (`peer.rs:8375`, `:9193`). With `capture_stage` on, only the flip's ask to the stage: the stage reopens on its own thread, after an error too | yes | no | 2026-10-30 |
+| `poll` | an empty poll's 2 ms sleep, or the yield while the display is held (`peer.rs:9013`, `:9158`) | yes | no | 2026-10-30 |
 | `heartbeat` | the heartbeat block itself (`peer.rs:10751`) | yes | no | 2026-10-30 |
 
 ⚠️ **`apply` is timed inside `swap`, `gate` and `send` on three paths** (a
