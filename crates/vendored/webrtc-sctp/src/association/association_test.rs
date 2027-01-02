@@ -35,6 +35,7 @@ async fn create_new_association_pair(
             max_receive_buffer_size: recv_buf_size,
             max_message_size: 0,
             max_packet_size: 0,
+            loss_recovery: false,
             name: "client".to_owned(),
         })
         .await;
@@ -52,6 +53,7 @@ async fn create_new_association_pair(
             max_receive_buffer_size: recv_buf_size,
             max_message_size: 0,
             max_packet_size: 0,
+            loss_recovery: false,
             name: "server".to_owned(),
         })
         .await;
@@ -2205,6 +2207,7 @@ async fn test_stats() -> Result<()> {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     })
     .await?;
@@ -2241,6 +2244,7 @@ async fn create_assocs() -> Result<(Association, Association)> {
             max_receive_buffer_size: 0,
             max_message_size: 0,
             max_packet_size: 0,
+            loss_recovery: false,
             name: "client".to_owned(),
         })
         .await?;
@@ -2256,6 +2260,7 @@ async fn create_assocs() -> Result<(Association, Association)> {
             max_receive_buffer_size: 0,
             max_message_size: 0,
             max_packet_size: 0,
+            loss_recovery: false,
             name: "server".to_owned(),
         })
         .await?;
@@ -2600,6 +2605,7 @@ async fn test_association_handle_packet_before_init() -> Result<()> {
                 net_conn: Arc::new(a_conn),
                 max_message_size: 0,
                 max_packet_size: 0,
+                loss_recovery: false,
                 max_receive_buffer_size: 0,
                 name: "client".to_owned(),
             },
@@ -3713,6 +3719,38 @@ async fn test_assoc_pacer_the_write_loop_wakes_for_the_chunk_it_held() -> Result
          chunk the pacer held",
         took.as_millis()
     );
+    Ok(())
+}
+
+// roomler (#5485): the write loop wakes for the chunk the rate limit held.
+// The bridge moves nothing, so no SACK can wake it.
+#[tokio::test]
+async fn test_assoc_limit_the_write_loop_wakes_for_the_chunk_it_held() -> Result<()> {
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
+    let outcome: Result<usize> = async {
+        let (s0, _s1) = establish_session_pair(&br, &a0, &mut a1, 1).await?;
+        // A packet each 60 ms.
+        let limit = &a0.association_internal;
+        limit.lock().await.limit.start_at(20_000);
+        for _ in 0..3 {
+            s0.write_sctp(
+                &Bytes::from(vec![0u8; 1_100]),
+                PayloadProtocolIdentifier::Binary,
+            )
+            .await?;
+        }
+        // Before T3-rtx sends the first again, at 1 s at the least.
+        let written = tokio::time::Instant::now();
+        while br.len(0).await < 3 && written.elapsed() < Duration::from_millis(700) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(br.len(0).await)
+    }
+    .await;
+    close_association_pair(&br, a0, a1).await;
+    assert!(outcome? >= 3, "a chunk was held for good");
     Ok(())
 }
 

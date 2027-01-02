@@ -644,7 +644,7 @@ pub struct Budget {
     /// ([`Self::loss`]).
     loss: Option<u64>,
     /// The associations' before this one: a new association's counts start
-    /// from 0, and the sum never runs back.
+    /// from 0, and the sum does not run back there.
     loss_before: u64,
     window: Window,
 }
@@ -1021,8 +1021,8 @@ impl Budget {
     }
 
     /// FR-148 D48 — SCTP's fast retransmits and T3-rtx expiries at the last
-    /// step, over this budget's associations together, so the count never
-    /// runs back; `None` before this association's first step.
+    /// step, over this budget's associations together. It runs back only as
+    /// losses prove false (#5424). `None` before this association's first step.
     pub fn loss(&self) -> Option<u64> {
         self.loss
     }
@@ -1787,6 +1787,11 @@ impl Shadow {
     /// The send task's handle on the pump's unsent bytes.
     pub fn pump_count(&self) -> PumpCount {
         PumpCount::of(&self.pump)
+    }
+
+    /// #5465 — the count itself, for the settle key frame's watch beside it.
+    pub fn pump_bytes(&self) -> Arc<PumpBytes> {
+        Arc::clone(&self.pump)
     }
 
     /// A frame handed to the send task: its bytes are the pump's until SCTP

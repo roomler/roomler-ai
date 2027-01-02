@@ -36,6 +36,10 @@ pub mod color_desc;
 /// what a child's run leaves cached. Read by that phase and by `copy_readback`
 /// (PR 2), which only a build with the SYSTEM-context arm runs: the module gates its lint.
 pub(crate) mod gpu_cross;
+/// FR-132 — whether a session's encoder may still open in its GPU form. Always
+/// compiled, as the ladder that writes it is; only an FFmpeg encoder reads it.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) mod gpu_form;
 /// #3439 — how busy the host and a probe child were, so a child that ran out of
 /// time can say whether it was starved or stuck.
 pub mod host_cpu;
@@ -95,6 +99,7 @@ pub(crate) mod controller;
 /// evidence about the PIPE? (pure; no clock, no I/O, and no kill switch —
 /// it replaced three).
 pub mod evidence;
+pub mod frame_share;
 /// FR-148 P1 — the pair memory's path model: the key that names the path, its
 /// own file (`path_memory.json`), the write at a close and the opening the
 /// model would take (pure).
@@ -126,6 +131,7 @@ pub mod rate_memory;
 /// once hid an unused test helper from the default lane while the
 /// `ffmpeg-encoder` lane (no `-A dead_code`) caught it (PR #3102's first CI run).
 pub mod ratectl;
+pub mod send_limit;
 /// FR-63 B0 — the deterministic rate-law simulator. TEST-ONLY: it ships zero
 /// bytes, and it exists so the cells the field cannot summon (a genuinely thin
 /// pipe, a link that stalls on cue) can still be run against the SHIPPED laws.
@@ -822,6 +828,9 @@ pub(crate) struct EncodeErrorLadder {
     /// Where the ladder stands: the same count, but an [`EncoderSpent`] error
     /// moves it to the next rebuild (#5115).
     rung: u32,
+    /// FR-132 — the session's record of its encoder's GPU form, which gives way
+    /// at the first rebuild of an encoder that ran in it ([`gpu_form`]).
+    gpu_form: gpu_form::GpuForm,
 }
 
 /// #5115 — an encode error whose encoder must be handed nothing more, not
@@ -850,6 +859,19 @@ impl EncodeErrorLadder {
     const REBUILD_EVERY: u32 = 3;
     const EXIT_AT: u32 = 9;
 
+    /// A ladder over a record its session's opens already share.
+    pub fn over(gpu_form: gpu_form::GpuForm) -> Self {
+        Self {
+            gpu_form,
+            ..Self::default()
+        }
+    }
+
+    /// The record every open of this ladder's session is made under.
+    pub fn gpu_form(&self) -> gpu_form::GpuForm {
+        self.gpu_form.clone()
+    }
+
     pub fn on_error(&mut self, e: &anyhow::Error) -> EncodeErrorAction {
         self.consecutive += 1;
         self.rung = if e.is::<EncoderSpent>() {
@@ -860,14 +882,18 @@ impl EncodeErrorLadder {
         if self.rung >= Self::EXIT_AT {
             EncodeErrorAction::ExitPump
         } else if self.rung.is_multiple_of(Self::REBUILD_EVERY) {
+            self.gpu_form.rebuilt_after_errors();
             EncodeErrorAction::Rebuild
         } else {
             EncodeErrorAction::Retry
         }
     }
 
+    /// The steps start over. The GPU form does not come back with them: the
+    /// success is the CPU form's.
     pub fn on_success(&mut self) {
-        *self = Self::default();
+        self.consecutive = 0;
+        self.rung = 0;
     }
 
     pub fn consecutive(&self) -> u32 {
@@ -2226,6 +2252,42 @@ mod tests {
         l.on_success();
         assert_eq!(l.consecutive(), 0);
         assert_eq!(l.on_error(&e), Retry);
+    }
+
+    /// FR-132 — an encoder on GPU frames that keeps failing is rebuilt on CPU
+    /// frames, for the rest of the session: at the first rebuild, which is the
+    /// third error in a row, or the first of an encoder that takes nothing more
+    /// (#5115's hang). The steps are the same ones, so CPU frames that fail too
+    /// still end the pump. An encoder on CPU frames gives nothing up.
+    #[test]
+    fn the_ladder_gives_the_gpu_form_up_at_its_first_rebuild() {
+        use EncodeErrorAction::*;
+        let other = || anyhow::anyhow!("the converter failed");
+        let spent = || anyhow::Error::from(EncoderSpent("no answer".into()));
+
+        let mut l = EncodeErrorLadder::default();
+        let form = l.gpu_form();
+        form.runs(true);
+        assert_eq!([l.on_error(&other()), l.on_error(&other())], [Retry, Retry]);
+        assert!(!form.gave_way(), "two errors are skipped frames");
+        assert_eq!(l.on_error(&other()), Rebuild);
+        assert!(form.gave_way(), "the rebuild opens on CPU frames");
+        form.runs(false);
+        l.on_success();
+        assert!(l.gpu_form().gave_way(), "a success is the CPU form's");
+
+        let mut l = EncodeErrorLadder::default();
+        l.gpu_form().runs(true);
+        assert_eq!(l.on_error(&spent()), Rebuild);
+        assert!(l.gpu_form().gave_way(), "a hang is not tried twice");
+        let rest: Vec<_> = (0..6).map(|_| l.on_error(&other())).collect();
+        assert_eq!(rest, [Retry, Retry, Rebuild, Retry, Retry, ExitPump]);
+
+        let mut l = EncodeErrorLadder::over(gpu_form::GpuForm::default());
+        for _ in 0..3 {
+            l.on_error(&other());
+        }
+        assert!(!l.gpu_form().gave_way(), "it ran on CPU frames");
     }
 
     /// #5115 — an encoder that must take nothing more is replaced at its first

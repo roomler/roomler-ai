@@ -49,9 +49,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
@@ -124,7 +125,8 @@ fn is_nvenc(name: &str) -> bool {
 
 /// FR-118 P2-2 — the pool a `name` encoder opens on, or why it opens on CPU
 /// frames. Every gate is read here, at the open: the switch (unset, the default
-/// list: FR-132 P2), the device the pump named (a GPU frame's), the cell, the
+/// list: FR-132 P2), the session's record of a GPU form that kept failing, and
+/// the process's of one that hangs (`encode::gpu_form`), the device the pump named (a GPU frame's), the cell, the
 /// denylist, the probe's proof (P2-3), and on a marked device the proof of the
 /// route that marked it (FR-135 R17's landing, FR-167 R5's device B); then the
 /// pool itself, which fails on an adapter that is not the cell's
@@ -136,6 +138,11 @@ pub(crate) fn plan(
     height: u32,
 ) -> Result<GpuInput, Refused> {
     if let Err(reason) = crate::capture::zero_copy_admits(name) {
+        return Err(Refused::because(reason));
+    }
+    // Before the device's gate: `cpu_frames` would have the encoder reopen at
+    // the next GPU frame (`encoder::follow_capture_device`).
+    if let Some(reason) = crate::encode::gpu_form::refusal(name) {
         return Err(Refused::because(reason));
     }
     let Some(device) = super::gpu_hint::current() else {
@@ -546,9 +553,9 @@ pub(crate) struct QsvGpuInput {
     converter: Converter,
     width: u32,
     height: u32,
-    /// Whether a pool slice is the converter's output size, so the copy takes
-    /// the whole subresource (checked on the first frame).
-    whole_slice: Option<bool>,
+    /// How the converter's output goes into a pool slice (found on the first
+    /// frame: every slice has one size).
+    copy: Option<SliceCopy>,
 }
 
 // SAFETY: the FFmpeg contexts are reference-counted and their owner (one
@@ -559,12 +566,18 @@ unsafe impl Send for QsvGpuInput {}
 impl QsvGpuInput {
     /// The pool on `device` for a `width × height` encoder. Fails, and leaves
     /// nothing behind, when the device has no QSV (any adapter that is not
-    /// Intel's: `adapter_mismatch`) or no BGRA→NV12 video processor.
+    /// Intel's: `adapter_mismatch`) or no BGRA→NV12 video processor, and at odd
+    /// dims: an NV12 texture has even ones, and a copy box into a pool slice too.
     pub(crate) fn open(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, Refused> {
         let failed = |e: anyhow::Error| Refused {
             reason: "open_failed",
             detail: Some(e.to_string()),
         };
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(failed(anyhow!(
+                "odd dims {width}x{height} for an NV12 pool"
+            )));
+        }
         // The converter writes into a texture of the pool slices' size: FFmpeg
         // makes them 16-aligned (`qsv_init_child_ctx`), and equal sizes make the
         // copy into a slice a whole subresource.
@@ -596,7 +609,7 @@ impl QsvGpuInput {
             converter,
             width,
             height,
-            whole_slice: None,
+            copy: None,
         };
         // SAFETY: each FFmpeg call gets the buffers it documents; a failure
         // returns with the ones made so far owned by `this`, whose Drop
@@ -706,45 +719,10 @@ impl QsvGpuInput {
                 .device
                 .GetImmediateContext()
                 .map_err(|e| anyhow!("GetImmediateContext: {e}"))?;
-            // A slice the converter's size takes the whole subresource; one of
-            // another size (an FFmpeg that aligns differently) takes the
-            // picture's box. Checked on the first frame, logged if it differs.
-            let whole = *self.whole_slice.get_or_insert_with(|| {
-                let mut slice_desc = D3D11_TEXTURE2D_DESC::default();
-                texture.GetDesc(&mut slice_desc);
-                let mut out_desc = D3D11_TEXTURE2D_DESC::default();
-                self.converter.output().GetDesc(&mut out_desc);
-                let same = (slice_desc.Width, slice_desc.Height) == (out_desc.Width, out_desc.Height);
-                if !same {
-                    tracing::info!(
-                        slice_w = slice_desc.Width,
-                        slice_h = slice_desc.Height,
-                        out_w = out_desc.Width,
-                        out_h = out_desc.Height,
-                        "FR-118: the QSV pool's slices are not the converter's size — copying the picture's box"
-                    );
-                }
-                same
-            });
-            let area = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: self.width,
-                bottom: self.height,
-                back: 1,
-            };
-            // An array slice of a one-mip texture is subresource `slice`.
-            context.CopySubresourceRegion(
-                texture,
-                slice,
-                0,
-                0,
-                0,
-                self.converter.output(),
-                0,
-                (!whole).then_some(&area as *const D3D11_BOX),
-            );
+            let out = self.converter.output();
+            self.copy
+                .get_or_insert_with(|| SliceCopy::new(out, texture, (self.width, self.height)))
+                .run(&context, out, texture, slice);
         }
         Ok(qsv)
     }
@@ -783,6 +761,108 @@ impl Drop for QsvGpuInput {
             ff::av_buffer_unref(&mut self.d3d11);
         }
     }
+}
+
+/// How a picture goes from the converter's output into a slice of the pool's
+/// array texture, edges included.
+struct SliceCopy {
+    /// The picture's box, where the slice is not the output's size. Equal sizes
+    /// take the whole subresource.
+    picture: Option<D3D11_BOX>,
+    /// #3141 — the copies that write the slice beyond the picture, each a box of
+    /// the output and where it goes.
+    ///
+    /// A slice is 16-aligned, so below a 1080-row picture it has 8 rows, and an
+    /// encoder that codes whole blocks reads them; the stream's header hides
+    /// them. Hidden is not unused: a viewer's GPU can make the colour of the
+    /// last visible row from that chroma row and the next one. The converter
+    /// writes the picture's rectangle and nothing else, and unwritten is zero,
+    /// which is green in YUV: a dark desktop could end in a dark green line, as
+    /// on `hevc_vaapi` (#4678). FFmpeg writes these rows itself for a frame
+    /// from memory (`qsvenc_fill_padding_area`), but not for one of ours.
+    edges: Vec<(u32, u32, D3D11_BOX)>,
+}
+
+impl SliceCopy {
+    /// For a `picture` of even dims (the pump makes them so) at the top left of
+    /// `from`, into slices of `to`.
+    fn new(from: &ID3D11Texture2D, to: &ID3D11Texture2D, picture: (u32, u32)) -> Self {
+        let dims = |texture: &ID3D11Texture2D| {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: a live texture and a valid out-param.
+            unsafe { texture.GetDesc(&mut desc) };
+            (desc.Width, desc.Height)
+        };
+        let ((out_w, out_h), (slice_w, slice_h)) = (dims(from), dims(to));
+        let whole = (out_w, out_h) == (slice_w, slice_h);
+        if !whole {
+            tracing::info!(
+                slice_w,
+                slice_h,
+                out_w,
+                out_h,
+                "FR-118: the QSV pool's slices are not the converter's size — copying the picture's box"
+            );
+        }
+        let (w, h) = picture;
+        Self {
+            picture: (!whole).then_some(area(0, 0, w, h)),
+            edges: edge_copies(picture, (slice_w, slice_h)),
+        }
+    }
+
+    /// Queue the copies of one frame.
+    fn run(
+        &self,
+        context: &ID3D11DeviceContext,
+        from: &ID3D11Texture2D,
+        to: &ID3D11Texture2D,
+        slice: u32,
+    ) {
+        let picture = self.picture.as_ref().map(|b| b as *const D3D11_BOX);
+        // SAFETY: two live NV12 textures on the context's device; every box is
+        // inside `from`, and lands inside slice `slice` of `to` (an array
+        // slice of a one-mip texture is subresource `slice`).
+        unsafe {
+            context.CopySubresourceRegion(to, slice, 0, 0, 0, from, 0, picture);
+            for (x, y, edge) in &self.edges {
+                context.CopySubresourceRegion(to, slice, *x, *y, 0, from, 0, Some(edge));
+            }
+        }
+    }
+}
+
+fn area(left: u32, top: u32, right: u32, bottom: u32) -> D3D11_BOX {
+    D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right,
+        bottom,
+        back: 1,
+    }
+}
+
+/// [`SliceCopy::edges`]: the picture's last columns to the right of it, its
+/// last rows below it, and its last corner between them. NV12 copies go by
+/// whole 2x2 chroma blocks, so what repeats is the last PAIR of columns and
+/// rows; in the chroma planes that is the last sample itself.
+fn edge_copies(picture: (u32, u32), slice: (u32, u32)) -> Vec<(u32, u32, D3D11_BOX)> {
+    let (w, h) = picture;
+    if w < 2 || h < 2 {
+        return Vec::new();
+    }
+    let mut edges = Vec::new();
+    for x in (w..slice.0).step_by(2) {
+        edges.push((x, 0, area(w - 2, 0, w, h)));
+    }
+    for y in (h..slice.1).step_by(2) {
+        edges.push((0, y, area(0, h - 2, w, h)));
+        for x in (w..slice.0).step_by(2) {
+            edges.push((x, y, area(w - 2, h - 2, w, h)));
+        }
+    }
+    edges
 }
 
 /// `CheckVideoProcessorFormat`'s answer bits: the format can be an input, an
@@ -1380,6 +1460,99 @@ mod tests {
         // The pools themselves, the gate after the proof, have their own tests.
     }
 
+    /// FR-132 — while a thread of this process hangs in a cell's GPU form, that
+    /// cell opens on CPU frames as `encode_hung`, in a session and outside one,
+    /// before the cell itself is looked at (the name here is no cell's). The
+    /// switch's own answers still come first.
+    #[test]
+    fn a_cell_whose_gpu_form_hangs_opens_on_cpu_frames() {
+        use crate::encode::gpu_form::StuckThread;
+        use tunnel_core::env::test_env::{Saved, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let warp = gates_device();
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe { set("ZERO_COPY", "1") };
+        let stuck = StuckThread::default();
+        let hung = "hung_in_this_test_qsv";
+        assert_eq!(gate(Some(&warp), hung, false), "no_gpu_cell");
+        stuck.left_behind(hung);
+        for named in [None, Some(&warp)] {
+            assert_eq!(gate(named, hung, false), "encode_hung");
+        }
+        assert_eq!(gate(Some(&warp), "av1_qsv", false), "unproven");
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "0") };
+        assert_eq!(gate(Some(&warp), hung, false), "switch_off");
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "1") };
+        stuck.ended();
+        assert_eq!(gate(Some(&warp), hung, false), "no_gpu_cell");
+    }
+
+    /// A QSV pool at odd dims is refused before anything is made: the copy boxes
+    /// into its slices (#5539) and an NV12 texture both need even ones.
+    #[test]
+    fn a_qsv_pool_refuses_odd_dims() {
+        let warp = gates_device();
+        for (width, height) in [(1367, 768), (1366, 767)] {
+            let refused = QsvGpuInput::open(&warp, width, height).err().expect("odd");
+            assert_eq!(refused.reason, "open_failed");
+            let detail = refused.detail.unwrap_or_default();
+            assert!(detail.starts_with("odd dims"), "{detail}");
+        }
+    }
+
+    /// FR-132 — once a session's GPU form gave way, every cell the switch admits
+    /// opens on CPU frames as `encode_failed`, whatever the capture delivers:
+    /// `cpu_frames` for a frame in memory would reopen on the next GPU frame.
+    /// The switch's own answers still come first.
+    #[test]
+    fn a_session_whose_gpu_form_gave_way_opens_on_cpu_frames() {
+        use crate::encode::gpu_form::{self, GpuForm};
+        use tunnel_core::env::test_env::{Saved, clear, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let warp = gates_device();
+        let form = GpuForm::default();
+        let session =
+            |named, name| gpu_form::opening(Some(form.clone()), || gate(named, name, false));
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe { set("ZERO_COPY", "1") };
+        form.runs(true);
+        assert_eq!(
+            session(Some(&warp), "av1_qsv"),
+            "unproven",
+            "as any session"
+        );
+        form.rebuilt_after_errors();
+        for name in ["av1_qsv", "hevc_nvenc"] {
+            for named in [None, Some(&warp)] {
+                assert_eq!(session(named, name), "encode_failed", "{name}");
+            }
+        }
+        assert_eq!(
+            gate(Some(&warp), "av1_qsv", false),
+            "unproven",
+            "no session's"
+        );
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "0") };
+        assert_eq!(session(Some(&warp), "av1_qsv"), "switch_off");
+        // SAFETY: as above.
+        unsafe { clear("ZERO_COPY") };
+        crate::capture::with_default_cells(&["av1_qsv"], || {
+            assert_eq!(session(Some(&warp), "av1_qsv"), "encode_failed", "listed");
+            assert_eq!(session(Some(&warp), "hevc_qsv"), "default_off", "unlisted");
+        });
+    }
+
     /// FR-135 R17 PR 3, T3, red first: a device the route lands frames on
     /// carries the key its route was proven under, and there a cell the `gpu`
     /// phase proved still takes CPU frames (`unproven`) without its own
@@ -1706,6 +1879,134 @@ mod tests {
         if opened == 0 {
             eprintln!("no NVIDIA device here — the refusals above are the test");
         }
+    }
+
+    /// Slice 2 of an NV12 array of `dims`, decoder-bound as FFmpeg's pools are,
+    /// with every byte `junk`: what an earlier picture may have left there.
+    /// `None` where the device has no such array (WARP).
+    fn junk_slice(device: &ID3D11Device, dims: (u32, u32), junk: u8) -> Option<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: dims.0,
+            Height: dims.1,
+            MipLevels: 1,
+            ArraySize: 4,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_DECODER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut array: Option<ID3D11Texture2D> = None;
+        let bytes = vec![junk; (dims.0 * dims.1 * 3 / 2) as usize];
+        // SAFETY: a valid desc and out-param; `bytes` holds a whole NV12 slice
+        // of `dims.0` bytes a row, put there through a texture of its size.
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut array)).ok()?;
+            let array = array?;
+            let single = texture_nv12(device, dims.0, dims.1);
+            let context = device.GetImmediateContext().unwrap();
+            context.UpdateSubresource(&single, 0, None, bytes.as_ptr().cast(), dims.0, 0);
+            context.CopySubresourceRegion(&array, 2, 0, 0, 0, &single, 0, None);
+            Some(array)
+        }
+    }
+
+    /// #3141 — a pool slice holds the picture's edge in every row and column
+    /// beyond the picture, whatever was there before: the converter's output,
+    /// through the copy a session runs, into an array slice. The sizes: full
+    /// HD's 8 rows, a size with both columns and rows, a slice larger than the
+    /// converter's output, and one with nothing beyond the picture.
+    #[test]
+    fn a_pool_slice_holds_the_pictures_edge_beyond_it() {
+        let mut read = 0;
+        for (picture, out, slice) in [
+            ((1920u32, 1080u32), (1920u32, 1088u32), (1920u32, 1088u32)),
+            ((70, 36), (80, 48), (80, 48)),
+            ((70, 36), (80, 48), (96, 64)),
+            ((64, 32), (64, 32), (64, 32)),
+        ] {
+            let (w, h) = picture;
+            let bgra = bars(w, h);
+            for (name, device) in devices() {
+                let Ok(mut converter) = Converter::new(&device, w, h, out) else {
+                    eprintln!("{name}: no video processor");
+                    continue;
+                };
+                let Some(array) = junk_slice(&device, slice, 0x55) else {
+                    eprintln!("{name}: no decoder-bound NV12 array");
+                    continue;
+                };
+                converter.convert(&texture(&device, w, h, &bgra)).unwrap();
+                let from = converter.output();
+                // SAFETY: live textures on this device's own context.
+                let single = unsafe {
+                    let context = device.GetImmediateContext().unwrap();
+                    SliceCopy::new(from, &array, picture).run(&context, from, &array, 2);
+                    let single = texture_nv12(&device, slice.0, slice.1);
+                    context.CopySubresourceRegion(&single, 0, 0, 0, 0, &array, 2, None);
+                    single
+                };
+                let (want_y, want_uv) = read_nv12(&device, from, out, w, h);
+                let (y, uv) = read_nv12(&device, &single, slice, slice.0, slice.1);
+                // The sample the picture has at `at`, or beyond it the one its
+                // last pair of columns or rows repeats.
+                let near = |at: usize, size: usize, pair: usize| match at < size {
+                    true => at,
+                    false => size - pair + at % pair,
+                };
+                let (w, h, sw) = (w as usize, h as usize, slice.0 as usize);
+                let mut wrong = Vec::new();
+                for (i, got) in y.iter().enumerate() {
+                    let (row, col) = (i / sw, i % sw);
+                    let want = want_y[near(row, h, 2) * w + near(col, w, 2)];
+                    if *got != want {
+                        wrong.push(("Y", row, col, *got, want));
+                    }
+                }
+                for (i, got) in uv.iter().enumerate() {
+                    let (row, col) = (i / sw, i % sw);
+                    let want = want_uv[near(row, h / 2, 1) * w + near(col, w, 2)];
+                    if *got != want {
+                        wrong.push(("UV", row, col, *got, want));
+                    }
+                }
+                assert!(
+                    wrong.is_empty(),
+                    "{name} {picture:?} in {slice:?}: {} samples are not the picture's, first \
+                     (plane, row, column, is, should be) {:?}",
+                    wrong.len(),
+                    &wrong[..wrong.len().min(3)]
+                );
+                read += 1;
+                eprintln!("{name} {picture:?} in {slice:?}: the slice is the picture and its edge");
+            }
+        }
+        if read == 0 {
+            eprintln!("no device here converts into an NV12 array — nothing to read");
+        }
+    }
+
+    /// Full HD's four copies, and none where the picture fills the slice.
+    #[test]
+    fn the_edge_copies_are_the_rows_and_columns_beyond_the_picture() {
+        let at = |picture, slice| -> Vec<(u32, u32)> {
+            edge_copies(picture, slice)
+                .iter()
+                .map(|(x, y, _)| (*x, *y))
+                .collect()
+        };
+        assert_eq!(
+            at((1920, 1080), (1920, 1088)),
+            [(0, 1080), (0, 1082), (0, 1084), (0, 1086)]
+        );
+        assert_eq!(at((2880, 1800), (2880, 1808)).len(), 4);
+        assert_eq!(at((1920, 1200), (1920, 1200)), []);
+        assert_eq!(at((62, 30), (64, 32)), [(62, 0), (0, 30), (62, 30)]);
+        assert_eq!(at((0, 0), (16, 16)), []);
     }
 
     /// An NV12 `DEFAULT` texture, a copy target for reading one pool slice.

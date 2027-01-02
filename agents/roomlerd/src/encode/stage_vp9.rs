@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use roomler_ai_remote_control::models::ChromaFormat;
 
+use super::charge::Gate;
 use super::layering::Layering;
 use super::libvpx::{VP9_MAX_Q_UNCAPPED, Vp9Chroma, Vp9Encoder};
 use super::stage::{
@@ -332,7 +333,14 @@ impl StageBackend for VpxBackend {
     /// workers, made at the first encode, inherit it: the one ask there is.
     const HARDWARE: bool = false;
 
-    fn encode(&mut self, frame: &Frame, force_idr: bool) -> Result<Vec<EncodedPacket>> {
+    /// `gate` is not read: libvpx grants by its pts, and D51 B4g's charge is
+    /// not here (the module docs).
+    fn encode(
+        &mut self,
+        frame: &Frame,
+        force_idr: bool,
+        _gate: Option<Gate>,
+    ) -> Result<Vec<EncodedPacket>> {
         if force_idr {
             VideoEncoder::request_keyframe(&mut self.enc);
         }
@@ -668,7 +676,7 @@ mod tests {
             .open(&at((641, 361), false), &f)
             .expect("an odd frame opens");
         assert_eq!(b.facts().dims, (641, 361));
-        let out = b.encode(&f, false).expect("an odd frame codes");
+        let out = b.encode(&f, false, None).expect("an odd frame codes");
         assert!(
             out.iter().any(|p| p.is_keyframe),
             "the first frame is a key frame"
@@ -702,10 +710,10 @@ mod tests {
             .open(&at((320, 180), false), &frame(320, 180, 1))
             .unwrap();
         assert_eq!(b.enc.max_quantizer(), 16);
-        b.encode(&frame(320, 180, 2), false).unwrap();
+        b.encode(&frame(320, 180, 2), false, None).unwrap();
         b.apply_profile(true);
         assert_eq!(b.enc.max_quantizer(), VP9_MAX_Q_UNCAPPED);
-        let out = b.encode(&frame(320, 180, 3), false).unwrap();
+        let out = b.encode(&frame(320, 180, 3), false, None).unwrap();
         assert!(
             !out.iter().any(|p| p.is_keyframe),
             "a flip forced a key frame"
@@ -724,7 +732,7 @@ mod tests {
         );
         assert_eq!(b.facts().dims, (480, 270));
         assert!(b.facts().fresh);
-        let out = b.encode(&frame(480, 270, 4), false).unwrap();
+        let out = b.encode(&frame(480, 270, 4), false, None).unwrap();
         assert!(out.iter().any(|p| p.is_keyframe));
         assert_eq!(b.stats().rebuilds, 1);
     }

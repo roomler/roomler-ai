@@ -616,7 +616,10 @@ impl ShellHooks for Vp9Hooks {
         if real {
             self.settle_kf.note_real_frame();
         } else if let Some(burst) = self.settle_kf.should_fire_on_settle(Instant::now()) {
-            if st.constrained && self.relay_idr_thrift {
+            if st
+                .delivery
+                .holds_settle(st.constrained, self.relay_idr_thrift)
+            {
                 self.settle_kf_suppressed += 1;
             } else {
                 st.controller.ask_key_frame();
@@ -1055,6 +1058,8 @@ pub(super) async fn run(s: Session) {
             Duration::from_millis(crate::encode::pump_stall_warn_ms()),
         ),
         capture_backend,
+        // libvpx grants by its pts; the backend reads no gate.
+        frame_share: false,
     });
     if started.is_none() {
         warn!(
@@ -1591,6 +1596,7 @@ mod tests {
             &mut self,
             frame: &Frame,
             force_idr: bool,
+            _: Option<crate::encode::charge::Gate>,
         ) -> anyhow::Result<Vec<crate::encode::EncodedPacket>> {
             let mut coded = self.coded.lock().unwrap();
             let key = force_idr || coded.is_empty();

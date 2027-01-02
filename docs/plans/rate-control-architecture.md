@@ -39,7 +39,7 @@ indexed by `session_id`) — the only structured per-session record and the shad
    way WebRTC's VT encoder does it). Nine heuristics ration this cost; on LAN pairs the AIMD crosses
    a rung nearly every window (44 swap IDRs/day on one host).
 2. **No single model of the pipe** — eight estimators composed with "the lower of" rules in
-   `RateGovernor::pre_encode_tick` (`encode/governor.rs:638`) and `tick_viewer_window` (:714).
+   `RateGovernor::pre_encode_tick` (`encode/governor.rs:642`) and `tick_viewer_window` (:719).
 3. **The wrong data path.** ICE nominated the overlay host pair (`100.65.0.5 ↔ 100.65.0.6`) so
    video rode WebRTC → TUN → WireGuard → DERP/TLS → corp VPN, shed by our own DERP mux
    (`queue_max_age` 100 ms, `crates/tunnel-core/src/transport/derp.rs:64–77`). The rc.319
@@ -65,31 +65,31 @@ from scratchpad to `scripts/`.
 [--frames-per-rung 30] [--constrained] [--json]`: synthetic desktop frame with a moving 200×200
 block (solid colours make P-frames ~0 bytes and hide CBR/QVBR); 30 frames at 6 M, then rungs
 `4.5M 3M 2M 1.5M 1M 750k 550k 400k 300k 200k` down and back (20 changes via `set_bitrate`). Per
-rung: `applied_maxrate, set_bitrate_ms, key_packets` (`AV_PKT_FLAG_KEY`, encoder.rs:1709; size
+rung: `applied_maxrate, set_bitrate_ms, key_packets` (`AV_PKT_FLAG_KEY`, encoder.rs:1768; size
 heuristic as the second detector for vp9_qsv), `burst = first3_max/trailing_mean`, `ratio =
 mean_bytes/(rung/fps/8)`. **Pass** = 0 key packets after the opener, `set_bitrate_ms < 5`, ratio
 ±25 % by frame 10, burst ≤ 2×. Hosts: CORPLAP-1 (`hevc_qsv`, `low_power` 1 and 0), an
 Arc/Meteor-Lake host (`av1_qsv`), the RTX box (`hevc/av1_nvenc`), one Apple Silicon Mac
 (`hevc_videotoolbox`); AMD recorded as unmeasured. Add a defaulted trait method
-`VideoEncoder::rate_stats()` (`encode/mod.rs:1372`) so the sweep reads counters. The sweep bypasses
+`VideoEncoder::rate_stats()` (`encode/mod.rs:1374`) so the sweep reads counters. The sweep bypasses
 the coarsen gate (:2423–2426).
 
 **A1 — in-place applies, gated.** Replace `supports_dynamic_bitrate = name.contains("nvenc")`
-(encoder.rs:1230) with `rate_mode: RateReconfig::{InPlace, Rebuild}` resolved at open (InPlace for
+(encoder.rs:1288) with `rate_mode: RateReconfig::{InPlace, Rebuild}` resolved at open (InPlace for
 `*_nvenc`, `*_qsv`; Rebuild for `*_amf`, `*_videotoolbox`); keep `supports_dynamic_bitrate()` (:2520)
 = `InPlace` so no pump call site changes. QSV in-place arm writes **`bit_rate = target;
 rc_max_rate = target; rc_buffer_size = target × hrd_pct/100`** (CBR: TargetKbps must move with
 MaxKbps). Fix the existing NVENC bug: the in-place arm wrote `rc_buffer_size = target` while the open
 sized it `maxrate × hrd_pct/100` (:297) — store `hrd_pct` on the struct. (Shipped in A1: the
-`hrd_pct` field, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:768`, sizes both in-place arms through
-`encode::inplace_rate_bufsize` at `:3187`, which keeps the 1× write while the flag is off.) Dead-band: InPlace applies raw
+`hrd_pct` field, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:769`, sizes both in-place arms through
+`encode::inplace_rate_bufsize` at `:3319`, which keeps the 1× write while the flag is off.) Dead-band: InPlace applies raw
 targets when `|Δ| ≥ 3 %` (a QSV Reset flushes the pipeline). Kill switch `encoder_inplace_rate`
 (env `ROOMLERD_ENCODER_INPLACE_RATE`), **default OFF in the PR, ON after A0 passes on CORPLAP-1**
 (six places: `config_surface.rs` KEYS near :1444 / get :2216 / set :2813; `config.rs` field :1230,
 default :3239, `env_bridge_bools` :3416 array 72→73; `enrollment.rs:675`; parity test :4629).
 Counters `rate_moves, rebuilds, idr_count` on `FfmpegEncoder` → heartbeat (`peer.rs:10916–11128`) with
 `rate_mode`; read `idr_count` against `keyframe_requests` (`session_telemetry.rs:30`). A startup
-`probe_and_cache_rate_reconfig` (like `VP9_QSV_IDR_VERDICT`, encoder.rs:73): open 640×480, change
+`probe_and_cache_rate_reconfig` (like `VP9_QSV_IDR_VERDICT`, encoder.rs:74): open 640×480, change
 rate once, count key flags — per host, per codec, OnceLock; a driver table is not evidence.
 
 **A2 — NVENC (and VT) without the forced IDR.** Patches in `.github/ffmpeg-patches/`:
@@ -211,7 +211,7 @@ viewer_rate_clamp, queue_drain, relay_age_feedback`; B3b `constrained_queue_meas
 `reference_bps`), `slow_link_profile` (→ rung), `relay_ceiling_learn` + `relay_max_hi_kbps` (→
 prior bound), `area_min_bitrate` (→ `RateDomain` rule), and delete `aimd.rs`, `ceiling_learn.rs`,
 `LinkLoop`/`AgeLoop`, the P1/P3/P4/P6 governor arms. Retired keys join a `RETIRED_KEYS`
-accept-and-ignore list for one release (mirrors `encode/mod.rs:172–181`). Tests: aimd (15) → ratectl
+accept-and-ignore list for one release (mirrors `encode/mod.rs:174–183`). Tests: aimd (15) → ratectl
 invariants; governor (32) → ~15 retire, the rest re-anchor; viewer_rate (24) → 10 become sensor
 tests; ceiling_learn (12) → 4 prior tests; goodput/rate_profile/encode_pressure/kf_policy stay.
 
@@ -229,7 +229,7 @@ before B2: done in #4061).
 `overlay_ice_candidates` (env `ROOMLERD_ICE_OVERLAY_CANDIDATES`; ON restores today):
 
 1. **Own-adapter `ip_filter` at gather** — `SettingEngine::set_ip_filter` next to `peer.rs:362`
-   (`vendored/webrtc/src/api/setting_engine/mod.rs:223–225`, evaluated per address in
+   (`vendored/webrtc/src/api/setting_engine/mod.rs:258–260`, evaluated per address in
    `webrtc-ice/src/util/mod.rs:190–193`) with the addresses **on our own adapters**, not a CIDR:
    `if_addrs::get_if_addrs()` filtered by `is_overlay_iface(name)` on Windows/Linux, plus LocalAPI
    `status().overlay_ip/ip6` (`localapi/src/lib.rs:201–205`) for macOS `utunN`. An ISP CGNAT
@@ -241,7 +241,7 @@ before B2: done in #4061).
 3. **Remote candidates** in `add_remote_candidate` (`peer.rs:2032–2102`), after mDNS resolution:
    drop non-relay candidates whose address equals a LocalAPI `peers()` overlay IP or our own (same
    query as :2247–2254, 400 ms timeout, fail-open); relay-typed exempt (keeps the loopback TURN,
-   `rc_local_turn.rs`, `relay_addr_is_fast_local` `encode/mod.rs:1058–1067`).
+   `rc_local_turn.rs`, `relay_addr_is_fast_local` `encode/mod.rs:1060–1069`).
 
 Plus **PathClass-lite**: the class in the `per-session ICE path detected` line (`carrier_rank.rs:282`)
 and in the FR-35 memory key (`peer.rs:5038` → `"{ip}|{class}"`, which fixes "a fast day carried

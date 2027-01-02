@@ -152,7 +152,10 @@ impl FfmpegHooks {
         // viewer can decode alone. FR-10 — not on a thrifty constrained
         // session; the gate is still consumed, so the episodes count alike.
         if let Some(burst) = self.settle_kf.should_fire_on_settle(now) {
-            if st.constrained && self.relay_idr_thrift {
+            if st
+                .delivery
+                .holds_settle(st.constrained, self.relay_idr_thrift)
+            {
                 self.counts.settle_kf_suppressed += 1;
             } else {
                 st.ask_key_frame(crate::media_window::IdrCause::Settle);
@@ -806,6 +809,7 @@ impl ShellHooks for FfmpegHooks {
             dc_lock_ms = ?media.as_ref().map(|m| m.dc_lock.counts()),
             sink_wait_ms = ?media.as_ref().map(|m| m.sink_wait.counts()),
             maxrate_bps = ?media.as_ref().and(live.map(|l| l.maxrate_bps)),
+            given_bps = ?media.as_ref().and(backend.given_bps),
             viewer_windows = ?viewer.map(|v| v.windows),
             viewer_dec_ms = ?viewer.and_then(|v| v.report.dec),
             viewer_paint_ms = ?viewer.and_then(|v| v.report.paint),

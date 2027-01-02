@@ -226,6 +226,9 @@ opens in the same GPU form. Nine errors end the pump, the viewer starts a new se
 the switch set by hand this was the owner's experiment. On the default list it is a device with no picture, and
 `zero_copy_deny` reaches only a device that opted in to remote config. So a session gives its GPU form up at the ladder's first
 rebuild and goes on with CPU frames, `input_reason` `encode_failed` ([#5515](https://github.com/roomler/roomler-ai/pull/5515), a draft for January 2027).
+A hang needs more than the session's record: the thread it hangs on is left behind, and each new session could leave one more.
+So while a cell has such a thread, every open of it takes CPU frames, `encode_hung`
+([#5577](https://github.com/roomler/roomler-ai/pull/5577), a draft on top of the first).
 
 ## 4. Phases
 

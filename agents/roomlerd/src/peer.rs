@@ -540,7 +540,7 @@ impl AgentPeer {
             overlay_blocks_carried = rc_overlay.v4_nets.len(),
             srtp_replay_window = transport.replay_window,
             dtls_gcm_only = transport.gcm_only,
-            sctp_packet = transport.sctp_packet,
+            sctp_packet = transport.sctp_packet, sctp_recovery = transport.sctp_recovery, sctp_pace = transport.sctp_pace,
             "rc ICE: overlay {}",
             rc_overlay.describe_hosts(&host_v6)
         );
@@ -4157,7 +4157,7 @@ async fn media_pump_vp9_444_dc(
     let mut media_window = media_paths
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
-    let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
+    let mut delivery = crate::media_delivery::DeliverySampler::for_paths(&media_paths); // FR-148 P0
     let _probe =
         crate::media_probe::start_session(session_id, &pc, &control_dc, &mut delivery).await; // FR-148 P3-3
     let pump_started = std::time::Instant::now();
@@ -4839,7 +4839,7 @@ async fn media_pump_vp9_444_dc(
                         if let Some(burst) =
                             settle_kf.should_fire_on_settle(std::time::Instant::now())
                         {
-                            if constrained_transport && relay_idr_thrift {
+                            if delivery.holds_settle(constrained_transport, relay_idr_thrift) {
                                 settle_kf_suppressed += 1;
                             } else {
                                 keyframe_requested
@@ -6961,10 +6961,10 @@ async fn media_pump_ffmpeg_dc(
     // `video-bytes` mutex on the encode path. `None`: the old path.
     let dc_sink_on = media_paths.is_new(crate::media_paths::MediaPath::DcSink);
     let mut dc_sink: Option<crate::media_sink::DcSink> = None;
-    // FR-167 D37 — `fresh_park`, which stands on `dc_sink`: on a relayed path
-    // the pass also waits out the frame on the wire before it takes the next.
+    // FR-167 D37 — `fresh_park`, on `dc_sink`: on a relayed path the pass waits out the wire too.
     let fresh_park_on = dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::FreshPark);
-    let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
+    let mut delivery =
+        crate::media_delivery::DeliverySampler::for_paths(&media_paths).sharing(&media_paths); // FR-148 P0, #5484
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
 
@@ -8037,6 +8037,7 @@ async fn media_pump_ffmpeg_dc(
                     Duration::from_millis(crate::encode::pump_stall_warn_ms()),
                 ),
                 capture_backend,
+                frame_share: media_paths.is_new(crate::media_paths::MediaPath::FrameShare),
             });
             if spawned.is_none() {
                 tracing::error!(%session_id, codec_label, "FR-135 R8: the encode stage's thread did not start — ending the session's media");
@@ -8622,7 +8623,7 @@ async fn media_pump_ffmpeg_dc(
             let from = std::time::Instant::now();
             let state = sink.ready().await;
             PassWatch::stop(t, &mut sink_us);
-            park = from.elapsed();
+            park = delivery.note_wait(from.elapsed());
             if state == crate::media_sink::SinkState::Closed {
                 tracing::warn!(%session_id, codec_label, "FFmpeg DC pump: the sink's task gone — exiting pump");
                 return;
@@ -9081,7 +9082,7 @@ async fn media_pump_ffmpeg_dc(
                     // still consumed so episode accounting stays identical.
                     if let Some(burst) = settle_kf.should_fire_on_settle(std::time::Instant::now())
                     {
-                        if constrained && relay_idr_thrift {
+                        if delivery.holds_settle(constrained, relay_idr_thrift) {
                             settle_kf_suppressed += 1;
                         } else {
                             keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -9787,14 +9788,14 @@ async fn media_pump_ffmpeg_dc(
             let __open_t = std::time::Instant::now();
             // FR-118 P2-2 — a GPU frame names its capture device, and a QSV
             // encoder opened in its scope takes GPU frames from it.
-            let gpu_device = crate::encode::ffmpeg::gpu_hint::device_of(&frame);
+            let on = crate::encode::ffmpeg::gpu_hint::OpenOn::of(&frame, err_ladder.gpu_form());
             // FR-135 R2 — what this open tries before its answer, for the plan.
-            let capture_gpu = gpu_device.is_some();
+            let capture_gpu = on.device.is_some();
             let open_trail = crate::media_plan::OpenTrail::default();
             let trail = open_trail.clone();
             let __opened = match tokio::task::spawn_blocking(move || {
                 let _recording = trail.recording();
-                crate::encode::ffmpeg::opening(gpu_device, plan_knobs.high_refresh, || {
+                crate::encode::ffmpeg::opening(on, plan_knobs.high_refresh, || {
                     codec.open(
                         w,
                         h,
@@ -9994,13 +9995,12 @@ async fn media_pump_ffmpeg_dc(
             }
         }
 
-        // Force-ignored fallback — see `kf_policy::KEYFRAME_FORCE_REBUILD_
-        // AFTER`. Arm on the first unanswered force (origin kept); the send
-        // loop stands the gate down when a key-flagged packet actually goes
-        // out. If the encoder sat on the force past the window (vp9_qsv
-        // ignores pict_type=I), rebuild it — the fresh encoder's first
-        // frame is a guaranteed flagged IDR, which is exactly what the
-        // browser's keyframe gate is starving for. Cooldown per rc.217.
+        // Force-ignored fallback — see `kf_policy::KEYFRAME_FORCE_REBUILD_AFTER`.
+        // Arm on the first unanswered force (origin kept); the send loop stands
+        // the gate down when a key-flagged packet goes out. An encoder that sat
+        // on the force past the window (vp9_qsv ignores pict_type=I) is rebuilt:
+        // the fresh one's first frame is a flagged IDR, which the browser's gate
+        // starves for. Cooldown: rc.217. On CPU frames, if its GPU form gave nothing.
         kf_gate.arm_if_forced(force_keyframe_this_iter, std::time::Instant::now());
         if let crate::encode::kf_policy::RebuildVerdict::Rebuild { pending_ms } =
             kf_gate.rebuild_fallback(std::time::Instant::now())
@@ -10011,6 +10011,7 @@ async fn media_pump_ffmpeg_dc(
                 pending_ms,
                 "FFmpeg DC pump: encoder ignored forced keyframe — rebuilding to emit a guaranteed IDR (vp9_qsv-class runtime-force bug)"
             );
+            err_ladder.gpu_form().rebuilt_for_a_key_frame();
             let t = watch.start();
             encoder = None;
             PassWatch::stop(t, &mut close_us);
@@ -10139,6 +10140,7 @@ async fn media_pump_ffmpeg_dc(
         // FR-119 P2b-2 — a frame dropped for the link or the viewer ends the
         // trial's stretch (`TrialMeter::pause`).
         if governor.draining(std::time::Instant::now()) {
+            delivery.note_pause(); // #5484
             dropped(&mut fps_state, &mut media_window, Unencoded::Drain);
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
@@ -10409,16 +10411,12 @@ async fn media_pump_ffmpeg_dc(
         log_plan_lag(&session_id, codec_label, plan_shadow.take_lag());
 
         let encode_start = std::time::Instant::now();
-        // P5 (FR-1) — the 20-30 ms HW encode (including the BGRA→NV12
-        // convert inside `encode_sync`) ran inline on an async worker,
-        // stalling every task sharing the runtime — the DC send task's
-        // chunk pumping among them. The handle does `block_in_place` on the
-        // inline path (synchronous-in-place, other work shifted off this
-        // worker for the duration; multi-thread runtime only, which the
-        // agent always runs) and, under FR-70 M1's `media_thread`, sends the
-        // frame to the encoder's own thread and awaits the packets — the
-        // worker is free meanwhile.
-        let packets = match enc.encode(&frame).await {
+        // P5 (FR-1) — a 20-30 ms encode inline on an async worker stalled every
+        // task sharing the runtime. The handle does `block_in_place` on the
+        // inline path (the runtime is multi-thread) and, under FR-70 M1's
+        // `media_thread`, sends the frame to the encoder's own thread and
+        // awaits the packets. #5484: with the frame goes the time it is worth.
+        let packets = match enc.encode_charged(&frame, delivery.share(target_fps)).await {
             Ok(p) => {
                 err_ladder.on_success();
                 p
@@ -10593,11 +10591,10 @@ async fn media_pump_ffmpeg_dc(
         // equivalents); we set max_b_frames=0 so this is rare but
         // possible at GOP boundaries.
         // FR-65 — `dc_lock`: the send task holds this mutex for a frame's
-        // whole chunked send (its lane's `Routed` keeps the guard alive
-        // through the body), so this waits out the previous frame's send.
-        // FR-135 R7 — on `dc_sink` the encode stage takes no lock: the sink's
-        // task publishes the stash's state for rc.97's guard, and this frame's
-        // wait was the pass's park.
+        // whole chunked send (its lane's `Routed` keeps the guard alive through
+        // the body), so this waits out the previous frame's send: held (#5484).
+        // FR-135 R7 — on `dc_sink` the stage takes no lock: the sink's task
+        // publishes rc.97's guard, and this frame's wait was the pass's park.
         if let Some(sink) = dc_sink.as_ref() {
             if let Some(w) = media_window.as_mut() {
                 w.on_sink_wait(park);
@@ -10612,8 +10609,9 @@ async fn media_pump_ffmpeg_dc(
             let dc_lock_from = std::time::Instant::now();
             let dc_arc = video_bytes_dc.lock().await.clone();
             PassWatch::stop(t, &mut dc_lock_us);
+            let waited = delivery.note_wait(dc_lock_from.elapsed());
             if let Some(w) = media_window.as_mut() {
-                w.on_dc_lock(dc_lock_from.elapsed());
+                w.on_dc_lock(waited);
             }
             let Some(dc) = dc_arc else {
                 // rc.97 — DC not open yet (offer/answer/ICE/SCTP still setting
@@ -10948,6 +10946,7 @@ async fn media_pump_ffmpeg_dc(
                 .stage
                 .window_ms_since(&stage_base)
                 .unwrap_or([0.0; 4]);
+            let given_bps = rate_stats.stage.given_bps_since(&stage_base); // #5484
             stage_base = rate_stats.stage;
             let avg_readback_ms = match capturer.readback_totals() {
                 Some(now) => {
@@ -11138,6 +11137,7 @@ async fn media_pump_ffmpeg_dc(
                 dc_lock_ms = ?media.as_ref().map(|m| m.dc_lock.counts()),
                 sink_wait_ms = ?media.as_ref().map(|m| m.sink_wait.counts()),
                 maxrate_bps = ?media.as_ref().map(|_| enc.current_maxrate_bps()),
+                given_bps = ?media.as_ref().and(given_bps),
                 // FR-135 R0, the viewer's half (N9-N12, N16): its decode
                 // worker's 1 s windows since the last line, `viewer_windows` of
                 // them, summed in the same buckets; its counts are cumulative.

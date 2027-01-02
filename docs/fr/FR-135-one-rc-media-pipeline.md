@@ -1352,7 +1352,7 @@ Phase ids are stable names, because the ledger's `phase` column uses them. Their
 | `capture_stage` | the raw capturer on the pump's clock | R4b | R8's delete PR |
 | `zero_copy_shared` | one device and W-1's floor | R5 | one clean fleet week per cell |
 | `dc_sink` | the mutex and the old wire stamp | R7 | R8's delete PR |
-| `sctp_rto` | today's RTO floor | R14 | the delete gate |
+| `sctp_rto` | today's RTO floor | R14, **dropped 2026-12-15** ([FR-167](FR-167-rc-media-pipeline-finished.md) §8): the name stays reserved and is never built. `sctp_recovery` (below) does this row's job another way | — |
 | `encode_stage` | the old pump for that transport | R8 | R8's delete PR |
 | `cell_table` | the old readers | R10 | R10's delete PR |
 | `rtp_sink` | `media_pump` | R11 | R11's delete PR |
@@ -1360,6 +1360,13 @@ Phase ids are stable names, because the ledger's `phase` column uses them. Their
 | `high_refresh` | today's ladder and gate | R12 | FR-119's default-on criteria hold, then the delete gate |
 | `cross_adapter` | today's path on the AMD panel + NVIDIA class under SYSTEM: GPU frames on the panel's adapter, which NVENC refuses (`adapter_mismatch`), and the CPU path | R17 | the delete gate, on forced sessions on neo16 if the class's moving hours stay short of 20; the delete takes the class's GPU frames on the panel's adapter with it |
 | `copy_readback` | D3D11's `CopyResource` and `Map` on the SYSTEM-context DXGI arm | R17 | one clean fleet week per panel-adapter vendor; `Map` stays as the fallback for a refused proof, an FP16 desktop and the scaled readback |
+| `sctp_recovery` | webrtc-sctp's own loss recovery, byte for byte: a copy that is lost as well waits for T3-rtx's second | #5424 (FR-148 D100); on by default at once, for the reasons below | the delete gate; the crate keeps both, since tunnels ride its own |
+| `sctp_pace` | the congestion window alone, whose least is four packets a round trip, back to back | #5485 (FR-148 D101); on by default at once, as `sctp_recovery`: it does nothing until a path has lost a twentieth of its packets for seconds, and its cells hold every packet of a clean path at its instant | the delete gate; the crate keeps the code off, since tunnels never ask for it |
+| `settle_fit` | a settle key frame after every motion burst on a direct path, whatever the path carries | #5465 (FR-148); on by default at once, since it repairs a fault and leaves a path that carries the key frame as it was | the delete gate |
+
+**`sctp_recovery` is on at once, where the three steps above start with the old path** (#5424, 2026-12-29). It repairs a fault, a picture frozen for seconds on a direct path that loses packets, and adds nothing an operator would choose. On a path that loses none the picture comes as soon as with the old code, which its cells hold, but for the seconds after an outage on a long clean path ([rate-control.md](../rate-control.md#what-it-does-not-do)). It can be pushed back, and the next Connect takes it. Its field test runs on the PR's build before the merge.
+
+**What it measured of R14's idea.** S5 dropped a lower T3-rtx floor on two arms (FR-167 §8): the UDP relay's freezes were waits behind a fast retransmit, which no floor touches, and on the relay over TCP, where acknowledgements reached 832 ms, a lower floor would fire on nothing lost. #5424 measured a floor of 400 ms on a path that holds its packets for 600 ms and loses none: 1,037 chunks sent again in 5 minutes and a window held at one packet, where today's 1 s sends none again. The recovery by time does the row's job with the floor at 1 s. On S5's two arms as cells it reads clean on the one over TCP (nothing sent again, no cut), and at 80 ms and 1 % lost the waits over 200 ms fall by half, 986 to 509 in 10 minutes.
 
 **Entries depend on each other.** R8's loop needs a capture stage and a `PacketSink`, so not every combination has a path. An old-path entry forces the others that need it.
 
@@ -1371,7 +1378,7 @@ Phase ids are stable names, because the ledger's `phase` column uses them. Their
 | `encode_stage` | `rtp_sink` |
 | any other | nothing |
 
-An implied entry appears in `rc:media-plan`. A canary entry whose requirement is on the old path is refused and logged. A unit test walks every combination.
+An implied entry appears in `rc:media-plan`. A canary entry whose requirement is on the old path is refused and logged. A unit test walks every combination of the paths that stand on one another, beside none of the others and beside all, and one in 251 of all combinations (every one of them until #5485: that doubled with each name).
 
 Viewer switches are stored per browser, following `roomler-rc-*`: `roomler-rc-decode-recover`, `roomler-rc-dc-worker`, `roomler-rc-rank-legacy`.
 

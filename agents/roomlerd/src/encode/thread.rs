@@ -47,6 +47,8 @@
 //! cannot be ended from outside: `TerminateThread` would leave the vendor
 //! runtime's and the heap's locks taken in a daemon that runs on. If the call
 //! does return, the thread finds its channel closed and drops the encoder.
+//! FR-132 — so while a thread hangs in an encoder's GPU form, no session of
+//! this process opens that form again (`encode::gpu_form`).
 //!
 //! Generic over [`EncoderOps`] so it unit-tests on the default build with a
 //! fake; the FFmpeg encoder implements the trait behind its feature.
@@ -61,6 +63,7 @@ use tokio::sync::oneshot;
 use crate::capture::Frame;
 use crate::encode::EncoderSpent;
 use crate::encode::charge::Gate;
+use crate::encode::gpu_form::{GpuForm, StuckThread};
 
 /// #5115 — how long a hardware encoder's thread may take to answer one command,
 /// and to end once its channel is closed, before it is left behind.
@@ -83,6 +86,8 @@ pub struct EncoderCaps {
     pub supports_dynamic_bitrate: bool,
     pub reconfig_forces_idr: bool,
     pub chroma444: bool,
+    /// The ladder its rate snaps to; `None`: it takes any (#5485).
+    pub ladder: Option<crate::encode::aimd::Ladder>,
 }
 
 /// What the thread needs from an encoder. Deliberately the pump's surface and
@@ -107,8 +112,9 @@ pub trait EncoderOps: Send + 'static {
     fn encode_sync(&mut self, frame: &Frame) -> Result<Vec<crate::encode::EncodedPacket>>;
     /// FR-148 D51 B4g — the encode, with the time the pump charges it where
     /// the in-flight budget acts (`encode::charge::Gate`; `None` elsewhere).
-    /// An encoder that does not grant by the pts it is handed has nothing to
-    /// charge: [`Self::encode_sync`], as today (the FFmpeg encoders).
+    /// The FFmpeg encoder gives the frame its share of the target by it
+    /// (#5484, `encode::frame_share`), on every session whose `frame_share` is
+    /// on. An encoder with nothing to charge: [`Self::encode_sync`].
     fn encode_charged(
         &mut self,
         frame: &Frame,
@@ -118,6 +124,11 @@ pub trait EncoderOps: Send + 'static {
         self.encode_sync(frame)
     }
     fn set_bitrate(&mut self, bps: u32);
+    /// #5484 — the rate controller's target moved to the rate the encoder runs
+    /// at already, so no [`Self::set_bitrate`] follows.
+    fn note_target(&mut self, bps: u32) {
+        let _ = bps;
+    }
     fn request_keyframe(&mut self);
     /// `true` = adopted (the previous encoder is gone); `false` = refused
     /// (dims/backend no longer match) and `self` is untouched.
@@ -153,6 +164,13 @@ pub trait EncoderOps: Send + 'static {
     /// own count, so an open site added later cannot forget it, and required,
     /// so a backend added later cannot either.
     fn is_fresh(&self) -> bool;
+
+    /// FR-132 — the session's record of its GPU form, read once, as the thread
+    /// starts: a thread left behind says in it which form it hangs in. `None`
+    /// for an encoder without one.
+    fn gpu_form(&self) -> Option<GpuForm> {
+        None
+    }
 }
 
 /// #4513 — a command that takes the encoder `&mut` replies with its answer
@@ -197,6 +215,19 @@ pub struct EncoderThread<E: EncoderOps> {
     within: Option<Duration>,
     /// Closed by the thread as it ends, its encoder dropped.
     ended: Receiver<()>,
+    /// FR-132 — [`EncoderOps::gpu_form`], and the thread as the process counts
+    /// it while it hangs in that form.
+    gpu_form: Option<GpuForm>,
+    stuck: StuckThread,
+}
+
+/// Says that the encoder's thread ends, a panic's unwinding included.
+struct Ends(StuckThread);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.ended();
+    }
 }
 
 impl<E: EncoderOps> EncoderThread<E> {
@@ -220,6 +251,9 @@ impl<E: EncoderOps> EncoderThread<E> {
         let caps = enc.caps();
         let maxrate_bps = enc.current_maxrate_bps();
         let fresh = enc.is_fresh();
+        let gpu_form = enc.gpu_form();
+        let stuck = StuckThread::default();
+        let ends = Ends(stuck.clone());
         let (tx, rx) = std::sync::mpsc::sync_channel::<Cmd<E>>(CMD_DEPTH);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<E>(1);
         let (ended_tx, ended) = std::sync::mpsc::sync_channel::<()>(0);
@@ -229,6 +263,7 @@ impl<E: EncoderOps> EncoderThread<E> {
             .spawn(move || {
                 // Dropped last, a panic's unwinding included.
                 let _ended = ended_tx;
+                let _ends = ends;
                 // FR-112 P1 — ask for this thread's clock before anything else:
                 // on Linux, threads the encoder creates later (libvpx's workers,
                 // at the first encode) inherit it. macOS and Windows do not
@@ -256,6 +291,8 @@ impl<E: EncoderOps> EncoderThread<E> {
             name,
             within,
             ended,
+            gpu_form,
+            stuck,
         })
     }
 
@@ -311,6 +348,9 @@ impl<E: EncoderOps> EncoderThread<E> {
     fn leave_behind(&mut self, within: Duration) -> EncoderSpent {
         self.tx = None;
         self.join = None;
+        if self.gpu_form.as_ref().is_some_and(GpuForm::in_use) {
+            self.stuck.left_behind(self.caps.name);
+        }
         tracing::error!(
             thread = %self.name,
             encoder = self.caps.name,
@@ -516,6 +556,15 @@ impl<E: EncoderOps> EncoderHandle<E> {
         self.caps().chroma444
     }
 
+    /// #5485 — how it takes a rate; `None`: any, at once.
+    pub fn rungs(&self) -> Option<crate::encode::send_limit::Rungs> {
+        let caps = self.caps();
+        caps.ladder.map(|ladder| crate::encode::send_limit::Rungs {
+            ladder,
+            key_frame: !caps.supports_dynamic_bitrate || caps.reconfig_forces_idr,
+        })
+    }
+
     pub fn current_maxrate_bps(&self) -> u32 {
         match self {
             Self::Inline(e) => e.current_maxrate_bps(),
@@ -672,6 +721,11 @@ pub(crate) mod stand_in {
     pub(crate) struct Counting {
         /// Frames taken since the open or the last adoption.
         pub(crate) frames: u64,
+        /// How it takes a rate (#5485): `None`, any.
+        pub(crate) ladder: Option<crate::encode::aimd::Ladder>,
+        /// The time each encode came with, and the targets it heard (#5484).
+        pub(crate) gates: Vec<Option<super::Gate>>,
+        pub(crate) targets: Vec<u32>,
     }
 
     impl EncoderOps for Counting {
@@ -693,6 +747,17 @@ pub(crate) mod stand_in {
                 discardable: false,
             }])
         }
+        fn encode_charged(
+            &mut self,
+            frame: &Frame,
+            gate: Option<super::Gate>,
+        ) -> anyhow::Result<Vec<EncodedPacket>> {
+            self.gates.push(gate);
+            self.encode_sync(frame)
+        }
+        fn note_target(&mut self, bps: u32) {
+            self.targets.push(bps);
+        }
         fn set_bitrate(&mut self, _bps: u32) {}
         fn request_keyframe(&mut self) {}
         fn adopt_rebuilt(&mut self, _rebuilt: ()) -> bool {
@@ -708,6 +773,7 @@ pub(crate) mod stand_in {
                 supports_dynamic_bitrate: true,
                 reconfig_forces_idr: false,
                 chroma444: false,
+                ladder: self.ladder,
             }
         }
         fn current_maxrate_bps(&self) -> u32 {
@@ -756,6 +822,9 @@ mod tests {
         })
     }
 
+    /// Of an encode: its time, and how much of its frame changed (#5484).
+    type Told = (Option<Gate>, Option<u32>);
+
     /// Records every call in order, on whatever thread it ran.
     struct Fake {
         log: Arc<Mutex<Vec<String>>>,
@@ -767,6 +836,7 @@ mod tests {
         frames: u64,
         /// A rate move rebuilds it, as a rebuild-bound backend's does.
         rebuild_on_rate: bool,
+        told: Arc<Mutex<Vec<Told>>>,
     }
 
     impl Drop for Fake {
@@ -802,6 +872,15 @@ mod tests {
                 discardable: false,
             }])
         }
+        fn encode_charged(
+            &mut self,
+            frame: &Frame,
+            gate: Option<Gate>,
+        ) -> Result<Vec<crate::encode::EncodedPacket>> {
+            let changed = frame.damage.union_permille(frame.width, frame.height);
+            self.told.lock().unwrap().push((gate, changed));
+            self.encode_sync(frame)
+        }
         fn set_bitrate(&mut self, bps: u32) {
             self.maxrate = bps;
             self.log.lock().unwrap().push(format!("rate:{bps}"));
@@ -830,6 +909,7 @@ mod tests {
                 supports_dynamic_bitrate: true,
                 reconfig_forces_idr: false,
                 chroma444: false,
+                ladder: None,
             }
         }
         fn current_maxrate_bps(&self) -> u32 {
@@ -852,7 +932,49 @@ mod tests {
             panic_on_encode: false,
             frames: 0,
             rebuild_on_rate: false,
+            told: Arc::default(),
         }
+    }
+
+    /// #5484 — what a pump hands an encode reaches the encoder, inline and on
+    /// its thread: the time, and what the capture says changed of the frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn an_encode_takes_its_time_and_its_damage_to_the_encoder() {
+        let gate = Gate {
+            gated: Duration::from_millis(7),
+            interval: Duration::from_micros(16_667),
+        };
+        let mut half = Arc::unwrap_or_clone(frame(3));
+        half.damage = Damage::Tracked(vec![crate::capture::DirtyRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 1,
+        }]);
+        let half = Arc::new(half);
+        for threaded in [false, true] {
+            let fake = fake(&Arc::default(), &Arc::default());
+            let told = fake.told.clone();
+            let mut enc = if threaded {
+                EncoderHandle::Threaded(EncoderThread::spawn(fake, "told").ok().expect("spawn"))
+            } else {
+                EncoderHandle::Inline(fake)
+            };
+            enc.encode_charged(&half, Some(gate)).await.unwrap();
+            enc.encode(&frame(4)).await.unwrap();
+            assert_eq!(
+                *told.lock().unwrap(),
+                [(Some(gate), Some(500)), (None, None)],
+                "threaded: {threaded}"
+            );
+        }
+        // An encoder whose inline encode is a plain call, as libvpx's is.
+        let mut enc = EncoderHandle::Inline(super::stand_in::Counting::default());
+        enc.encode_charged(&half, Some(gate)).await.unwrap();
+        let EncoderHandle::Inline(plain) = enc else {
+            unreachable!("it was made inline");
+        };
+        assert_eq!(plain.gates, [Some(gate)]);
     }
 
     #[tokio::test]
@@ -969,6 +1091,7 @@ mod tests {
         entered: std::sync::mpsc::Sender<()>,
         gate: Receiver<()>,
         dropped_on: Arc<Mutex<Option<String>>>,
+        gpu_form: Option<GpuForm>,
     }
 
     impl Drop for Stuck {
@@ -1002,6 +1125,7 @@ mod tests {
                 supports_dynamic_bitrate: false,
                 reconfig_forces_idr: false,
                 chroma444: false,
+                ladder: None,
             }
         }
         fn current_maxrate_bps(&self) -> u32 {
@@ -1010,6 +1134,9 @@ mod tests {
         fn rate_stats(&self) {}
         fn is_fresh(&self) -> bool {
             true
+        }
+        fn gpu_form(&self) -> Option<GpuForm> {
+            self.gpu_form.clone()
         }
     }
 
@@ -1031,6 +1158,7 @@ mod tests {
             entered,
             gate,
             dropped_on: dropped_on.clone(),
+            gpu_form: None,
         };
         let mut t = EncoderThread::spawn_within(stuck, "stuck", Some(BOUND))
             .ok()
@@ -1092,6 +1220,7 @@ mod tests {
             entered,
             gate,
             dropped_on: Arc::new(Mutex::new(None)),
+            gpu_form: None,
         };
         let capture = Arc::new(());
         let seat = Arc::downgrade(&capture);
@@ -1117,6 +1246,47 @@ mod tests {
             "the session is over and its capture is still held"
         );
         drop(release);
+    }
+
+    /// FR-132 — a call that hangs in the GPU form, given up while the session
+    /// waits for its answer or as the session ends, keeps the cell on CPU frames
+    /// for the whole process until the call returns. One that hangs on CPU
+    /// frames says nothing about the GPU form.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_that_hangs_in_the_gpu_form_closes_it_until_it_returns() {
+        let hung = || crate::encode::gpu_form::refusal("stuck");
+        for (gpu, answer_awaited) in [(false, true), (true, true), (true, false)] {
+            let (entered, has_entered) = std::sync::mpsc::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let form = GpuForm::default();
+            form.runs(gpu);
+            let stuck = Stuck {
+                entered,
+                gate,
+                dropped_on: Arc::new(Mutex::new(None)),
+                gpu_form: Some(form),
+            };
+            let mut t = EncoderThread::spawn_within(stuck, "form", Some(BOUND))
+                .ok()
+                .expect("spawn");
+            let release = release;
+            assert_eq!(hung(), None, "it has not hung yet");
+            if answer_awaited {
+                assert!(t.encode(frame(1)).await.is_err());
+            } else {
+                let (tx, _rx) = oneshot::channel();
+                t.send(Cmd::Encode(frame(1), None, tx)).unwrap();
+                has_entered.recv().expect("the encode reached the encoder");
+            }
+            drop(t);
+            assert_eq!(hung().is_some(), gpu, "gpu={gpu} awaited={answer_awaited}");
+            drop(release);
+            let until = std::time::Instant::now() + ENDLESS;
+            while hung().is_some() && std::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(hung(), None, "the call returned and its thread ended");
+        }
     }
 
     /// #5115 — who has a bound: an encoder a vendor's driver works for. A
@@ -1146,6 +1316,7 @@ mod tests {
                     supports_dynamic_bitrate: true,
                     reconfig_forces_idr: false,
                     chroma444: false,
+                    ladder: None,
                 }
             }
             fn current_maxrate_bps(&self) -> u32 {

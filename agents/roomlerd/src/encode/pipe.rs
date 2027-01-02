@@ -219,7 +219,7 @@ pub struct PathRate {
     /// in for it.
     pub measured: bool,
     /// SCTP's fast retransmits and T3-rtx expiries over the budget's
-    /// associations together: a count that never runs back.
+    /// associations together; it runs back only as losses prove false (#5424).
     pub loss: u64,
     /// FR-148 D51 — the budget acts on the session's gate: `on`, on a relay
     /// session. Off, in shadow and on a direct session it is `false`, and

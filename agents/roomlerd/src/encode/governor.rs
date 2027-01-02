@@ -42,6 +42,7 @@ use super::aimd::{AimdController, Cause, Causes, CeilingSource, Congestion, Floo
 use super::encode_pressure::{DownscaleTier, EncodePressure};
 use super::goodput::{GoodputEstimator, GoodputSink};
 use super::pipe::{Basis, MeasuredBy, PathNumber, PathView};
+use super::send_limit::{Rungs, SendLimit};
 use super::viewer_rate::{self, ViewerRateController};
 
 /// A bitrate target the pump must apply to the live encoder
@@ -443,6 +444,9 @@ pub struct RateGovernor {
     /// the age loop and the prior's push-back (B4a-2). Off, in shadow and on a
     /// direct session it never acts, and nothing here reads it.
     budget_path: Option<super::pipe::PathRate>,
+    /// #5485 — what a direct session may make under the rate loss limits SCTP
+    /// to.
+    send_limit: SendLimit,
     /// FR-148 D46 B2 — the last window's [`Take`](super::pair_memory::Take)
     /// when the gate found it valid, `None` when it did not (or before the
     /// first): what a delivery sample's push-back is filed under
@@ -665,6 +669,7 @@ impl RateGovernor {
             evidence: super::evidence::Rejections::default(),
             belief: super::pipe::Pipe::default(),
             budget_path: None,
+            send_limit: SendLimit::default(),
             sample_take: None,
             readings_refuted: 0,
             last_reading_bps: None,
@@ -817,7 +822,7 @@ impl RateGovernor {
         if constrained {
             self.learner.effective_ceiling(plan_ceiling_bps)
         } else {
-            plan_ceiling_bps
+            self.send_limit.under(plan_ceiling_bps)
         }
     }
 
@@ -829,8 +834,18 @@ impl RateGovernor {
         if constrained {
             self.learner.ceiling_for(plan_ceiling_bps)
         } else {
-            plan_ceiling_bps
+            self.send_limit.under(plan_ceiling_bps)
         }
+    }
+
+    /// #5485 — the rate loss limits SCTP to now, bits a second; 0 for none.
+    pub fn note_send_limit(&mut self, bps: u64, now: Instant) {
+        self.send_limit.note(bps, now);
+    }
+
+    /// #5485 — how the session's encoder takes a rate ([`SendLimit`]).
+    pub fn note_rungs(&mut self, rungs: Option<Rungs>) {
+        self.send_limit.note_rungs(rungs);
     }
 
     /// FR-35 — the learned ceiling (0 = nothing learned or seeded), for the
@@ -1146,6 +1161,23 @@ impl RateGovernor {
         // source, and so does each floor stage: the line that reports a move
         // the bound made names the stage whose number was in force.
         let (plan_bps, mut ceiling_src) = (ceiling_bps, CeilingSource::Plan);
+        // #5485 — first, and the floor with it: `set_ceiling` raises a
+        // ceiling to its floor, and a large direct desktop's stands at 3 Mbps.
+        let (ceiling_bps, floor_bps) = if constrained || !self.send_limit.acts() {
+            (ceiling_bps, floor_bps)
+        } else {
+            (
+                self.send_limit.under(ceiling_bps),
+                self.send_limit.under(floor_bps),
+            )
+        };
+        let limited_bps = ceiling_bps;
+        retag(
+            &mut ceiling_src,
+            plan_bps,
+            limited_bps,
+            CeilingSource::Limit,
+        );
         let ceiling_bps = if self.measured_ceiling
             && !constrained
             && let Some(g) = self.goodput.estimate_bps(now)
@@ -1154,7 +1186,12 @@ impl RateGovernor {
         } else {
             ceiling_bps
         };
-        retag(&mut ceiling_src, plan_bps, ceiling_bps, CeilingSource::Pipe);
+        retag(
+            &mut ceiling_src,
+            limited_bps,
+            ceiling_bps,
+            CeilingSource::Pipe,
+        );
         // FR-59 P3 — the viewer's arrival rate, while it is still live.
         // Expired here rather than at the window fold because a viewer that
         // goes SILENT is silent, not congested, and the fold only runs when
@@ -3541,6 +3578,36 @@ mod tests {
         );
     }
 
+    /// #5485 — while loss limits what SCTP sends, a direct session makes 85 %
+    /// of that and no more, whatever its plan and its floor say, and it says
+    /// why. A relayed one has its own bounds.
+    #[test]
+    fn a_direct_ceiling_and_its_floor_stay_under_the_limit_by_loss() {
+        const FLOOR: u32 = 3_000_000;
+        let t0 = Instant::now();
+        let mut g = gov(t0);
+        let open = g.pre_encode_tick(CEILING, FLOOR, false, DEPTH, t0).unwrap();
+        assert_eq!(open.bps, CEILING);
+
+        g.note_send_limit(2_000_000, t0);
+        assert_eq!(g.effective_ceiling(CEILING, false), 1_700_000);
+        assert_eq!(g.ceiling_for(CEILING, false), 1_700_000);
+        assert_eq!(g.ceiling_for(CEILING, true), CEILING, "relayed");
+        let t1 = t0 + Duration::from_secs(1);
+        let under = g.pre_encode_tick(CEILING, FLOOR, false, DEPTH, t1).unwrap();
+        assert_eq!(under.bps, 1_700_000);
+
+        // A limit over the ceiling changes nothing, nor one that let go.
+        for limit in [u64::MAX, 0] {
+            g.note_send_limit(limit, t1);
+            assert_eq!(g.effective_ceiling(CEILING, false), CEILING);
+        }
+        let mut relayed = gov(t0);
+        relayed.note_send_limit(2_000_000, t0);
+        let applied = relayed.pre_encode_tick(CEILING, FLOOR, true, DEPTH, t0);
+        assert_eq!(applied.unwrap().bps, CEILING);
+    }
+
     /// FR-59 P1 — the whole point, end to end: on a CONSTRAINED transport
     /// with a measured pipe far under the legibility floor, the AIMD is
     /// actually allowed to converge below `MIN_BITRATE_BPS`.
@@ -4594,7 +4661,14 @@ mod tests {
         use crate::encode::thread::stand_in::Counting;
         let start = Instant::now();
         let fresh = EncoderHandle::new(Counting::default(), false, "gate");
-        let used = EncoderHandle::new(Counting { frames: 1 }, false, "gate");
+        let used = EncoderHandle::new(
+            Counting {
+                frames: 1,
+                ..Default::default()
+            },
+            false,
+            "gate",
+        );
         let none: Option<&EncoderHandle<Counting>> = None;
         let mut fresh_counter = at_divisor_3(start);
         let a_fresh_counter: Vec<bool> = (0..3)
@@ -4646,7 +4720,10 @@ mod tests {
         use crate::encode::thread::stand_in::{Counting, frame};
         for threaded in [false, true] {
             let mut g = at_divisor_3(Instant::now());
-            let long_open = Counting { frames: 90 };
+            let long_open = Counting {
+                frames: 90,
+                ..Default::default()
+            };
             let mut encoder = Some(EncoderHandle::new(long_open, threaded, "done"));
             let (mut encoded, mut keys) = (Vec::new(), Vec::new());
             for pass in 0..12 {

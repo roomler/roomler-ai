@@ -12,6 +12,7 @@ use anyhow::Result;
 use super::encoder::{FfmpegEncoder, RateStats, RebuildSpec, RebuiltEncoder};
 use crate::capture::Frame;
 use crate::encode::EncodedPacket;
+use crate::encode::charge::Gate;
 use crate::encode::thread::{EncoderCaps, EncoderOps};
 
 /// The FFmpeg encoder as the pump sees it.
@@ -31,6 +32,12 @@ impl EncoderOps for FfmpegEncoder {
 
     fn encode_sync(&mut self, frame: &Frame) -> Result<Vec<EncodedPacket>> {
         FfmpegEncoder::encode_sync(self, frame)
+    }
+    fn encode_charged(&mut self, frame: &Frame, gate: Option<Gate>) -> Result<Vec<EncodedPacket>> {
+        FfmpegEncoder::encode_charged(self, frame, gate, std::time::Instant::now())
+    }
+    fn note_target(&mut self, bps: u32) {
+        FfmpegEncoder::note_target(self, bps)
     }
     fn set_bitrate(&mut self, bps: u32) {
         crate::encode::VideoEncoder::set_bitrate(self, bps)
@@ -55,6 +62,7 @@ impl EncoderOps for FfmpegEncoder {
             supports_dynamic_bitrate: self.supports_dynamic_bitrate(),
             reconfig_forces_idr: self.reconfig_forces_idr(),
             chroma444: self.chroma444(),
+            ladder: Some(self.ladder()),
         }
     }
     fn current_maxrate_bps(&self) -> u32 {
@@ -65,5 +73,8 @@ impl EncoderOps for FfmpegEncoder {
     }
     fn is_fresh(&self) -> bool {
         FfmpegEncoder::is_fresh(self)
+    }
+    fn gpu_form(&self) -> Option<crate::encode::gpu_form::GpuForm> {
+        FfmpegEncoder::gpu_form(self)
     }
 }

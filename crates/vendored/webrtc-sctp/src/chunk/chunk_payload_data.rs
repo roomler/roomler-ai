@@ -115,6 +115,8 @@ pub struct ChunkPayloadData {
     /// roomler (#5211): on tokio's clock, which a step of the wall clock does
     /// not move, and which the association's timers and its pacer run on.
     pub(crate) since: Instant,
+    /// roomler (#5424): its last transmission, on the same clock.
+    pub(crate) sent_at: Instant,
     /// number of transmission made for this chunk
     pub(crate) nsent: u32,
 
@@ -155,6 +157,7 @@ impl Default for ChunkPayloadData {
             acked: false,
             miss_indicator: 0,
             since: Instant::now(),
+            sent_at: Instant::now(), // roomler (#5424)
             nsent: 0,
             abandoned: Arc::new(AtomicBool::new(false)),
             all_inflight: Arc::new(AtomicBool::new(false)),
@@ -245,6 +248,7 @@ impl Chunk for ChunkPayloadData {
             acked: false,
             miss_indicator: 0,
             since: Instant::now(),
+            sent_at: Instant::now(), // roomler (#5424)
             nsent: 0,
             abandoned: Arc::new(AtomicBool::new(false)),
             all_inflight: Arc::new(AtomicBool::new(false)),
