@@ -109,7 +109,7 @@ async fn send(ws: &mut Ws, frame: Value) {
 /// Open a session from `client` to the device `exit_hex` over `transports`
 /// (the first is asked for) and, for quic-v1, make it live: the exit answers
 /// its setup with `rc:tunnel.quic.ready` and the client hears it relayed.
-async fn open_live(
+pub(crate) async fn open_live(
     client: &mut Ws,
     exit: &mut Ws,
     exit_hex: &str,

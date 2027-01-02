@@ -213,6 +213,19 @@ impl FleetLifecycle for NetworkHooks {
         }
     }
 
+    /// #5600 — a tunnel session to the agent or from it, but one that is kept
+    /// ([`crate::tunnel_resume`]) where the connection holds a window.
+    async fn a_tunnel_ends_with(&self, agent_id: ObjectId, kept: bool) -> bool {
+        let ends =
+            |sid: &ObjectId| !(kept && self.state.tunnel_kept.get(sid).is_some_and(|k| k.live));
+        let of = [
+            &self.state.tunnel_sessions_by_target_agent,
+            &self.state.tunnel_sessions_by_origin_agent,
+        ];
+        of.iter()
+            .any(|of| of.get(&agent_id).is_some_and(|ids| ids.iter().any(ends)))
+    }
+
     /// FR-128 — the far-TURN reach of the session's two ends: the target, and
     /// the browser through every device it runs on (D8, [`browser_reach`]).
     async fn far_turn_udp(

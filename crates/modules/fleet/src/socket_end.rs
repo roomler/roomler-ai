@@ -68,6 +68,9 @@ pub(crate) enum SocketEnd {
     /// left the Hub, its writer was given the typed goodbye and the close
     /// frame, and the read loop never ran.
     Refused,
+    /// #5600 — what the device said of itself was lost while the database was away, and
+    /// its next connection says it anew ([`crate::said_in_vain`]).
+    SaidInVain,
     /// FR-162 P1 — the socket budget ended it: its device held more sockets
     /// that had said no hello than its number, and this was the oldest of
     /// them. Only a socket before its hello ends so, and nothing was
@@ -113,6 +116,7 @@ impl SocketEnd {
             SocketEnd::Writer(Some(WriteEnd::QueueClosed)) => "queue_closed",
             SocketEnd::Writer(None) => "writer_panicked",
             SocketEnd::Refused => "refused",
+            SocketEnd::SaidInVain => "said_in_vain",
             SocketEnd::Budget => "budget",
         }
     }

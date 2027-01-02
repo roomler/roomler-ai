@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod agent_crash;
 pub mod agent_log;
+pub mod away;
 pub mod base;
 pub mod billing_event;
 pub mod config_audit;

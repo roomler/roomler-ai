@@ -263,22 +263,19 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 key_epoch,
                 detail,
             } => {
-                let state = state.clone();
-                let (tenant_id, agent_id) = (ctx.tenant_id, ctx.agent_id);
-                tokio::spawn(async move {
-                    record_key_rotation_report(
-                        &state,
-                        tenant_id,
-                        agent_id,
-                        request_id,
-                        outcome,
-                        old_public_key,
-                        new_public_key,
-                        key_epoch,
-                        detail,
-                    )
-                    .await;
-                });
+                // #5600 — awaited: a report that is lost leaves its mark on the connection.
+                record_key_rotation_report(
+                    state,
+                    ctx.tenant_id,
+                    ctx.agent_id,
+                    request_id,
+                    outcome,
+                    old_public_key,
+                    new_public_key,
+                    key_epoch,
+                    detail,
+                )
+                .await;
                 None
             }
             other => Some(other),

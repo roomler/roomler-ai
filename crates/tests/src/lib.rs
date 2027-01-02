@@ -195,6 +195,9 @@ mod billing_tests;
 mod cluster_tests;
 #[cfg(test)]
 mod cors_tests;
+/// #5600 — a server whose database does not answer still answers its devices.
+#[cfg(test)]
+mod database_away_tests;
 /// #4600 — the DERP socket's receive deadline on real servers: a node gone
 /// silent is ended and its registration let go, a healthy idle node stays, a
 /// socket that never registers is ended, and the end of an old socket leaves a
@@ -533,6 +536,10 @@ mod role_reconcile_tests;
 mod role_tests;
 #[cfg(test)]
 mod room_visibility_tests;
+/// #5600 — what a device said while the database was away, and the one end of its
+/// connection that makes it say it again.
+#[cfg(test)]
+mod said_in_vain_tests;
 /// #3950 — the seat check's follow-ups: a document that does not decode costs
 /// only the seats it bears on their verdict, the room guard decides each end,
 /// a pass ends only the seats it read, and an ended seat settles its call once.
