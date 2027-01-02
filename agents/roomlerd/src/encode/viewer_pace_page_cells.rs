@@ -365,17 +365,14 @@ fn a_movement_on_a_screen_that_is_never_still_loses_none_either() {
     no_fewer_in_movement(27.0);
 }
 
-/// A viewer that was slow for a while in motion; then ten minutes of a still screen; then
-/// nothing is slow any more, and the work is two seconds of scrolling in every ten. Today
-/// is at the full rate from its first frame. The path is within a twentieth of that, in
-/// the first movement as in each of three minutes: a limit does not outlive the pause.
-#[test]
-fn a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it() {
+/// A viewer good for `limit` for `slow` seconds of motion; then ten minutes of a still
+/// screen; then nothing is slow any more but the first 1.5 s, in which it is good for
+/// `wakes`, and the work is two seconds of scrolling in every ten. What is wrong: where the
+/// path sends over a twentieth less than today in the first movement or in one of three
+/// minutes, the first `skip` of these four left out.
+fn after_a_long_pause(cases: &[(u32, f64, f64, f64)], skip: usize) -> Vec<String> {
     let mut wrong = Vec::new();
-    for (fps, limit, slow) in [(60, 20.0, 60.0), (60, 40.0, 60.0), (120, 50.0, 60.0)]
-        .into_iter()
-        .chain([(60, 20.0, 20.0), (60, 20.0, 34.0)])
-    {
+    for &(fps, limit, slow, wakes) in cases {
         let (ends, work) = (20_000.0 + slow * 1000.0, 620_000.0 + slow * 1000.0);
         let scrolls = |ms: f64| ms >= work && (ms - work) % 10_000.0 < 2000.0;
         for phase in 0..PHASES {
@@ -388,6 +385,8 @@ fn a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it() {
                         decode: &|ms| {
                             if (20_000.0..ends).contains(&ms) {
                                 1000.0 / limit
+                            } else if (work..work + 1500.0).contains(&ms) {
+                                1000.0 / wakes
                             } else {
                                 0.5
                             }
@@ -412,15 +411,39 @@ fn a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it() {
                 ]
             });
             let read = format!(
-                "{fps}, {limit} a second for {slow} s, phase {phase}: today {today:.1?}, on the \
-                 path {paced:.1?}"
+                "{fps}, {limit} a second for {slow} s, wakes at {wakes}, phase {phase}: today \
+                 {today:.1?}, on the path {paced:.1?}"
             );
             println!("{read}");
-            if (0..4).any(|i| paced[i] < 0.95 * today[i]) {
+            if (skip..4).any(|i| paced[i] < 0.95 * today[i]) {
                 wrong.push(read);
             }
         }
     }
+    wrong
+}
+
+/// Today is at the full rate from the first frame after the pause, and so is the path: a
+/// limit does not outlive it.
+#[test]
+fn a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it() {
+    let cases = [(60, 20.0), (60, 40.0), (120, 50.0)].map(|(fps, limit)| (fps, limit, 60.0, 2e3));
+    let wrong = after_a_long_pause(&cases, 0);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let wrong = after_a_long_pause(&[(60, 20.0, 20.0, 2e3), (60, 20.0, 34.0, 2e3)], 0);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Nor does it where the first movement begins slowly: the decoder wakes, or a large key
+/// frame comes. From the second minute on the path is where today is.
+#[test]
+fn a_slow_start_after_a_long_pause_does_not_bring_the_old_limit_back() {
+    let cases = [
+        (60, 20.0, 60.0, 20.0),
+        (60, 40.0, 60.0, 20.0),
+        (120, 50.0, 60.0, 30.0),
+    ];
+    let wrong = after_a_long_pause(&cases, 2);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

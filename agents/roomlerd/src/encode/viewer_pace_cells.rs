@@ -1222,28 +1222,86 @@ fn a_limit_from_before_a_long_still_screen_is_tried_at_the_full_rate() {
     assert_eq!(after(2)[..2], [15, 30], "two reports do not end it");
 }
 
-/// Where the limit still stands, the trial costs one spell and nothing else: the rest,
-/// the wait and what of it had passed are as they were.
+/// The caps over five minutes of motion at a viewer good for 41, whose limit is sure and
+/// whose wait has begun, after `says`.
+fn with_a_sure_limit(says: &[(u32, bool)]) -> Vec<u32> {
+    let fails = [&times(2, &[(42, false)])[..], &times(2, &[(40, true)])].concat();
+    let sure = [&A_LIMIT[..], &TRIES, &fails, &[(21, false)]].concat();
+    in_motion(&mut paced(&[&sure[..], says].concat()), 41, 300)
+}
+
+/// Where the limit still stands, a trial costs one spell and nothing else: the rest, the
+/// wait and what of it had passed are as they were. So after one, and after a second.
 #[test]
 fn a_limit_that_stands_is_as_it_was_after_its_trial() {
-    let fails = [
-        (42, false),
-        (42, false),
-        (40, true),
-        (40, true),
-        (21, false),
-    ];
-    let sure = [&A_LIMIT[..], &TRIES, &fails].concat();
-    let trial = [
-        &times(301, &[A_STILL_SECOND])[..],
+    let spell = [(20, true), (20, false)];
+    let moves = with_a_sure_limit(&[]);
+    assert!(moves.iter().any(|&cap| cap > 41), "it tries: {moves:?}");
+    let one = [&times(301, &[A_STILL_SECOND])[..], &spell].concat();
+    assert_eq!(with_a_sure_limit(&one), moves);
+    let two = [&one[..], &times(3, &[A_STILL_SECOND]), &spell].concat();
+    assert_eq!(with_a_sure_limit(&two), moves, "a second trial");
+}
+
+/// And where the next long pause comes before the trial is over: what had passed of the
+/// wait is not what the trial put there.
+#[test]
+fn a_long_pause_within_a_trial_leaves_the_wait_alone() {
+    let pause = times(301, &[A_STILL_SECOND]);
+    let says = [
+        &pause[..],
+        &[(60, false)],
+        &pause,
         &[(20, true), (20, false)],
     ]
     .concat();
-    let mut without = paced(&sure);
-    let mut with = paced(&[&sure[..], &trial].concat());
-    let moves = in_motion(&mut without, 41, 300);
-    assert!(moves.iter().any(|&cap| cap > 41), "it tries: {moves:?}");
-    assert_eq!(in_motion(&mut with, 41, 300), moves);
+    assert_eq!(with_a_sure_limit(&says), with_a_sure_limit(&[]));
+}
+
+/// A trial that fails as a movement opens may have met no more than a slow start. It gets
+/// one more with the still screen after that movement, and the limit ends if that one holds,
+/// though the three reports that take it come from three movements. Two are all.
+#[test]
+fn a_slow_start_after_a_long_still_screen_gets_one_more_trial() {
+    let slow = [(20, false), (20, true), (15, false)];
+    let still = |n| times(n, &[A_STILL_SECOND]);
+    let old = [&A_LIMIT[..5], &still(301)].concat();
+    let after = |says: &[&[(u32, bool)]]| {
+        caps_after(&[&old[..], &says.concat()].concat())[old.len()..].to_vec()
+    };
+    let rest = after(&[&slow, &[(30, false)], &still(2)]);
+    assert_eq!(
+        rest,
+        [60, 15, 30, 30, 30, 60],
+        "the movement goes on at the rest"
+    );
+    let cut = after(&[&slow[..2], &times(2, &[(7, false)]), &still(1)]);
+    assert_eq!(cut, [60, 15, 15, 30, 60], "or ends in the cut");
+    let took = [&[(60, false)][..], &still(3)].concat();
+    let holds = after(&[&slow, &still(3), &times(3, &took), &A_LIMIT]);
+    assert_eq!(
+        holds[18..],
+        [30, 60, 60, 30, 30, 30, 60],
+        "no limit is left"
+    );
+    let fails = after(&[&slow, &still(3), &slow, &still(200)]);
+    assert_eq!(fails[6..9], [60, 15, 30], "{fails:?}");
+    assert!(fails[9..].iter().all(|&cap| cap == 30), "two are all");
+    let anew = after(&[&slow, &still(303), &slow, &still(3)]);
+    assert_eq!(anew.last(), Some(&60), "until the next long still screen");
+}
+
+/// Only a spell that opened a movement gets it: not one after a report that had taken the
+/// full rate. A still screen between the two opens a movement again.
+#[test]
+fn a_trial_that_fails_later_in_a_movement_gets_no_second_one() {
+    let spell = [(20, false), (20, true), (15, false)];
+    let ends = |between| {
+        let still = |n| times(n, &[A_STILL_SECOND]);
+        let says = [&A_LIMIT[..5], &still(301), &[(60, false)], &still(between)].concat();
+        caps_after(&[&says[..], &spell, &still(9)].concat()).pop()
+    };
+    assert_eq!((ends(0), ends(2)), (Some(30), Some(60)));
 }
 
 /// A pause may fall into a try. The trial takes its place, and if that fails the try
