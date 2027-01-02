@@ -32,6 +32,7 @@
 //!
 //! Dropping the forwarder stops its runtime, which closes its sockets.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,6 +77,8 @@ enum Loss {
 
 #[derive(Default)]
 struct Shared {
+    /// How many of each command came by.
+    sent: Mutex<HashMap<String, u64>>,
     /// What is held now.
     holds: Mutex<Vec<Hold>>,
     /// What is lost next, each once.
@@ -200,11 +203,21 @@ impl MongoStall {
         self.lose(command, collection, Loss::Answer);
     }
 
+    /// [`lose_request`](Self::lose_request), of the next one whose filter has every
+    /// field of `filter`, as in [`hold_where`](Self::hold_where).
+    pub fn lose_request_where(&self, command: &str, collection: &str, filter: Document) {
+        self.lose_where(command, collection, filter, Loss::Request);
+    }
+
     fn lose(&self, command: &str, collection: &str, loss: Loss) {
+        self.lose_where(command, collection, Document::new(), loss);
+    }
+
+    fn lose_where(&self, command: &str, collection: &str, filter: Document, loss: Loss) {
         let which = Hold {
             command: command.to_string(),
             collection: collection.to_string(),
-            filter: Document::new(),
+            filter,
         };
         let mut losses = self.shared.losses.lock().expect("losses");
         losses.push((which, loss));
@@ -225,6 +238,12 @@ impl MongoStall {
     /// command a test names was sent.
     pub fn held(&self) -> u64 {
         self.shared.held.load(Ordering::SeqCst)
+    }
+
+    /// How many messages of `command` the server has sent so far.
+    pub fn sent(&self, command: &str) -> u64 {
+        let sent = self.shared.sent.lock().expect("sent");
+        sent.get(command).copied().unwrap_or(0)
     }
 
     /// How many held messages wait for a release now.
@@ -321,6 +340,10 @@ async fn up(
             return;
         }
         let sent = command_of(&message);
+        if let Some(sent) = &sent {
+            let mut counts = shared.sent.lock().expect("sent");
+            *counts.entry(sent.command.clone()).or_default() += 1;
+        }
         if let Some(sent) = &sent
             && shared.holds(sent)
         {

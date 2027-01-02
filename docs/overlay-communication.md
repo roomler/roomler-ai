@@ -175,8 +175,8 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3861`,
-  called at `:655`). A removed or missing owner row, one that cannot be read,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3757`,
+  called at `:656`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
 - **A device's removal releases the machine's node again after its row.**
@@ -186,7 +186,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:2069`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:2023`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -1434,7 +1434,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2913`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2851`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are

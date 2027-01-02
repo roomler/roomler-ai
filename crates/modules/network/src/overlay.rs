@@ -60,6 +60,7 @@ use roomler_core::turn::build_turn_config;
 
 use crate::{
     NetworkState,
+    network_view::NetworkView,
     relay_marks::{self, LiveNodes},
     tunnel::Pushed,
 };
@@ -670,34 +671,28 @@ async fn handle_overlay_join(
         );
     }
 
-    let all = match state
-        .overlay_nodes
-        .list_active_in_network(tenant_id, network_id)
-        .await
-    {
+    // One reading for the joiner's list and for what its peers hear of it. It
+    // comes after the joiner's own row was written, so the row is in it.
+    let view = match NetworkView::read(state, tenant_id, network_id).await {
         Ok(v) => v,
         Err(e) => {
-            warn!(%tenant_id, %e, "overlay.join: peer list failed");
+            warn!(%tenant_id, %e, "overlay.join: the network could not be read");
             return true;
         }
     };
+    let Some(self_node) = self_node.id.and_then(|id| view.node(id)) else {
+        debug!(%tenant_id, node = ?self_node.id, "overlay.join: the node left the network while it joined");
+        return true;
+    };
 
     let epoch = next_epoch();
-    // P9 — presence: ghost rows (clean-leave Offline, or an agent whose
-    // heartbeat went stale) ship `reachable = false` in the FULL netmap
-    // instead of resurrecting as dialable peers on every rejoin.
-    let reach = reachability(state, &all).await;
     // Overlay ACL — the joiner's view is shaped for the JOINER. This half is
     // naturally per-recipient because the full netmap is built for exactly one
     // node; the delta fan-out below is the half that had to be un-broadcast.
     // FR-84 D5a — the shaping is `shape_full_netmap`, shared with the
     // device's own `/api/agent/self/devices` listing so that list can never
     // show a peer the netmap withholds.
-    let ShapedNetmap {
-        acl,
-        self_src: joiner_src,
-        peers,
-    } = shape_full_netmap(state, &self_node, &all, &reach).await;
+    let peers = shape_full_netmap(&view, self_node);
 
     // FR-40 — stamp what this device PRESENTED, as verified above, onto its
     // agent row: the server's own record of the device's current overlay
@@ -729,7 +724,7 @@ async fn handle_overlay_join(
     // pubkey, so it would otherwise stay stale (fail-open) for that node until
     // the next policy edit. Spawned: it re-reads every node, and the joiner must
     // not wait on that to get its netmap.
-    if acl.gating() {
+    if view.acl().gating() {
         let st = state.clone();
         tokio::spawn(async move {
             super::derp_acl::rebuild(&st, tenant_id, network_id).await;
@@ -758,7 +753,7 @@ async fn handle_overlay_join(
     // Full netmap → joiner. Its verdicts are stamped at the push (#5321): the
     // reads above came after the rows were shaped, and a pin that changed in
     // between has told the joiner already.
-    push_stamped(state, &self_node, &all, peers, false, |peers| {
+    push_stamped(state, self_node, view.nodes(), peers, false, |peers| {
         ServerMsg::OverlayNetmap {
             self_ip: self_node.overlay_ip.clone(),
             network: OverlayNetworkInfo {
@@ -804,37 +799,7 @@ async fn handle_overlay_join(
     // `removes` rather than mere omission: omitting a peer (or shipping
     // `reachable: false`) is a no-op against an already-installed peer — only
     // the removes branch tears down the WG peer, its route and its carrier.
-    let fan_roles = CompileRoles::new(self_node.tenant_id);
-    let live = LiveNodes::of(&all);
-    let mut fanned = FanCount::default();
-    for peer in all.iter().filter(|n| n.id != self_node.id) {
-        let peer_src = overlay_source_of(state, peer, &fan_roles).await;
-        // The shaped peer here is the JOINER, whose identity we already have.
-        let joiner_ingress = acl.enforcing().then_some(&joiner_src);
-        // U2 — this recipient's edge is `peer → self_node` (the joiner).
-        let verdict = server_relay_verdict(state, peer, &self_node);
-        let (upserts, removes) =
-            match shape_peer(&acl, &peer_src, &self_node, joiner_ingress, true, &live) {
-                Some(mut u) => {
-                    u.relay_strategy = verdict;
-                    (vec![u], vec![])
-                }
-                None => (vec![], vec![self_node.id.unwrap_or_default()]),
-            };
-        fanned.note(
-            push_to_node(
-                state,
-                &peer.node_ref,
-                ServerMsg::OverlayNetmapDelta {
-                    epoch,
-                    upserts,
-                    removes,
-                },
-                true,
-            )
-            .await,
-        );
-    }
+    let fanned = fan_row(state, &view, self_node, true, epoch).await;
     // #4402 — one line for the pass, with its counts.
     if fanned.peers() > 0 {
         debug!(
@@ -854,7 +819,7 @@ async fn handle_overlay_join(
     // can't resume the broken TURN tier against a still-pinned peer. This is
     // the ONLY re-delivery path a single-relay DIALER has — it never sends a
     // relay_request, so it can't pick the pin back up reactively.
-    repush_forced_pairs_on_join(state, &self_node).await;
+    repush_forced_pairs_on_join(state, self_node).await;
     true
 }
 
@@ -1024,11 +989,8 @@ async fn handle_overlay_endpoints(
         return;
     }
 
-    let mut updated = self_node;
-    updated.endpoints = candidates;
-    updated.relay_for = relay_for;
     let epoch = next_epoch();
-    fan_upsert_shaped(state, &updated, epoch, true).await;
+    fan_upsert_shaped(state, &self_node, epoch, Some(true)).await;
 }
 
 /// NAT-traversal Phase B/C — the node trickled its server-reflexive (srflx)
@@ -1068,12 +1030,8 @@ async fn handle_overlay_srflx(
         return;
     }
 
-    let mut updated = self_node;
-    updated.srflx_endpoints = candidates;
-    updated.srflx_nat = nat;
-    updated.udp_dialer_ok = udp_dialer_ok;
     let epoch = next_epoch();
-    fan_upsert_shaped(state, &updated, epoch, true).await;
+    fan_upsert_shaped(state, &self_node, epoch, Some(true)).await;
 }
 
 /// Phase B (overlay v3) — store a node's measured capability vector and fan
@@ -1107,11 +1065,8 @@ async fn handle_overlay_netcheck(
         warn!(%self_id, %e, "overlay.netcheck: store failed");
         return;
     }
-    let mut updated = self_node;
-    updated.caps = Some(caps);
-    updated.caps_measured_at = Some(bson::DateTime::now());
     let epoch = next_epoch();
-    fan_upsert_shaped(state, &updated, epoch, true).await;
+    fan_upsert_shaped(state, &self_node, epoch, Some(true)).await;
 }
 
 /// Phase B — the freshness gate: a vector older than 3× the measurement
@@ -1166,7 +1121,7 @@ pub async fn handle_overlay_leave(state: &NetworkState, ident: NodeIdentity) {
     // their next rejoin — which is the same goal P9 pursued from the join
     // side. `removes` keeps its one honest producer, `release_overlay_node`:
     // a device that was actually released does disappear.
-    fan_upsert_shaped(state, &self_node, epoch, false).await;
+    fan_upsert_shaped(state, &self_node, epoch, Some(false)).await;
 }
 
 /// U1 — the requester's self-reported evidence riding a relay request. All
@@ -1957,8 +1912,7 @@ pub async fn refan_networks(state: &NetworkState, networks: &[ObjectId]) {
 pub async fn refan_node(state: &NetworkState, node: &OverlayNode) {
     // P9 — an out-of-band refan (admin route approval) can target a node
     // that is currently offline; carry its real presence, not a blanket true.
-    let reach = reachability(state, std::slice::from_ref(node)).await;
-    fan_upsert_shaped(state, node, next_epoch(), is_reachable(&reach, node)).await;
+    fan_upsert_shaped(state, node, next_epoch(), None).await;
 }
 
 /// Propagate a fleet-level device rename onto the device's live overlay node:
@@ -2286,27 +2240,30 @@ pub async fn release_overlay_node_for(
 /// being skipped — omitting a peer from a delta (or shipping it with
 /// `reachable: false`) does NOT tear down an already-installed peer; only the
 /// removes branch drops the WG peer, its route and its carrier.
-async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64, reachable: bool) {
-    let peers = match state
-        .overlay_nodes
-        .list_active_in_network(node.tenant_id, node.network_id)
-        .await
-    {
+///
+/// The row told is the reading's own, which comes after the write that made
+/// the change; a node that is not in its network any more has nothing told
+/// about it here. `there` is what the caller knows of the node's presence (the
+/// sender of a message is there, whatever its heartbeat says), `None` when it
+/// knows nothing.
+async fn fan_upsert_shaped(
+    state: &NetworkState,
+    node: &OverlayNode,
+    epoch: u64,
+    there: Option<bool>,
+) {
+    let view = match NetworkView::read(state, node.tenant_id, node.network_id).await {
         Ok(v) => v,
         Err(e) => {
-            warn!(%e, "overlay: peer list for delta fan-out failed");
+            warn!(%e, "overlay: the network could not be read for a delta fan-out");
             return;
         }
     };
-    let acl = load_acl(state, node.tenant_id).await;
-    let roles = CompileRoles::new(node.tenant_id);
-    // P4 — the fanned node is the SHAPED peer for every recipient, so its
-    // identity is resolved once, not per recipient.
-    let node_src = if acl.enforcing() {
-        Some(overlay_source_of(state, node, &roles).await)
-    } else {
-        None
+    let Some(node) = node.id.and_then(|id| view.node(id)) else {
+        return;
     };
+    let reachable = there.unwrap_or_else(|| view.is_there(node));
+    let fanned = fan_row(state, &view, node, reachable, epoch).await;
     // D0 (overlay v3) — the REVERSE direction. This fan re-stamps the
     // `peer → changed-node` verdict for every recipient, but the changed
     // node itself would receive nothing — so after a one-sided change its
@@ -2318,61 +2275,13 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
     // delta re-stamping its outgoing edges whenever it is present and
     // U2-capable (verdicts are the only per-edge data its change moves;
     // pre-U2 nodes ignore stamps, so the delta would be pure noise there).
-    let reverse = reachable && node.supports_server_relay_strategy;
-    let (node_recip_src, peer_reach) = if reverse {
-        (
-            Some(overlay_source_of(state, node, &roles).await),
-            reachability(state, &peers).await,
-        )
+    // Its rows are the ones its full netmap would carry: the same rules, and
+    // each peer's real presence. The verdicts come with the push (#5321).
+    let reverse_rows = if reachable && node.supports_server_relay_strategy {
+        shape_full_netmap(&view, node)
     } else {
-        (None, HashMap::new())
+        Vec::new()
     };
-    let live = LiveNodes::of(&peers);
-    let mut reverse_rows: Vec<NetmapPeer> = Vec::new();
-    let mut fanned = FanCount::default();
-    for peer in peers.iter().filter(|p| p.id != node.id) {
-        let src = overlay_source_of(state, peer, &roles).await;
-        // U2 — the edge is `recipient=peer → this fanned node`; both full
-        // rows are in hand, so stamp the server verdict onto the shaped peer.
-        let verdict = server_relay_verdict(state, peer, node);
-        let (upserts, removes) =
-            match shape_peer(&acl, &src, node, node_src.as_ref(), reachable, &live) {
-                Some(mut u) => {
-                    u.relay_strategy = verdict;
-                    (vec![u], vec![])
-                }
-                None => (vec![], vec![node.id.unwrap_or_default()]),
-            };
-        fanned.note(
-            push_to_node(
-                state,
-                &peer.node_ref,
-                ServerMsg::OverlayNetmapDelta {
-                    epoch,
-                    upserts,
-                    removes,
-                },
-                true,
-            )
-            .await,
-        );
-        // D0 — the mirror row for the changed node: recipient=node,
-        // shaped=peer. Same shaping rules as any row toward `node` (ACL from
-        // its source; the peer's real presence, not the changed node's). The
-        // verdict for the `node → peer` edge comes with the push: the reads for
-        // the peers behind this one are still to come (#5321).
-        if let Some(rsrc) = node_recip_src.as_ref() {
-            let peer_src_arg = if acl.enforcing() { Some(&src) } else { None };
-            reverse_rows.extend(shape_peer(
-                &acl,
-                rsrc,
-                peer,
-                peer_src_arg,
-                is_reachable(&peer_reach, peer),
-                &live,
-            ));
-        }
-    }
     // #4402 — the D0 push's rows and what became of it ride the pass's line.
     let reverse_count = reverse_rows.len();
     let mut reverse = None;
@@ -2384,7 +2293,7 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
             "overlay: reverse verdict delta — re-stamping the changed node's outgoing edges (D0)"
         );
         reverse = Some(
-            push_stamped(state, node, &peers, reverse_rows, true, |upserts| {
+            push_stamped(state, node, view.nodes(), reverse_rows, true, |upserts| {
                 ServerMsg::OverlayNetmapDelta {
                     epoch,
                     upserts,
@@ -2410,6 +2319,35 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
             "overlay: delta fanned out"
         );
     }
+}
+
+/// Tell every other node of the network about `node`, each one what it may see
+/// of it, with the relay verdict for its own edge to the node (U2). Nothing is
+/// read here: the reading has it all.
+async fn fan_row(
+    state: &NetworkState,
+    view: &NetworkView,
+    node: &OverlayNode,
+    there: bool,
+    epoch: u64,
+) -> FanCount {
+    let mut fanned = FanCount::default();
+    for peer in view.nodes().iter().filter(|p| p.id != node.id) {
+        let (upserts, removes) = match view.row(peer, node, there) {
+            Some(mut u) => {
+                u.relay_strategy = server_relay_verdict(state, peer, node);
+                (vec![u], vec![])
+            }
+            None => (vec![], vec![node.id.unwrap_or_default()]),
+        };
+        let delta = ServerMsg::OverlayNetmapDelta {
+            epoch,
+            upserts,
+            removes,
+        };
+        fanned.note(push_to_node(state, &peer.node_ref, delta, true).await);
+    }
+    fanned
 }
 
 /// #5321 — push `rows`, about nodes that are all in `nodes`, to `to`, each with the relay
@@ -2886,7 +2824,7 @@ async fn unique_node_name(
 /// ~30 s ([`roomler_ai_services::dao::AgentDao::touch_heartbeat`]); 120 s =
 /// four missed beats, tolerant of a transient stall but killing day-old
 /// ghosts on the first netmap that carries them.
-const NODE_STALE_AFTER_MS: i64 = 120_000;
+pub(crate) const NODE_STALE_AFTER_MS: i64 = 120_000;
 
 /// P9 — presence for the netmap: `reachable = false` for a row that cleanly
 /// left (status `Offline` — the leave handler's mark) or whose backing
@@ -2921,19 +2859,20 @@ pub async fn reachability(state: &NetworkState, nodes: &[OverlayNode]) -> HashMa
     };
     nodes
         .iter()
-        .filter_map(|n| {
-            let id = n.id?;
-            let up = matches!(n.status, AgentStatus::Online)
-                && match &n.node_ref {
-                    NodeRef::Agent { agent_id } => fresh
-                        .as_ref()
-                        .map(|m| m.get(agent_id).copied().unwrap_or(false))
-                        .unwrap_or(true),
-                    NodeRef::TunnelClient { .. } => true,
-                };
-            Some((id, up))
-        })
+        .filter_map(|n| Some((n.id?, is_up(n, fresh.as_ref()))))
         .collect()
+}
+
+/// [`reachability`]'s verdict on one node, from which agents were heard lately
+/// (`None`: not known, so each of them counts as heard).
+pub(crate) fn is_up(node: &OverlayNode, fresh: Option<&HashMap<ObjectId, bool>>) -> bool {
+    matches!(node.status, AgentStatus::Online)
+        && match &node.node_ref {
+            NodeRef::Agent { agent_id } => {
+                fresh.is_none_or(|m| m.get(agent_id).copied().unwrap_or(false))
+            }
+            NodeRef::TunnelClient { .. } => true,
+        }
 }
 
 /// The `reachable` a node's netmap row ships, from a [`reachability`] map.
@@ -3482,21 +3421,10 @@ fn relay_verdict_core(
     RelayStrategyWire::BothAllocate
 }
 
-/// What [`shape_full_netmap`] produced for one node: the peers its full
-/// netmap carries, plus the ACL posture and the node's own identity the
-/// shaping was made under — the join path keeps using both after the full
-/// netmap (the delta fan-out compiles the joiner's ingress rules from
-/// `self_src`; the DERP allow-table refresh keys on `acl.gating()`).
-pub struct ShapedNetmap {
-    pub acl: AclCtx,
-    pub self_src: OverlaySource,
-    pub peers: Vec<NetmapPeer>,
-}
-
-/// The full netmap ONE node receives: every live peer in `all` (self
-/// excluded), shaped for that node under the tenant's ACL posture, with the
-/// presence verdict from `reach`. The relay-tier verdict per edge is not in it:
-/// the join path sends with [`push_stamped`], which adds that last (#5321).
+/// The full netmap ONE node receives: every live peer in `view` (self
+/// excluded), shaped for that node under the tenant's ACL posture, each with
+/// its presence. The relay-tier verdict per edge is not in it: the join path
+/// sends with [`push_stamped`], which adds that last (#5321).
 ///
 /// This is the join path's shaping, verbatim (`handle_overlay_join` calls it),
 /// extracted in FR-84 D5a because the device's own listing
@@ -3506,51 +3434,19 @@ pub struct ShapedNetmap {
 /// netmap withholds. The semantics therefore fall out of [`shape_peer`]:
 /// `off` and `warn` return every live peer, `enforce` only the visible set.
 ///
-/// ⚠️ `load_acl` goes through `get_or_create`, which can ALLOCATE a network
-/// row (and, with blocks on, carve a block) for a tenant that has none. A
-/// read-only caller must find the tenant's network and this node's live row
-/// first — both of which the join path has by construction — and call this
-/// only then. `self_node` must be a LIVE row of `all`'s network.
-pub async fn shape_full_netmap(
-    state: &NetworkState,
-    self_node: &OverlayNode,
-    all: &[OverlayNode],
-    reach: &HashMap<ObjectId, bool>,
-) -> ShapedNetmap {
-    let acl = load_acl(state, self_node.tenant_id).await;
-    let roles = CompileRoles::new(self_node.tenant_id);
-    let self_src = overlay_source_of(state, self_node, &roles).await;
-    let live = LiveNodes::of(all);
-    let mut peers: Vec<NetmapPeer> = Vec::new();
-    for n in all.iter().filter(|n| n.id != self_node.id) {
-        // P4 — resolving the peer's own identity costs up to 2 reads, so do it
-        // ONLY when the tenant is enforcing and the rules will actually ship.
-        // An `off`/`warn` tenant's join path is unchanged.
-        let peer_src = if acl.enforcing() {
-            Some(overlay_source_of(state, n, &roles).await)
-        } else {
-            None
-        };
-        peers.extend(shape_peer(
-            &acl,
-            &self_src,
-            n,
-            peer_src.as_ref(),
-            is_reachable(reach, n),
-            &live,
-        ));
-    }
-    ShapedNetmap {
-        acl,
-        self_src,
-        peers,
-    }
+/// `self_node` must be a LIVE row of `view`'s network.
+pub fn shape_full_netmap(view: &NetworkView, self_node: &OverlayNode) -> Vec<NetmapPeer> {
+    view.nodes()
+        .iter()
+        .filter(|n| n.id != self_node.id)
+        .filter_map(|n| view.row(self_node, n, view.is_there(n)))
+        .collect()
 }
 
 /// `peer`'s row as the node behind `src` gets it, or `None` when it may not see
 /// the peer. Whatever the ACL says, a relay address that `peer` allocated for
 /// others is left out (#5309); `live` is who is in the network now.
-fn shape_peer(
+pub(crate) fn shape_peer(
     acl: &AclCtx,
     src: &OverlaySource,
     peer: &OverlayNode,
@@ -4094,7 +3990,7 @@ pub async fn settle_join_against_owner(
 /// there, `None` for no membership). The owner counts for `UserId` selectors
 /// only while a member, and `RoleId` selectors see the roles held there. At
 /// the end of the file so no anchor above moves.
-fn counted(
+pub(crate) fn counted(
     owner: Option<ObjectId>,
     held: Option<Vec<ObjectId>>,
 ) -> (Option<ObjectId>, Vec<ObjectId>) {

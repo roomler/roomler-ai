@@ -45,6 +45,7 @@ use tunnel_core::policy::{OverlayPeerRef, evaluate_overlay};
 
 use crate::NetworkState;
 use crate::derp_types::DerpPubKey;
+use crate::network_view::NetworkView;
 
 /// One network's relay permissions: `src_pubkey → {dst_pubkey}`.
 #[derive(Debug, Default)]
@@ -99,34 +100,26 @@ fn pubkey_of(node: &OverlayNode) -> Option<DerpPubKey> {
 /// changes and joins — never per datagram, and never on an endpoint trickle,
 /// which cannot change an ACL decision.
 pub async fn rebuild(state: &NetworkState, tenant_id: ObjectId, network_id: ObjectId) {
-    let acl = super::overlay::load_acl(state, tenant_id).await;
+    let view = match NetworkView::read(state, tenant_id, network_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            // Keep the PREVIOUS table rather than dropping to fail-open on a
+            // transient Mongo blip.
+            tracing::error!(%tenant_id, %e, "derp acl: the network could not be read; keeping the previous table");
+            return;
+        }
+    };
+    let (acl, nodes) = (view.acl(), view.nodes());
     // `Off` needs no table: `permits` would allow everything anyway, and
     // dropping the entry keeps a disabled tenant's memory at zero.
     if !acl.gating() {
         state.derp_acl.remove(&network_id);
         return;
     }
-    let nodes = match state
-        .overlay_nodes
-        .list_active_in_network(tenant_id, network_id)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            // Keep the PREVIOUS table rather than dropping to fail-open on a
-            // transient Mongo blip.
-            tracing::error!(%tenant_id, %e, "derp acl: node list failed; keeping the previous table");
-            return;
-        }
-    };
 
     // One `OverlaySource` per node (owner + roles), resolved once and reused
     // across the N² pair evaluation.
-    let roles = super::overlay::CompileRoles::new(tenant_id);
-    let mut sources = Vec::with_capacity(nodes.len());
-    for n in &nodes {
-        sources.push(super::overlay::overlay_source_of(state, n, &roles).await);
-    }
+    let sources: Vec<_> = nodes.iter().map(|n| view.source(n)).collect();
 
     let mut allow: HashMap<DerpPubKey, HashSet<DerpPubKey>> = HashMap::new();
     for (src_node, src) in nodes.iter().zip(&sources) {

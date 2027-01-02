@@ -32,22 +32,22 @@ const PASS: &str = "overlay: delta fanned out";
 /// The peers with no socket in each test's network.
 const OFFLINE: usize = 3;
 
-/// `n` overlay nodes in the tenant's network, each the node of an enrolled
+/// Overlay nodes in the tenant's network, one for each of `which`, each the node of an enrolled
 /// device that never connected. The agent rows are real, so the fan resolves
 /// each peer's owner as it does an offline device's; only the socket is
 /// missing.
-async fn offline_nodes(
+pub(crate) async fn offline_nodes(
     app: &TestApp,
     seeded: &SeededTenant,
     tag: &str,
-    n: usize,
+    which: std::ops::Range<usize>,
 ) -> Vec<OverlayNode> {
     let state = app.state.network();
     let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
     let net = state.overlay_networks.get_or_create(tid).await.unwrap();
     let network_id = net.id.unwrap();
-    let mut nodes = Vec::with_capacity(n);
-    for i in 0..n {
+    let mut nodes = Vec::with_capacity(which.len());
+    for i in which {
         let machine = format!("{tag}-off-{i}");
         let (agent_id, _token) = enroll(app, seeded, &machine).await;
         let node = state
@@ -143,7 +143,7 @@ fn assert_one_line(test: &str, per_peer: usize, passes: &[String], not_here: usi
 async fn a_refan_writes_one_line_for_the_peers_it_cannot_reach() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("fanlog-refan").await;
-    let nodes = offline_nodes(&app, &seeded, "refan", OFFLINE + 1).await;
+    let nodes = offline_nodes(&app, &seeded, "refan", 0..OFFLINE + 1).await;
 
     let logged = Logged::default();
     let _log = logged.install_debug();
@@ -159,7 +159,7 @@ async fn a_refan_writes_one_line_for_the_peers_it_cannot_reach() {
 async fn a_removal_refanned_from_another_pod_writes_one_line() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("fanlog-removes").await;
-    let nodes = offline_nodes(&app, &seeded, "removes", OFFLINE).await;
+    let nodes = offline_nodes(&app, &seeded, "removes", 0..OFFLINE).await;
 
     let logged = Logged::default();
     let _log = logged.install_debug();
@@ -187,7 +187,7 @@ async fn a_removal_refanned_from_another_pod_writes_one_line() {
 async fn a_join_writes_one_line_for_the_peers_it_cannot_reach() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("fanlog-join").await;
-    offline_nodes(&app, &seeded, "join", OFFLINE).await;
+    offline_nodes(&app, &seeded, "join", 0..OFFLINE).await;
     let (_agent_id, token) = enroll(&app, &seeded, "fanlog-joiner").await;
     let mut ws = connect_agent(&app, &token).await;
 
