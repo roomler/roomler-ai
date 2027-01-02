@@ -717,6 +717,9 @@
             back what the copy left alone, and ClearFilesAside deletes the rest at the end.
 
           StopOverAHeldFile alone can end a run, and only over what LookFirst found.
+
+          #5631: a repair goes the same way. Its copy met the running daemon's files, and
+          ended 1310, exit 1603.
         -->
         <CustomAction
             Id='LookFirst'
@@ -760,6 +763,41 @@
             Return='ignore' />
 
         <!--
+          #5633: an uninstall from Windows' list of apps has basic windows. No UI sequence
+          runs there, so Restart Manager is asked, and Windows had the person close our own
+          daemon ("The following applications should be closed"). The uninstall ends it itself
+          a moment later. So for InstallValidate alone our files have their names aside, all
+          of them or none, and right behind it they are back. Nothing is stopped for it: a
+          run that is cancelled has cost nobody a connection. What is hidden is in
+          RoomlerFilesHidden, and a run that ends in between puts it back too. Where another
+          program keeps one of the files nothing is hidden, and Windows asks as before.
+        -->
+        <CustomAction
+            Id='HideFilesFromLook'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='HideFilesFromLook'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='ShowFilesAfterLook'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='ShowFilesAfterLook'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='ShowFilesOnCancel'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='ShowFilesAfterLook'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='ShowFilesOnError'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='ShowFilesAfterLook'
+            Execute='immediate'
+            Return='ignore' />
+
+        <!--
           #5368, #5356: an uninstall takes what is Roomler's and nothing else (sweep.rs tells
           more). PlanSweep decides, while the product is still registered, whether the folder
           is this product's to clear: not where a version as new can still be uninstalled
@@ -791,12 +829,28 @@
 
         <InstallExecuteSequence>
             <!-- #5367: the look before the old version is touched, and before Windows
-                 Installer's own. Not in a repair, whose files are the ones it has. -->
+                 Installer's own. #5631: and in a repair, which replaces files too. -->
             <Custom Action='LookFirst' Before='StopOverAHeldFile'>
-                NOT Installed
+                NOT Installed OR REINSTALL
             </Custom>
-            <Custom Action='StopOverAHeldFile' Before='InstallValidate'>
-                RoomlerHeldFiles AND NOT Installed
+            <Custom Action='StopOverAHeldFile' Before='HideFilesFromLook'>
+                RoomlerHeldFiles AND (NOT Installed OR REINSTALL)
+            </Custom>
+            <!-- #5633: right around Windows Installer's look, and nothing in between. A silent
+                 run is asked nothing: there the first one only puts back what a run that was
+                 cut off left aside. The two at the end of a run that failed or was cancelled
+                 do nothing where nothing is hidden. -->
+            <Custom Action='HideFilesFromLook' Before='InstallValidate'>
+                (REMOVE="ALL" OR REINSTALL) AND NOT UPGRADINGPRODUCTCODE
+            </Custom>
+            <Custom Action='ShowFilesAfterLook' After='InstallValidate'>
+                RoomlerFilesHidden
+            </Custom>
+            <Custom Action='ShowFilesOnCancel' OnExit='cancel'>
+                RoomlerFilesHidden
+            </Custom>
+            <Custom Action='ShowFilesOnError' OnExit='error'>
+                RoomlerFilesHidden
             </Custom>
             <!-- #5367: before the old version is removed, so that its removal meets no file in
                  use either, and before the copy. A rollback plays the script backwards: the new
@@ -806,24 +860,25 @@
 
                  In the runs of InstallExecute below, and in no other: a step ahead of the old
                  version's removal that is not flushed ends the run with Error 2613, also where
-                 no old version is there. -->
+                 no old version is there. #5631: a repair has the same steps, so REINSTALL is in
+                 every one of these conditions or in none. -->
             <Custom Action='PutFilesBackOnRollback' After='AutostartBackOnRollback'>
-                WIX_UPGRADE_DETECTED OR RoomlerUnlisted
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL
             </Custom>
             <Custom Action='MoveFilesAside' After='PutFilesBackOnRollback'>
-                WIX_UPGRADE_DETECTED OR RoomlerUnlisted
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL
             </Custom>
             <Custom Action='SettleFilesAside' After='InstallFiles'>
-                WIX_UPGRADE_DETECTED OR RoomlerUnlisted
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL
             </Custom>
             <!-- In every install: an earlier run can have left files aside. -->
             <Custom Action='ClearFilesAside' After='StopOldDaemon'>
-                NOT Installed
+                NOT Installed OR REINSTALL
             </Custom>
             <!-- #5494: the list once Windows Installer knows what stays, before anything is
                  left to the next start; the deletes after the last copy; the restart after
                  everything. -->
-            <Custom Action='ListInstalledFiles' After='InstallValidate'>
+            <Custom Action='ListInstalledFiles' After='ShowFilesAfterLook'>
                 NOT (REMOVE="ALL")
             </Custom>
             <Custom Action='SpareInstalledFiles' After='SettleFilesAside'>
@@ -844,13 +899,14 @@
               MSI, because WiX puts actions sharing a parent in name order.
             -->
             <Custom Action='DaemonBackOnRollback' After='InstallInitialize'>
-                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
             </Custom>
             <Custom Action='AutostartBackOnRollback' After='DaemonBackOnRollback'>
-                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
             </Custom>
-            <!-- #5348: only in an update. #5367: and over files that a failed one left. -->
-            <InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted</InstallExecute>
+            <!-- #5348: only in an update. #5367: and over files that a failed one left.
+                 #5631: and in a repair. -->
+            <InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL</InstallExecute>
             <!--
               Run RegisterAutostart on every fresh install, repair,
               and MajorUpgrade. Skip during full uninstall — there's
@@ -892,13 +948,13 @@
             <!--
               #3292: after InstallFiles, because it runs the new launcher. The
               updater's daemon has already left, so there it finds no event, and ends
-              the old task, which does not run. A repair or a fresh install has no
-              WIX_UPGRADE_DETECTED and
-              leaves a running daemon alone. #5367: RoomlerUnlisted is an update too, over
-              a version that Windows Installer lost.
+              the old task, which does not run. A fresh install has nothing to stop.
+              #5367: RoomlerUnlisted is an update too, over a version that Windows
+              Installer lost. #5631: so is a repair, whose daemon still runs from the
+              files it has replaced; RegisterAutostart's task starts the new ones.
             -->
             <Custom Action='StopOldDaemon' After='CleanupLegacyPerMachine'>
-                WIX_UPGRADE_DETECTED OR RoomlerUnlisted
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL
             </Custom>
             <!--
               Run UnregisterAutostart only during full uninstall,
@@ -920,7 +976,7 @@
             </Custom>
             <!-- #5368, #5356: never in an upgrade, whose removal of the old product has
                  REMOVE="ALL" too. -->
-            <Custom Action='PlanSweep' After='InstallValidate'>
+            <Custom Action='PlanSweep' After='ListInstalledFiles'>
                 REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
             </Custom>
             <Custom Action='SweepLeftovers' After='RemoveFiles'>

@@ -209,6 +209,19 @@
 //!   [`msi::SettleFilesAside`] and [`msi::ClearFilesAside`]: our own files, which are in
 //!   use as the daemon runs, have another name while the old version goes and the new
 //!   files come ([`aside`]).
+//!
+//! #5631: a repair has the same steps. `msiexec /f` replaces every file with one of the
+//! same version, so it met the running daemon's, and without administrator rights it
+//! ended 1603.
+//!
+//! ## #5633 — Windows asks nobody to close Roomler for Roomler's own uninstall
+//!
+//! Also in the per-User package alone. Its uninstall from Windows' list of apps has basic
+//! windows, and there Windows Installer had the person close the daemon that the uninstall
+//! ends by itself. [`msi::HideFilesFromLook`] and [`msi::ShowFilesAfterLook`], both
+//! immediate, stand right around `InstallValidate`: for that one look nothing is at our
+//! files' paths ([`aside::hide`]), and nothing is stopped for it. Until the uninstall
+//! itself begins the daemon runs on, so a person who answers from afar is still connected.
 #![cfg_attr(
     test,
     allow(

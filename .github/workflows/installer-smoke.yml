@@ -578,16 +578,24 @@ jobs:
             if ($at[$name].Seq -le $at[$after].Seq -or ($before -and $at[$name].Seq -ge $at[$before].Seq)) { throw "$name ($($at[$name].Seq)) is not between $after ($($at[$after].Seq)) and '$before'" }
           }
           # #5367: our files out of the way of the copy. Rollback is 0x500, commit 0x600; one
-          # step alone can end a run (no 0x40).
-          $update = 'WIX_UPGRADE_DETECTED OR RoomlerUnlisted'
-          foreach ($want in @('LookFirst', 0x41, 'NOT Installed'), @('StopOverAHeldFile', 0x1, 'RoomlerHeldFiles AND NOT Installed'), @('PutFilesBackOnRollback', 0x541, $update), @('MoveFilesAside', 0x441, $update), @('SettleFilesAside', 0x441, $update), @('ClearFilesAside', 0x641, 'NOT Installed')) {
-            $name, $type, $on = $want
+          # step alone can end a run (no 0x40). #5631: in a repair as in an update.
+          # #5633: and out of Windows Installer's own look, in an uninstall and a repair. What
+          # a run that ends in between runs is at -2 (cancel) and -3 (error).
+          $update = 'WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL'
+          $seen = '(REMOVE="ALL" OR REINSTALL) AND NOT UPGRADINGPRODUCTCODE'
+          foreach ($want in @('LookFirst', 0x41, 'NOT Installed OR REINSTALL'), @('StopOverAHeldFile', 0x1, 'RoomlerHeldFiles AND (NOT Installed OR REINSTALL)'), @('PutFilesBackOnRollback', 0x541, $update), @('MoveFilesAside', 0x441, $update), @('SettleFilesAside', 0x441, $update), @('ClearFilesAside', 0x641, 'NOT Installed OR REINSTALL'),
+              @('HideFilesFromLook', 0x41, $seen), @('ShowFilesAfterLook', 0x41, 'RoomlerFilesHidden'), @('ShowFilesOnCancel', 0x41, 'RoomlerFilesHidden', 'ShowFilesAfterLook'), @('ShowFilesOnError', 0x41, 'RoomlerFilesHidden', 'ShowFilesAfterLook')) {
+            $name, $type, $on, $entry = $want
+            if (-not $entry) { $entry = $name }
             $is = @($actions | Where-Object { $_[0] -eq $name })[0]
             if (-not $is -or -not $at[$name]) { throw "$name is not in the per-User MSI" }
             Write-Host "$name=$($at[$name].Seq) Type $($is[1]) from $($is[2]) on $($at[$name].On)"
-            if ([int]$is[1] -ne $type -or $is[2] -ne 'RoomlerMsiCa' -or $is[3] -ne $name -or $at[$name].On -ne $on) { throw "$name is Type $($is[1]) from $($is[2]), $($is[3]) on $($at[$name].On); want Type $type on $on" }
+            if ([int]$is[1] -ne $type -or $is[2] -ne 'RoomlerMsiCa' -or $is[3] -ne $entry -or $at[$name].On -ne $on) { throw "$name is Type $($is[1]) from $($is[2]), $($is[3]) on $($at[$name].On); want Type $type, $entry on $on" }
           }
-          $order = 'LookFirst', 'StopOverAHeldFile', 'InstallValidate', 'InstallInitialize', 'AutostartBackOnRollback', 'PutFilesBackOnRollback', 'MoveFilesAside', 'InstallExecute', 'RemoveExistingProducts', 'InstallFiles', 'SettleFilesAside', 'CleanupLegacyPerMachine', 'StopOldDaemon', 'ClearFilesAside', 'InstallFinalize'
+          if ($at['ShowFilesOnCancel'].Seq -ne -2 -or $at['ShowFilesOnError'].Seq -ne -3) { throw "the files come back at $($at['ShowFilesOnCancel'].Seq) and $($at['ShowFilesOnError'].Seq), want -2 and -3" }
+          $between = @($at.Keys | Where-Object { $at[$_].Seq -gt $at['HideFilesFromLook'].Seq -and $at[$_].Seq -lt $at['ShowFilesAfterLook'].Seq })
+          if ("$between" -ne 'InstallValidate') { throw "our files are hidden from $($between -join ', '), want InstallValidate alone" }
+          $order = 'LookFirst', 'StopOverAHeldFile', 'HideFilesFromLook', 'InstallValidate', 'ShowFilesAfterLook', 'ListInstalledFiles', 'PlanSweep', 'InstallInitialize', 'AutostartBackOnRollback', 'PutFilesBackOnRollback', 'MoveFilesAside', 'InstallExecute', 'RemoveExistingProducts', 'InstallFiles', 'SettleFilesAside', 'CleanupLegacyPerMachine', 'StopOldDaemon', 'ClearFilesAside', 'InstallFinalize'
           foreach ($i in 1..($order.Count - 1)) {
             if ($at[$order[$i - 1]].Seq -ge $at[$order[$i]].Seq) { throw "$($order[$i - 1]) ($($at[$order[$i - 1]].Seq)) is not before $($order[$i]) ($($at[$order[$i]].Seq))" }
           }
@@ -3561,10 +3569,12 @@ jobs:
         timeout-minutes: 35
         shell: pwsh
         run: ./scripts/installer-smoke/two-accounts.ps1
+      # It takes up to five minutes. It has stood still for its whole limit, and nobody knows
+      # why: after seven it is looked at, and ended.
       - name: "The per-User package: a file held for a moment costs no roomlerd.exe and no restart (#5494)"
         timeout-minutes: 10
         shell: pwsh
-        run: ./scripts/installer-smoke/restart-question-user.ps1
+        run: ./scripts/installer-smoke/watched.ps1 ./scripts/installer-smoke/restart-question-user.ps1 -Seconds 420
       # Restart Manager as Windows has it, which this script counts on: after the two above,
       # which switch it off by the policy.
       - name: "The per-User package: an update meets no file in use, and closes nobody's program (#5367, #5355)"
@@ -3583,6 +3593,54 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: two-accounts-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/msi-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # #5633, #5631 — what a person who is signed in meets at an uninstall and a repair.
+  # The accounts here have a session of their own, which the jobs above have not: the
+  # account's own task starts the daemon there, and the installer's questions are on that
+  # person's screen. A job of its own, because signing in takes most of a minute each time.
+  windows-signed-in:
+    name: An uninstall and a repair as a signed-in person (windows-latest)
+    needs: windows-msi-install-uninstall
+    runs-on: windows-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-smoke-held-files*
+          merge-multiple: true
+          path: ${{ runner.temp }}/held
+      - name: Put the main job's helpers in place, and opt out of the live update channel
+        shell: pwsh
+        run: |
+          $from = Join-Path $env:RUNNER_TEMP 'held'
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'msi-logs') -Force | Out-Null
+          foreach ($file in 'pm-cells.ps1', 'installer-run.ps1') { Move-Item -LiteralPath (Join-Path $from $file) -Destination (Join-Path $env:RUNNER_TEMP $file) }
+          'PM_CELLS=' + (Join-Path $env:RUNNER_TEMP 'pm-cells.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          'INSTALLER_RUN=' + (Join-Path $env:RUNNER_TEMP 'installer-run.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          $msi = @(Get-ChildItem $from -Recurse -Filter 'branch-*-peruser.msi')
+          if ($msi.Count -ne 1) { throw "want one per-user MSI, found $($msi.Count)" }
+          'PER_USER_MSI=' + $msi[0].FullName | Out-File -FilePath $env:GITHUB_ENV -Append
+          [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+      - name: "The per-User package: an uninstall asks nobody to close Roomler, and a repair goes through while it runs (#5633, #5631)"
+        timeout-minutes: 30
+        shell: pwsh
+        run: ./scripts/installer-smoke/watched.ps1 ./scripts/installer-smoke/user-uninstall.ps1 -Seconds 1620 -Build $env:PER_USER_MSI
+      - name: "Windows Installer lost no helper process of its own (#5367)"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: ./scripts/installer-smoke/no-lost-helper.ps1
+      - name: Upload the evidence
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-in-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/msi-logs/
           if-no-files-found: ignore
           retention-days: 7

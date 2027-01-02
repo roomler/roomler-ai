@@ -25,6 +25,16 @@
 //!
 //! None of them fails an install. A file that another program holds past the wait stays
 //! where it is, and the copy meets it as it did before there was this step.
+//!
+//! ## #5633 — out of Windows Installer's sight for a moment
+//!
+//! Right before it changes anything, Windows Installer looks who has a file of the package
+//! open, and in a run with windows it asks the person to close them: our own daemon, where
+//! the run has basic windows, as an uninstall from Windows' list of apps has. So for that
+//! look alone the files have their names aside ([`hide`]), and right after it their own
+//! again ([`put_back`]). Nobody is stopped for it, and nobody has to be started again where
+//! the person cancels. It is all of them or none: where another program keeps one, the
+//! question is a right one, and everything stays where it is while it stands.
 
 use roomler_boot_ops::pending_ops::{join_list, split_list};
 
@@ -147,6 +157,53 @@ pub fn move_aside(m: &impl Files, run: &Aside) {
     m.log(&format!(
         "aside: {moved} files moved aside, {stay} could not be"
     ));
+}
+
+/// The files that are hidden just now, as an [`Aside`]. Its name has lowercase letters, so
+/// no command line sets it.
+pub const HIDDEN_PROPERTY: &str = "RoomlerFilesHidden";
+
+/// For the look alone: each of our files that is at its path gets its name aside, or none
+/// does, and then the error names the one that stays. How many they are.
+pub fn hide(m: &impl Files, run: &Aside) -> Result<usize, String> {
+    let mut moved = Aside {
+        mark: run.mark,
+        files: Vec::new(),
+    };
+    for file in run.files.iter().filter(|file| m.is_there(file)) {
+        if let Err(why) = m.rename(file, &aside(file, run.mark)) {
+            put_back(m, &moved);
+            return Err(format!("{} stays at its path: {why}", name(file)));
+        }
+        moved.files.push(file.clone());
+    }
+    Ok(moved.files.len())
+}
+
+/// Whether nothing of `run` is aside any more.
+pub fn all_back(m: &impl Files, run: &Aside) -> bool {
+    let mut files = run.files.iter();
+    !files.any(|file| m.is_there(&aside(file, run.mark)))
+}
+
+/// A run that was ended while the files were hidden left them aside, with nothing at their
+/// own paths. They go back before the next look: the steps behind it run our program.
+pub fn mend(m: &impl Files, run: &Aside) {
+    for file in run.files.iter().filter(|file| !m.is_there(file)) {
+        let Some((folder, own)) = split(file) else {
+            continue;
+        };
+        // The mark is the time, so the last name is the last run's.
+        let names = m.names(folder);
+        let of = |name: &&String| was(name).is_some_and(|was| same(was, own));
+        let Some(last) = names.iter().filter(of).max() else {
+            continue;
+        };
+        match m.rename(&format!("{folder}\\{last}"), file) {
+            Ok(()) => m.log(&format!("aside: {own} is back from a run that was cut off")),
+            Err(why) => m.log(&format!("aside: {last} did not go back: {why}")),
+        }
+    }
 }
 
 /// A rollback: each file that is aside goes back. The run's own new file is in its way
@@ -514,6 +571,71 @@ pub mod tests {
             dir.all(),
             pairs(&[("roomler.exe", "old"), ("roomlerd.exe", "old")])
         );
+    }
+
+    /// #5633 — for the look every file of ours is away, the daemon runs on, and after it the
+    /// folder is as it was.
+    #[test]
+    fn the_look_finds_no_file_of_ours_and_then_all_of_them_are_back() {
+        let run = run(&["roomler.exe", "roomlerd.exe", "wintun.dll"]);
+        let old = [("roomler.exe", "old"), ("roomlerd.exe", "old daemon")];
+        let mut dir = Folder::with(&old);
+        dir.runs.insert("old daemon".into());
+        // wintun.dll is not there: a repair is run over it.
+        assert_eq!(hide(&dir, &run), Ok(2));
+        assert!(!run.files.iter().any(|file| dir.is_there(file)));
+        assert!(!all_back(&dir, &run));
+        put_back(&dir, &run);
+        assert!(all_back(&dir, &run));
+        assert_eq!(dir.all(), pairs(&old));
+        // Once more, as the install ends: there is nothing left to do.
+        put_back(&dir, &run);
+        assert_eq!(dir.all(), pairs(&old));
+    }
+
+    /// All of them or none: while Windows Installer asks about the program that keeps one,
+    /// the others are at their paths, whichever file it is.
+    #[test]
+    fn nothing_is_hidden_where_another_program_keeps_a_file() {
+        let run = run(&TWO);
+        let old = [("roomler.exe", "old"), ("roomlerd.exe", "old")];
+        for kept in TWO {
+            let mut dir = Folder::with(&old);
+            dir.held.insert(at(kept));
+            let why = hide(&dir, &run).expect_err("one of them is held");
+            assert!(why.starts_with(kept), "{why}");
+            assert!(all_back(&dir, &run));
+            assert_eq!(dir.all(), pairs(&old), "{kept}");
+        }
+    }
+
+    /// Ended in just that moment, Windows Installer leaves nobody who puts them back. The
+    /// next run does, and of two it takes the later one's.
+    #[test]
+    fn a_run_that_was_cut_off_is_mended_by_the_next() {
+        let run = run(&TWO);
+        let dir = Folder::with(&[
+            ("roomler.exe", "here"),
+            ("roomler.exe.00000002.old", "from an update"),
+            ("roomlerd.exe.00000002.old", "from an update"),
+            ("roomlerd.exe.0000a001.old", "hidden"),
+            ("roomlerdw.exe.0000a001.old", "no file of this run"),
+        ]);
+        mend(&dir, &run);
+        assert_eq!(
+            dir.all(),
+            pairs(&[
+                ("roomler.exe", "here"),
+                ("roomler.exe.00000002.old", "from an update"),
+                ("roomlerd.exe", "hidden"),
+                ("roomlerd.exe.00000002.old", "from an update"),
+                ("roomlerdw.exe.0000a001.old", "no file of this run"),
+            ])
+        );
+        // Nothing of ours is there at all: nothing is made up.
+        let none = Folder::with(&[("notes.txt", "a person's")]);
+        mend(&none, &run);
+        assert_eq!(none.all(), pairs(&[("notes.txt", "a person's")]));
     }
 
     /// Nobody else's file is taken for one of ours, and the only copy there is stays.

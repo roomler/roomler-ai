@@ -14,7 +14,8 @@
 #                       in the second list
 #          unread       the second list is no list any more
 #   image <file> <flag>     the file as a running program: suspended, so it never runs a line
-#   person <out> <flag>     writes down every question of Windows Installer's, and says No
+#   person <out> <flag> [<program>]   writes down every question of Windows Installer's, and
+#          says No. They come from msiexec, or from the program that runs it in itself
 $helper = Join-Path $env:RUNNER_TEMP 'smoke-asked.exe'
 @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.Text; using System.Threading;
@@ -28,6 +29,7 @@ static class P {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, StringBuilder text, int size);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder text, int size);
   [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, StringBuilder l, uint flags, uint ms, out IntPtr answer);
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct StartInfo { public int cb; public string a, b, c; public int d, e, f, g, h, i, j, k; public short l, m; public IntPtr n, o, p, q; }
   [StructLayout(LayoutKind.Sequential)] struct ProcessInfo { public IntPtr process, thread; public int pid, tid; }
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string app, string line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string dir, ref StartInfo start, out ProcessInfo made);
@@ -114,22 +116,36 @@ static class P {
     return 0;
   }
   static string Text(IntPtr window) { var text = new StringBuilder(2000); GetWindowTextW(window, text, 2000); return text.ToString(); }
-  static int Person(string said, string flag) {
+  // The lines of a list box: the programs that Windows wants closed stand in one.
+  static string Lines(IntPtr list) {
+    var lines = new List<string>(); IntPtr n, length;
+    if (SendMessageTimeoutW(list, 0x18B, IntPtr.Zero, null, 2, 2000, out n) == IntPtr.Zero) return "{}"; // LB_GETCOUNT
+    for (int i = 0; i < (int)n && i < 50; i++) {
+      var line = new StringBuilder(1000);
+      if (SendMessageTimeoutW(list, 0x18A, (IntPtr)i, null, 2, 2000, out length) == IntPtr.Zero || (int)length < 0 || (int)length >= 1000) continue; // LB_GETTEXTLEN
+      if (SendMessageTimeoutW(list, 0x189, (IntPtr)i, line, 2, 2000, out length) != IntPtr.Zero) lines.Add(line.ToString()); // LB_GETTEXT
+    }
+    return "{" + string.Join(", ", lines) + "}";
+  }
+  static int Person(string said, string flag, string program) {
     File.WriteAllText(said, "");
-    var known = new Dictionary<IntPtr, int>();
+    var known = new Dictionary<IntPtr, int>(); var early = new Dictionary<IntPtr, int>();
     File.WriteAllText(flag, "looks");
     while (!File.Exists(flag + ".stop")) {
       EnumWindows((window, context) => {
         var kind = new StringBuilder(200); GetClassNameW(window, kind, 200);
         if (!IsWindowVisible(window) || kind.ToString() != "#32770") return true;
         int pid; GetWindowThreadProcessId(window, out pid);
-        try { using (var p = Process.GetProcessById(pid)) if (!p.ProcessName.Equals("msiexec", StringComparison.OrdinalIgnoreCase)) return true; } catch (ArgumentException) { return true; }
+        try { using (var p = Process.GetProcessById(pid)) if (!p.ProcessName.Equals(program, StringComparison.OrdinalIgnoreCase)) return true; } catch (ArgumentException) { return true; }
         var words = new List<string>(); var buttons = new Dictionary<string, IntPtr>();
         EnumChildWindows(window, (child, c) => {
-          var type = new StringBuilder(200); GetClassNameW(child, type, 200); string text = Text(child);
+          var type = new StringBuilder(200); GetClassNameW(child, type, 200); string text = type.ToString() == "ListBox" ? Lines(child) : Text(child);
           if (text != "") { if (type.ToString() == "Button") buttons[text.Replace("&", "")] = child; else words.Add(text); }
           return true;
         }, IntPtr.Zero);
+        // A list that is not filled yet: once more, for 1 s at most.
+        int looks; early.TryGetValue(window, out looks); early[window] = looks + 1;
+        if (words.Contains("{}") && looks < 20) return true;
         // The progress window has Cancel alone: no question.
         foreach (var answer in new[] { "No", "Ignore", "OK" }) {
           if (!buttons.ContainsKey(answer)) continue;
@@ -149,7 +165,7 @@ static class P {
     if (a[0] == "hold") Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High;
     if (a[0] == "hold") return Hold(a[1], a[2], a[3], a[4], a[5], a.Length > 6 ? a[6] : "", a.Length > 7 ? a[7] : "");
     if (a[0] == "image") return Image(a[1], a[2]);
-    return Person(a[1], a[2]);
+    return Person(a[1], a[2], a.Length > 3 ? a[3] : "msiexec");
   }
 }
 '@ | Set-Content -LiteralPath "$helper.cs" -Encoding ascii

@@ -971,8 +971,8 @@ mod needless_restart;
 mod per_user;
 pub use leftovers::{PlanSweep, SweepLeftovers};
 pub use per_user::{
-    ClearFilesAside, LookFirst, MoveFilesAside, PutFilesBackOnRollback, SettleFilesAside,
-    StopOverAHeldFile,
+    ClearFilesAside, HideFilesFromLook, LookFirst, MoveFilesAside, PutFilesBackOnRollback,
+    SettleFilesAside, ShowFilesAfterLook, StopOverAHeldFile,
 };
 
 #[cfg(test)]
