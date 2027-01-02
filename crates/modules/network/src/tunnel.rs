@@ -2388,6 +2388,7 @@ async fn relay_sdp_offer_to_agent(
         ServerMsg::TunnelSdpOffer {
             session_id: request_session_id,
             sdp,
+            ice_servers: Vec::new(),
         },
     ) {
         warn!(%request_session_id, %e, "SDP offer relay to agent failed");
