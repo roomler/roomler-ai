@@ -287,8 +287,8 @@ A client decides with `v6_egress` (`crates/tunnel-core/src/overlay/runtime/route
 The exit's "no" wins over a missing pin: it is the stable reason, the one an
 operator can act on. A statement that changes under a live client is followed
 at the next reconcile, both ways. The reason reaches `roomler status` through
-`ExitNodeStatus.v6_withheld_reason` (`crates/localapi/src/lib.rs:104`), worded
-by `exit_node_state` (`agents/roomler-cli/src/localclient.rs:3240`); a netstack
+`ExitNodeStatus.v6_withheld_reason` (`crates/localapi/src/lib.rs:109`), worded
+by `exit_node_state` (`agents/roomler-cli/src/localclient.rs:3257`); a netstack
 client states none, since it carries no global IPv6 at all.
 
 ### Deploy order
@@ -1192,7 +1192,7 @@ flowchart LR
 | DNS | never steered | below |
 
 `roomler status` says so, from `ExitNodeStatus.socks5_port`
-([`lib.rs:122`](../crates/localapi/src/lib.rs#L122)):
+([`lib.rs:127`](../crates/localapi/src/lib.rs#L127)):
 
 ```text
   exit node   <exit> (active for SOCKS5 clients of 127.0.0.1:1080 only — IPv4 destinations; nothing else on this host uses it)
