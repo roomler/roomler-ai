@@ -14,6 +14,7 @@ use std::net::IpAddr;
 
 use stun::textattrs::Username;
 
+use super::agent_gather::{overlay_host_priority_override, relay_priority};
 use super::agent_vnet_test::MockConn;
 use super::*;
 use crate::candidate::candidate_base::*;
@@ -32,6 +33,8 @@ const OWN: SocketAddr = at([192, 168, 0, 2], 5000);
 const LEARNT: SocketAddr = at([198, 51, 100, 7], 7000);
 /// Another address of the far end: the direct path beside a relay.
 const DIRECT: SocketAddr = at([203, 0, 113, 20], 7001);
+/// Its address on the mesh.
+const MESH: SocketAddr = at([100, 64, 0, 9], 7002);
 
 const fn at([a, b, c, d]: [u8; 4], port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), port)
@@ -42,14 +45,21 @@ const SRFLX: CandidateType = CandidateType::ServerReflexive;
 const PRFLX: CandidateType = CandidateType::PeerReflexive;
 const RELAY: CandidateType = CandidateType::Relay;
 
-/// A candidate of `kind` at `at`. The agent's own sends into nothing.
+/// A candidate of `kind` at `at`, ranked as an agent ranks its own. The agent's
+/// own sends into nothing.
 fn candidate(kind: CandidateType, at: SocketAddr, own: bool) -> Cand {
+    let ip = at.ip();
     let base_config = CandidateBaseConfig {
         network: "udp".to_owned(),
         address: at.ip().to_string(),
         port: at.port(),
         component: 1,
         conn: own.then(|| Arc::new(MockConn) as Arc<dyn util::Conn + Send + Sync>),
+        priority: match kind {
+            HOST => overlay_host_priority_override(&ip, 1),
+            RELAY => relay_priority(None, &ip, "relay.example", false, 1),
+            _ => 0,
+        },
         ..Default::default()
     };
     let rel_addr = OWN.ip().to_string();
@@ -79,8 +89,8 @@ fn candidate(kind: CandidateType, at: SocketAddr, own: bool) -> Cand {
     )
 }
 
-/// One agent with one host candidate of its own, its checks just started, and
-/// no task that runs them: a cell does.
+/// One agent with one candidate of its own, its checks just started, and no
+/// task that runs them: a cell does.
 struct Side {
     agent: Agent,
     own: Cand,
@@ -88,13 +98,18 @@ struct Side {
 
 impl Side {
     async fn new(controlling: bool) -> Self {
+        Self::with(controlling, HOST).await
+    }
+
+    /// With an own candidate of `kind`.
+    async fn with(controlling: bool, kind: CandidateType) -> Self {
         let agent = Agent::new(AgentConfig {
             multicast_dns_mode: MulticastDnsMode::Disabled,
             ..Default::default()
         })
         .await
         .unwrap();
-        let own = candidate(HOST, OWN, true);
+        let own = candidate(kind, OWN, true);
         agent
             .internal
             .local_candidates
@@ -363,6 +378,56 @@ async fn a_learnt_relay_signalled_as_one_waits_and_ranks_as_a_relay() {
         }
         a.agent.close().await.unwrap();
     }
+}
+
+/// #5578 — a tunnel's exit signals its public address and a relay beside its
+/// own addresses. What a client behind a NAT reached it by before, the mesh, is
+/// still taken and at the same time: whichever answers first, the relay never
+/// goes ahead of the mesh, and the public path does where it is valid by the
+/// 0.5 s that the client's own server-reflexive address waits anyway.
+#[tokio::test(start_paused = true)]
+async fn a_far_ends_relay_never_goes_ahead_of_the_mesh_and_its_public_address_does() {
+    let (relay, mesh, public) = ((RELAY, LEARNT), (HOST, MESH), (SRFLX, DIRECT));
+    let mut taken = Vec::new();
+    for (own, answers) in [
+        (SRFLX, vec![mesh]),
+        (SRFLX, vec![relay, mesh]),
+        (SRFLX, vec![mesh, relay]),
+        (SRFLX, vec![relay, mesh, public]),
+        (SRFLX, vec![public, mesh, relay]),
+        (HOST, vec![relay, mesh]),
+        (HOST, vec![mesh, relay]),
+    ] {
+        let a = Side::with(true, own).await;
+        for (kind, at) in [relay, mesh, public] {
+            a.signalled(kind, at).await;
+        }
+        for (_, at) in &answers {
+            a.validated(*at).await;
+        }
+        let mut when = None;
+        for ms in (10..=2500).step_by(10) {
+            if let Some((at, _)) = a.nominated_at(ms).await {
+                when = Some((at, ms));
+                break;
+            }
+        }
+        taken.push((own, answers.len(), when));
+        a.agent.close().await.unwrap();
+    }
+    assert_eq!(
+        taken,
+        [
+            (SRFLX, 1, Some((MESH, 510))),
+            (SRFLX, 2, Some((MESH, 510))),
+            (SRFLX, 2, Some((MESH, 510))),
+            (SRFLX, 3, Some((DIRECT, 510))),
+            (SRFLX, 3, Some((DIRECT, 510))),
+            (HOST, 2, Some((MESH, 10))),
+            (HOST, 2, Some((MESH, 10))),
+        ],
+        "(this end's own address, how many paths are valid, what it takes and at which ms)"
+    );
 }
 
 /// Remote desktop is the controlled side, and there the browser chooses. What
