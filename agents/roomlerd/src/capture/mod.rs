@@ -165,13 +165,15 @@ fn zero_copy_from(value: Option<&str>) -> ZeroCopy {
 }
 
 /// FR-132 P2 — the built-in default list: the encoders whose GPU-input form
-/// opens with `zero_copy` unset. Whole names, matched by equality. It ships
-/// EMPTY, so P2 alone changes nothing a session does: a cell joins it in a
-/// release of its own after a clean canary week (P3 to P5; `docs/encoders.md`
-/// records each flip), and decision 9 keeps `hevc_qsv` and `h264_qsv` off it.
-/// A listed cell is held to everything a cell turned on by hand is: the
-/// probe's proof, `zero_copy_deny`, the adapter.
-pub const DEFAULT_CELLS: &[&str] = &[];
+/// opens with `zero_copy` unset. Whole names, matched by equality. A cell joins
+/// it in a release of its own after a clean canary week (P3 to P5;
+/// `docs/encoders.md` records each flip), and decision 9 keeps `hevc_qsv` and
+/// `h264_qsv` off it. A listed cell is held to everything a cell turned on by
+/// hand is: the probe's proof, `zero_copy_deny`, the adapter. And the probe
+/// tries it only on a host whose sessions of that codec open it first
+/// (`caps::child::candidates_gpu`), so a laptop whose AV1 goes to NVENC keeps
+/// CPU frames.
+pub const DEFAULT_CELLS: &[&str] = &["av1_qsv"];
 
 /// Whether `name` is on the default list in force: [`DEFAULT_CELLS`], or a
 /// test's own list on its thread ([`with_default_cells`]).
@@ -186,8 +188,8 @@ fn default_listed(name: &str) -> bool {
 #[cfg(test)]
 thread_local! {
     /// A test's own default list, for its thread only, as a release that
-    /// listed those cells would ship it: the built-in one is empty, and a
-    /// process-wide list would decide every other test's open.
+    /// listed those cells would ship it: a process-wide list would decide
+    /// every other test's open.
     static TEST_DEFAULT_CELLS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -6073,12 +6075,24 @@ mod zero_copy_tests {
         names.iter().map(|n| n.to_string()).collect()
     }
 
-    /// The list ships EMPTY, so P2 changes nothing a session does. A cell
-    /// joins it in a release of its own (P3 to P5), after its canary week, and
-    /// decision 9 keeps `hevc_qsv` and `h264_qsv` off it.
+    /// P3 — `av1_qsv`, and nothing beside it. A cell joins the list in a
+    /// release of its own, after its canary week, and decision 9 keeps
+    /// `hevc_qsv` and `h264_qsv` off it.
     #[test]
-    fn the_default_list_ships_empty() {
-        assert!(DEFAULT_CELLS.is_empty(), "{DEFAULT_CELLS:?}");
+    fn the_default_list_is_av1_qsv_alone() {
+        let _guard = knobs();
+        let _switch = Saved::cleared("ZERO_COPY");
+        assert_eq!(DEFAULT_CELLS, ["av1_qsv"]);
+        assert_eq!(zero_copy_admits("av1_qsv"), Ok(()));
+        for name in ["hevc_qsv", "h264_qsv", "av1_nvenc", "hevc_videotoolbox"] {
+            assert_eq!(zero_copy_admits(name), Err("default_off"), "{name}");
+        }
+        assert!(zero_copy_capture(&cells(&["av1_qsv"])));
+        assert!(!zero_copy_capture(&cells(&["hevc_qsv", "h264_qsv"])));
+        assert!(
+            !zero_copy_capture(&[]),
+            "a host the probe proved nothing on"
+        );
     }
 
     /// AC4's gate: `on` admits every cell and `off` none, whatever the list
@@ -6120,13 +6134,15 @@ mod zero_copy_tests {
         });
         // SAFETY: as above.
         unsafe { clear("ZERO_COPY") };
-        for name in ["av1_qsv", "hevc_nvenc", "hevc_videotoolbox"] {
-            assert_eq!(
-                zero_copy_admits(name),
-                Err("default_off"),
-                "the built-in list: {name}"
-            );
-        }
+        with_default_cells(&[], || {
+            for name in ["av1_qsv", "hevc_nvenc", "hevc_videotoolbox"] {
+                assert_eq!(
+                    zero_copy_admits(name),
+                    Err("default_off"),
+                    "an empty list: {name}"
+                );
+            }
+        });
     }
 
     /// The capture's half (spec 3c): a capture decides at its open, before the
@@ -6137,10 +6153,12 @@ mod zero_copy_tests {
     fn unset_the_capture_delivers_gpu_frames_only_for_a_listed_cell() {
         let _guard = knobs();
         let _switch = Saved::cleared("ZERO_COPY");
-        assert!(
-            !zero_copy_capture(&cells(&["hevc_qsv", "av1_qsv", "hevc_videotoolbox"])),
-            "the built-in list is empty"
-        );
+        with_default_cells(&[], || {
+            assert!(
+                !zero_copy_capture(&cells(&["hevc_qsv", "av1_qsv", "hevc_videotoolbox"])),
+                "an empty list"
+            );
+        });
         with_default_cells(&["av1_qsv"], || {
             assert!(zero_copy_capture(&cells(&["hevc_qsv", "av1_qsv"])));
             assert!(!zero_copy_capture(&cells(&["hevc_qsv", "h264_qsv"])));

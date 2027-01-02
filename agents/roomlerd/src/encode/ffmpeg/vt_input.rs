@@ -145,9 +145,13 @@ pub(crate) fn with_proven<T>(names: &[&str], f: impl FnOnce() -> T) -> T {
 
 /// `Ok` when `name` opens in its GPU form, or the reason it takes CPU frames
 /// (the heartbeat's `input_reason`). Every gate is read here, at the open: the
-/// switch (unset, the default list: FR-132 P2) first.
+/// switch (unset, the default list: FR-132 P2) first, then the session's record
+/// of a GPU form that kept failing (`encode::gpu_form`).
 pub(crate) fn plan(name: &str, chroma444: bool) -> std::result::Result<(), &'static str> {
     crate::capture::zero_copy_admits(name)?;
+    if crate::encode::gpu_form::must_give_way() {
+        return Err(crate::encode::gpu_form::GAVE_WAY);
+    }
     if !gpu_cell(name, chroma444) {
         return Err("no_gpu_cell");
     }
@@ -582,6 +586,33 @@ mod tests {
                 "unproven",
                 "the probe's proof binds a listed cell"
             );
+        });
+    }
+
+    /// FR-132 — once a session's GPU form gave way, a proven cell opens on CPU
+    /// frames for the rest of that session, and for no other.
+    #[test]
+    fn a_session_whose_gpu_form_gave_way_opens_on_cpu_frames() {
+        use crate::encode::gpu_form::{self, GpuForm};
+        use tunnel_core::env::test_env::{Saved, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe { set("ZERO_COPY", "1") };
+        let form = GpuForm::default();
+        let session = || gpu_form::opening(Some(form.clone()), || plan("hevc_videotoolbox", false));
+        with_proven(&["hevc_videotoolbox"], || {
+            form.runs(true);
+            assert_eq!(session(), Ok(()));
+            form.rebuilt_after_errors();
+            assert_eq!(session(), Err("encode_failed"));
+            assert_eq!(plan("hevc_videotoolbox", false), Ok(()), "no session's");
+            // SAFETY: as above.
+            unsafe { set("ZERO_COPY", "0") };
+            assert_eq!(session(), Err("switch_off"));
         });
     }
 

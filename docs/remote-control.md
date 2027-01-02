@@ -1752,8 +1752,8 @@ SystemContext DXGI arm copies the duplication surface into a staging texture
 and maps it, inside the capture stage: about 4 ms at 1920×1200. WGC does the
 same in its `FrameArrived` handler, off the pump's clock: about 6 ms at
 2560×1600. With `zero_copy` on, both arms keep the frame as a texture on their
-own device. Unset reads a built-in default list of cells, which ships empty, so
-by default they do not (FR-132 P2, below):
+own device. Unset reads a built-in default list of cells, `av1_qsv` alone, so by
+default they do only on a host whose AV1 sessions open it first (FR-132, below):
 
 - **The DXGI arm** hands it to a QSV encoder whose GPU form the probe proved.
 - **WGC** (FR-118 P3) hands it to a proven NVENC encoder. WGC first moves its
@@ -1885,6 +1885,7 @@ the open reads them:
 |---|---|
 | `switch_off` | `zero_copy` is set to `off` |
 | `default_off` | `zero_copy` is unset and the cell is not on the built-in default list (FR-132 P2) |
+| `encode_failed` | this session's encoder kept failing on GPU frames, and goes on with CPU frames to the session's end ([encoders.md](encoders.md#when-the-gpu-form-keeps-failing)) |
 | `cpu_frames` | the capture delivered frames in memory |
 | `no_gpu_cell` | the encoder or its chroma has no GPU form |
 | `denied` | `zero_copy_deny` names the cell |
@@ -1893,10 +1894,10 @@ the open reads them:
 | `open_failed` | the GPU form failed to open, and the CPU form took over |
 
 `default_off` and `switch_off` are two reasons on purpose: "not on by default
-yet" is never read as "someone turned it off". The list ships empty, so until a
-cell has had its canary week (FR-132 P3–P5) an unset host behaves exactly as an
-`off` host and reads `default_off`, where it read `switch_off` before the
-release that carries P2. A fleet read across that release counts both. Every
+yet" is never read as "someone turned it off". The list holds `av1_qsv` alone,
+so until another cell has had its canary week (FR-132 P3–P5) an unset host with
+no such cell behaves exactly as an `off` host and reads `default_off`, where it
+read `switch_off` before the release that carries P2. A fleet read across that release counts both. Every
 reader of the reason takes it as a string (the heartbeat's field, the server's
 `SessionVideo.input_reason`, whose only check is the name rule, and the
 viewer's media plan), so a reason an older reader has never seen is shown as

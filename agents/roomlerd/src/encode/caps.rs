@@ -1944,6 +1944,34 @@ mod child {
         serde_json::from_str::<Vec<String>>(line).ok()
     }
 
+    /// Whether a 4:2:0 session of `codec` opens `backend`'s cell before any
+    /// other this host has: the first of the cascade's names, less `deny`'s,
+    /// that the base phase opened.
+    #[cfg(all(
+        target_os = "windows",
+        feature = "ffmpeg-encoder",
+        any(feature = "mf-encoder", feature = "wgc-capture")
+    ))]
+    fn opens_first(
+        caps: &AgentCaps,
+        deny: &[String],
+        codec: VideoCodec,
+        backend: VideoBackend,
+    ) -> bool {
+        let has = |b: VideoBackend| {
+            caps.typed_cells()
+                .iter()
+                .any(|c| c.codec == codec && c.backend == b)
+        };
+        crate::encode::ffmpeg::FfmpegEncoder::cascade_names(codec)
+            .iter()
+            .filter(|n| !crate::encode::cells::cell_denied(deny, n, ChromaFormat::Yuv420))
+            .filter_map(|n| VideoBackend::from_ffmpeg_name(n))
+            .map(|(_, b)| b)
+            .find(|&b| has(b))
+            == Some(backend)
+    }
+
     /// FR-118 P2-3 — the encoders whose GPU-input form the third phase should
     /// try: the base matrix's QSV and (P3) NVENC cells the GPU input covers
     /// (4:2:0) that the switch admits (`capture::zero_copy_admits`: every one
@@ -1952,6 +1980,11 @@ mod child {
     /// a build without GPU frames. A gate the probe honours is a gate only if
     /// the session honours it too: `gpu_input::plan` reads the same three at
     /// every open. `deny` is this probe's ([`cells::denied_with`]).
+    ///
+    /// FR-132 P3 — with the switch unset, a listed cell is a candidate only
+    /// where a session of its codec opens it first ([`opens_first`]): what the
+    /// probe proves is what the capture delivers GPU frames for, before any
+    /// session's codec is known.
     pub(super) fn candidates_gpu(caps: &AgentCaps, deny: &[String]) -> Vec<String> {
         #[cfg(all(
             target_os = "windows",
@@ -1968,6 +2001,8 @@ mod child {
                 let name = format!("{}_{}", cell.codec.wire(), cell.backend.wire());
                 if crate::encode::ffmpeg::gpu_input::gpu_cell(&name, false)
                     && crate::capture::zero_copy_admits(&name).is_ok()
+                    && (crate::capture::zero_copy() == crate::capture::ZeroCopy::On
+                        || opens_first(caps, deny, cell.codec, cell.backend))
                     && !crate::encode::cells::cell_denied(deny, &name, ChromaFormat::Yuv420)
                     && !crate::encode::ffmpeg::gpu_hint::is_denied(&gpu_deny, &name)
                     && !names.contains(&name)
@@ -6613,10 +6648,12 @@ mod tests {
             ],
             ..AgentCaps::default()
         };
-        assert!(
-            child::candidates_gpu(&caps, &denied_cells()).is_empty(),
-            "the switch is unset and the built-in list is empty (FR-132 P2)"
-        );
+        crate::capture::with_default_cells(&[], || {
+            assert!(
+                child::candidates_gpu(&caps, &denied_cells()).is_empty(),
+                "the switch is unset and the list is empty (FR-132 P2)"
+            );
+        });
         // SAFETY: serialised by DENY_ENV_LOCK; the guards restore all three.
         unsafe { set("ZERO_COPY", "0") };
         assert!(
@@ -6721,6 +6758,80 @@ mod tests {
         });
     }
 
+    /// FR-132 P3 — with the switch unset, a listed cell is tried only where a
+    /// session of its codec opens it before any other. A laptop with an NVIDIA
+    /// GPU beside Intel's opens `av1_nvenc` first: `av1_qsv` proven there would
+    /// have the capture deliver GPU frames that no encoder takes, each read back,
+    /// from a capture that polls. So nothing is tried on it, nothing is proven,
+    /// and it goes on as it did. With the switch on, the owner's word, every
+    /// cell is tried as before.
+    #[cfg(all(
+        target_os = "windows",
+        feature = "ffmpeg-encoder",
+        any(feature = "mf-encoder", feature = "wgc-capture")
+    ))]
+    #[test]
+    fn a_listed_cell_is_tried_only_where_its_codec_opens_it_first() {
+        use tunnel_core::env::test_env::{Saved, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _cells = Saved::cleared("ENCODER_CELLS_DENY");
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let host = |cells: &[(VideoCodec, VideoBackend)]| AgentCaps {
+            video_cells: cells
+                .iter()
+                .map(|&(codec, backend)| {
+                    VideoCell::new(codec, backend, &[ChromaFormat::Yuv420], true)
+                })
+                .collect(),
+            ..AgentCaps::default()
+        };
+        let tried = |caps: &AgentCaps| child::candidates_gpu(caps, &denied_cells());
+        let intel = host(&[
+            (VideoCodec::Hevc, VideoBackend::Qsv),
+            (VideoCodec::Av1, VideoBackend::Qsv),
+            (VideoCodec::Av1, VideoBackend::D3d12),
+            (VideoCodec::H264, VideoBackend::Qsv),
+        ]);
+        let hybrid = host(&[
+            (VideoCodec::Hevc, VideoBackend::Nvenc),
+            (VideoCodec::Hevc, VideoBackend::Qsv),
+            (VideoCodec::Av1, VideoBackend::Nvenc),
+            (VideoCodec::Av1, VideoBackend::Qsv),
+            (VideoCodec::Av1, VideoBackend::D3d12),
+        ]);
+        // An NVIDIA GPU without an AV1 encoder: AV1 is Intel's there.
+        let older_hybrid = host(&[
+            (VideoCodec::Hevc, VideoBackend::Nvenc),
+            (VideoCodec::Av1, VideoBackend::Qsv),
+        ]);
+        assert_eq!(tried(&intel), ["av1_qsv"], "the built-in list");
+        assert!(tried(&hybrid).is_empty(), "{:?}", tried(&hybrid));
+        assert_eq!(tried(&older_hybrid), ["av1_qsv"]);
+        assert!(
+            tried(&host(&[(VideoCodec::Hevc, VideoBackend::Qsv)])).is_empty(),
+            "decision 9: an Intel host without AV1 changes nothing"
+        );
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore all three.
+        unsafe { set("ENCODER_CELLS_DENY", "av1_nvenc:yuv420") };
+        assert_eq!(
+            tried(&hybrid),
+            ["av1_qsv"],
+            "with av1_nvenc denied it opens first"
+        );
+        // SAFETY: as above.
+        unsafe { set("ENCODER_CELLS_DENY", "none") };
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "1") };
+        assert_eq!(
+            tried(&hybrid),
+            ["hevc_nvenc", "hevc_qsv", "av1_nvenc", "av1_qsv"],
+            "on: every cell"
+        );
+    }
+
     /// FR-118 P5, AC6's probe half on macOS — the GPU-input phase tries
     /// VideoToolbox's 4:2:0 HEVC and H.264 cells, nothing with the switch off,
     /// and no cell either denylist names (the session's half is `vt_input`'s
@@ -6750,7 +6861,7 @@ mod tests {
         };
         assert!(
             child::candidates_gpu(&caps, &denied_cells()).is_empty(),
-            "the switch is unset and the built-in list is empty (FR-132 P2)"
+            "the switch is unset and the built-in list names no Mac cell (FR-132)"
         );
         crate::capture::with_default_cells(&["h264_videotoolbox"], || {
             assert_eq!(

@@ -661,10 +661,9 @@ mod tests {
         let _switch = Saved::cleared("ZERO_COPY");
         let reads =
             |proven: &[&str]| crate::capture::zero_copy_capture(&preferred_cells(&names(proven)));
-        assert!(
-            !reads(&["hevc_qsv", "av1_qsv"]),
-            "the built-in list is empty"
-        );
+        crate::capture::with_default_cells(&[], || {
+            assert!(!reads(&["hevc_qsv", "av1_qsv"]), "an empty list");
+        });
         crate::capture::with_default_cells(&["av1_qsv"], || {
             assert!(reads(&["hevc_qsv", "av1_qsv", "h264_qsv"]));
             assert!(
