@@ -1,0 +1,682 @@
+# Throwaway: the lines of ci.yml and integration-tests.yml for Linux, on the joined tree of several open pull requests. Nothing is signed or published, no artifact is kept. Not for master.
+name: lab-278-joined
+on:
+  push:
+    branches: [lab/278-joined]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+jobs:
+  audits:
+    name: The audits of the pages, the names and the media path
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Master's media baseline
+        run: git fetch --no-tags --depth=1 origin "+refs/heads/master:refs/remotes/origin/master"
+      - name: Count the media path against its baseline
+        if: ${{ !cancelled() }}
+        run: RATCHET_BASE_REF=origin/master bash scripts/rc-media-ratchet.sh
+      - name: Audit the FR registry
+        if: ${{ !cancelled() }}
+        run: bash scripts/fr-registry-audit.sh
+      - name: Audit anchor ranges
+        if: ${{ !cancelled() }}
+        run: bash scripts/anchor-range-audit.sh
+      - name: Audit mermaid sequence diagrams
+        if: ${{ !cancelled() }}
+        run: bash scripts/mermaid-sequence-audit.sh
+      - name: Guard self-test, then scan
+        if: ${{ !cancelled() }}
+        run: |
+          # The selftest plants a canary of every shape IN BOTH CASINGS and
+          # asserts the guard FAILS, then asserts it passes on the real tree.
+          # It runs first because this guard has silently self-disarmed four
+          # times and every symptom was a confident "none found" — most
+          # recently by matching uppercase only, while the leak that got
+          # through was written in lowercase.
+          bash .claude/skills/sanitize-hostnames/selftest.sh
+          python3 .claude/skills/sanitize-hostnames/check_shapes.py --root .
+      - name: Audit retired product names
+        if: ${{ !cancelled() }}
+        run: bash scripts/name-audit.sh --check --strict
+      - name: Report (always, so a red run shows WHAT moved)
+        if: always()
+        run: bash scripts/name-audit.sh --summary
+      - name: Person-facing text says roomlerd, not agent (FR-133 P4)
+        if: ${{ !cancelled() }}
+        run: node scripts/says-roomlerd.cjs --check
+      - name: Prove the audit catches what it says (planted faults)
+        if: ${{ !cancelled() }}
+        run: bash scripts/code-map-audit.sh --selftest
+      - name: Audit the code maps
+        if: ${{ !cancelled() }}
+        run: bash scripts/code-map-audit.sh
+      - name: Prove the audit catches what it says (planted faults)
+        if: ${{ !cancelled() }}
+        run: bash scripts/vendored-lanes-audit.sh --selftest
+      - name: Every fork has one entry, and every entry names a fork
+        if: ${{ !cancelled() }}
+        run: bash scripts/vendored-lanes-audit.sh
+      - name: Prove the audit catches what it says (planted peers)
+        if: ${{ !cancelled() }}
+        run: node scripts/test-peers-audit.cjs --selftest
+      - name: Every peer a test builds, and every session peer it drives, is confined
+        if: ${{ !cancelled() }}
+        run: node scripts/test-peers-audit.cjs
+      - name: Prove the audit catches what it says (planted calls)
+        if: ${{ !cancelled() }}
+        run: node scripts/scoped-default-audit.cjs --selftest
+      - name: No scoped default outside the capture helper and the listed callers
+        if: ${{ !cancelled() }}
+        run: node scripts/scoped-default-audit.cjs
+      - name: Prove the planner partitions every planted suite and its checks catch every planted fault
+        if: ${{ !cancelled() }}
+        run: node scripts/test-shard-plan.cjs --selftest
+      - name: Prove a test step fails for a filter that matches no test
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-every-filter.sh --selftest
+      - name: Prove the audit catches what it says (planted faults)
+        if: ${{ !cancelled() }}
+        run: node scripts/instant-lint-audit.cjs --selftest
+      - name: Every member has the lint, and no tokio Instant is back-dated
+        if: ${{ !cancelled() }}
+        run: node scripts/instant-lint-audit.cjs
+  lint:
+    name: Rust lint (fmt, clippy)
+    timeout-minutes: 40
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    needs: audits
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Guard — Tauri's generated schemas are never tracked (#2893)
+        run: |
+          set -euo pipefail
+          # `agents/*/gen/*`, not `agents/*/gen/`: a pathspec with a wildcard
+          # must match the WHOLE path, and the trailing `*` is what reaches the
+          # files (measured: the slash form listed 0 of the 8 tracked files).
+          if git ls-files -- 'agents/*/gen/*' | grep .; then
+            echo "::error::Tauri's generated files under agents/*/gen/ are tracked — git rm --cached them; tauri-build rewrites them on every build (#2893)"
+            exit 1
+          fi
+      - name: Guard — every Windows job's steps stop at their first failing command (#3352)
+        run: bash scripts/windows-shell-guard.sh
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt, clippy
+      - name: Salt the cargo cache key with this job's definition
+        uses: ./.github/actions/cargo-cache-salt
+      - name: Restore the cargo cache (release-asset store)
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: lint
+          max-target-mb: "10000"
+      - name: Check formatting
+        run: cargo fmt --check --all
+      - name: Assert the icons are real
+        run: |
+          python3 - <<'PY'
+          import sys, struct, pathlib
+
+          bad = []
+
+          def check_png(p, min_px):
+              raw = p.read_bytes()
+              if raw[:8] != b"\x89PNG\r\n\x1a\n":
+                  bad.append(f"{p}: not a PNG"); return
+              # IHDR is always the first chunk: width/height at bytes 16..24.
+              w, h = struct.unpack(">II", raw[16:24])
+              if min(w, h) < min_px:
+                  bad.append(f"{p}: {w}x{h} — a placeholder, not an icon (need >= {min_px} px)")
+
+          def check_ico(p):
+              raw = p.read_bytes()
+              # ICONDIR: reserved u16 (0), type u16 (1 = icon), count u16; then
+              # 16-byte ICONDIRENTRYs whose first byte is the width (0 == 256).
+              if len(raw) < 6 or struct.unpack("<HH", raw[:4]) != (0, 1):
+                  bad.append(f"{p}: not an ICO"); return
+              count = struct.unpack("<H", raw[4:6])[0]
+              widths = [raw[6 + 16 * i] for i in range(count) if 6 + 16 * i < len(raw)]
+              if count < 5:
+                  bad.append(f"{p}: {count} entries — a placeholder, not an icon set (need >= 5)")
+              if 0 not in widths:
+                  bad.append(f"{p}: no 256 px entry (widths {widths})")
+              if len(raw) <= 4096:
+                  bad.append(f"{p}: {len(raw)} bytes — a placeholder, not an icon set (need > 4 KiB)")
+
+          desktop = pathlib.Path("agents/roomler-desktop/icons")
+          check_png(desktop / "tray.png", 16)
+          # FR-85 — the tray while a recording runs (tray.rs swaps it in).
+          check_png(desktop / "tray-recording.png", 16)
+          check_png(desktop / "icon.png", 128)
+          check_ico(desktop / "icon.ico")
+
+          setup = pathlib.Path("agents/roomler-setup/icons")
+          check_png(setup / "icon.png", 128)
+          check_ico(setup / "icon.ico")
+
+          if bad:
+              print("::error::" + "; ".join(bad))
+              print("regenerate with: python3 scripts/gen-tray-icons.py [--target setup]")
+              sys.exit(1)
+          print("  companion + wizard icons OK")
+          PY
+      - name: Vendored webrtc-ice drift check
+        run: bash scripts/revendor-webrtc-ice.sh --check
+      - name: Vendored wintun-bindings drift check
+        run: bash scripts/revendor-wintun-bindings.sh --check
+      - name: Vendored scrap drift check
+        run: bash scripts/revendor-scrap.sh --check
+      - name: Vendored webrtc-sctp drift check
+        run: bash scripts/revendor-webrtc-sctp.sh --check
+      - name: Vendored turn drift check
+        run: bash scripts/revendor-turn.sh --check
+      - name: System packages — GTK/WebKit + libvpx/xcb/alsa sets (cached apt, verified)
+        uses: ./.github/actions/ci-linux-system-deps
+      - name: Run clippy
+        run: cargo clippy --workspace -- -D warnings
+      - name: Run clippy on the X11 consent panel
+        run: cargo clippy -p roomlerd --lib --features viewer-indicator-x11 -- -D warnings
+      - name: Run clippy on the audited crates + every module crate (incl. test targets)
+        run: bash scripts/clippy-audited-crates.sh
+      - name: Type-check the integration test crate
+        run: cargo check -p roomler-ai-tests --all-targets
+      - name: Clippy agent --features full (the capture + encode + input path)
+        run: cargo clippy -p roomlerd --features full,vp9-444,vp9-444-bindgen,clipboard,ssh-server,recording --all-targets -- -D warnings -A dead_code
+      - name: Clippy tunnel-core --features overlay-l3,overlay-netstack
+        run: cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets -- -D warnings
+      - name: Clippy roomlerd --features overlay-l3
+        run: cargo clippy -p roomlerd --features overlay-l3 -- -D warnings
+  overlay:
+    name: Agent overlay tests (tunnel-core, CLI, kernel TUN) and the vp9-444 check
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Salt the cargo cache key with this job's definition
+        uses: ./.github/actions/cargo-cache-salt
+      - name: Restore the cargo cache (release-asset store)
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: agent-overlay
+          fallback-family: agent
+          max-target-mb: "7000"
+      - name: System packages — GTK/WebKit + libvpx/xcb/alsa sets (cached apt, verified)
+        uses: ./.github/actions/ci-linux-system-deps
+      - name: Check agent --features vp9-444
+        run: cargo check -p roomlerd --features vp9-444,vp9-444-bindgen
+      - name: Test tunnel-core --features overlay-l3,overlay-netstack
+        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+      - name: The direct sockets follow a real kernel's addresses (#5336)
+        run: |
+          set -o pipefail
+          BIN=$(cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo unshare -nmp --fork --mount-proc sh -c 'mount -t sysfs sysfs /sys && exec "$0" "$@"' \
+            "$BIN" --ignored --exact --nocapture \
+            overlay::runtime::tests::the_sockets_follow_a_real_kernels_addresses \
+            2>&1 | tee follow-lan.txt
+          if ! grep -qE '^test result: ok\. 1 passed' follow-lan.txt; then
+            echo "::error::the test did not run in a namespace of its own"
+            exit 1
+          fi
+      - name: The link's DNS settings against a real systemd-resolved (#5363)
+        run: |
+          set -o pipefail
+          BIN=$(cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" overlay::dns::link::resolved_tests:: \
+            --test-threads=1 --nocapture 2>&1 | tee link-dns.txt
+          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' link-dns.txt \
+             || grep -q 'SKIPPED' link-dns.txt; then
+            echo "::error::the cells did not run against systemd-resolved"
+            exit 1
+          fi
+      - name: Test the tunnel CLI (roomler-cli --lib)
+        run: cargo test -p roomler-cli --lib
+      - name: Overlay TUN against real kernel networking (tun_kernel_tests)
+        run: |
+          set -o pipefail
+          sudo modprobe tun || true
+          # Build FIRST with human diagnostics. The json pass below would
+          # otherwise swallow a compile error into records jq drops, leaving
+          # only an empty $BIN and "sudo: : command not found".
+          cargo test -p roomlerd --features overlay-l3 --lib --no-run
+          BIN=$(cargo test -p roomlerd --features overlay-l3 --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" tun_kernel_tests \
+            --test-threads=1 --nocapture 2>&1 | tee tun-kernel-tests.txt
+          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' tun-kernel-tests.txt \
+             || grep -q 'SKIPPED' tun-kernel-tests.txt; then
+            echo "::error::tun_kernel_tests did not run against the kernel"
+            exit 1
+          fi
+      - name: DERP dialer — unit tests (#2512), and the hosts file at the daemon's end (#5247)
+        run: |
+          cargo test -p roomlerd --features overlay-l3 --lib -- derp:: hosts_stop_tests:: --nocapture > derp-tests.txt 2>&1 \
+            || { cat derp-tests.txt; exit 1; }
+          cat derp-tests.txt
+          grep -E 'test result: ok\. [1-9][0-9]* passed' derp-tests.txt
+  agent:
+    name: Agent tests (vp9-444) ${{ matrix.shard }}/${{ strategy.job-total }}
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Salt the cargo cache key with this job's definition
+        uses: ./.github/actions/cargo-cache-salt
+      - name: Restore the cargo cache (release-asset store)
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: agent
+          max-target-mb: "7000"
+      - name: System packages — GTK/WebKit + libvpx/xcb/alsa sets (cached apt, verified)
+        uses: ./.github/actions/ci-linux-system-deps
+      - name: Test agent under vp9-444
+        env:
+          ROOMLERD_TEST_XKB: "1"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: >-
+          bash scripts/test-shard.sh "$SHARD" --slow media_delivery::shaped_link::tcp_shape::
+          -- cargo test -p roomlerd --features vp9-444,vp9-444-bindgen,clipboard,ssh-server,portal-capture,drm-capture,uinput-input,enigo-input,external-access --lib
+  server:
+    name: Integration suite (MongoDB + Redis) ${{ matrix.shard }}/${{ strategy.job-total }}
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    timeout-minutes: 45
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      ROOMLER__DATABASE__URL: mongodb://localhost:27019
+      ROOMLER_TEST_DB_LEDGER: /tmp/test-dbs.tsv
+      RUST_BACKTRACE: 1
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Salt the cargo cache key with this job's definition
+        uses: ./.github/actions/cargo-cache-salt
+      - name: Restore the cargo cache (release-asset store)
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: integration
+          max-target-mb: "6000"
+      - name: Start MongoDB (capped WiredTiger cache)
+        env:
+          MONGO_TMPFS: ${{ github.event.inputs.mongo_tmpfs || 'false' }}
+        run: |
+          set -euo pipefail
+          data=()
+          if [ "$MONGO_TMPFS" = true ]; then
+            data=(--tmpfs /data/db:rw,size=6g)
+          fi
+          # ⚠️ --ulimit nofile FIXED NOTHING, and the record should say so.
+          # I added it after run 32673736740 died on
+          #   "couldn't open [/proc/1/stat] Too many open files"
+          #   WiredTiger error 24 (EMFILE) -> fatal assertion 50853 -> abort
+          # But that run had NO ulimit flag and died at 265 tests; with 64000
+          # set, the next died at 256. Both at ~62 000 descriptors — so the
+          # runner's own default is ~65 536 and this flag merely restated it.
+          # (Local Docker Desktop defaults to 1 048 576, which is why "the
+          # default must be too low" felt obvious. It was not measured.)
+          #
+          # The real cause was the harness never dropping its test databases;
+          # see `impl Drop for TestApp`. The flag stays only as a DELIBERATE
+          # ceiling: a bounded limit makes a future leak fail loudly and early
+          # instead of quietly consuming a million descriptors. 64000 is
+          # MongoDB's own documented production minimum.
+          bash scripts/three-tries.sh docker pull -q mongo:7; docker run -d --name roomler-test-mongo -p 27019:27017 \
+            --ulimit nofile=64000:64000 \
+            "${data[@]}" \
+            --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'" \
+            --health-interval 5s --health-timeout 5s --health-retries 20 \
+            mongo:7 --wiredTigerCacheSizeGB 0.5
+          for i in $(seq 1 40); do
+            if docker exec roomler-test-mongo mongosh --quiet \
+                 --eval 'db.adminCommand({ping:1})' >/dev/null 2>&1; then
+              echo "mongo ready after ${i} attempt(s)"
+              # Prove where the data directory is, rather than trust the flag.
+              docker exec roomler-test-mongo sh -c "grep ' /data/db ' /proc/mounts" || true
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::MongoDB never became ready"; docker logs roomler-test-mongo | tail -40; exit 1
+      - name: Prove the ulimit actually applied
+        run: |
+          echo "--- mongod's effective limits ---"
+          docker exec roomler-test-mongo sh -c 'grep -i "open files" /proc/1/limits' || true
+          docker exec roomler-test-mongo sh -c 'ulimit -n' || true
+      - name: Build the test binary
+        run: cargo test -p roomler-ai-tests --no-run
+      - name: Watch mongod while the suite runs
+        run: |
+          set -euo pipefail
+          setsid nohup bash -c '
+            while true; do
+              t=$(date -u +%H:%M:%S)
+              fd=$(docker exec roomler-test-mongo sh -c "ls /proc/1/fd 2>/dev/null | wc -l" 2>/dev/null || echo -1)
+              m=$(docker exec roomler-test-mongo mongosh --quiet --eval "const s=db.serverStatus();const n=db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(x=>x.name.startsWith(\"roomler_ai_test\")).length;print(\"wt_files=\"+s.wiredTiger[\"connection\"][\"files currently open\"]+\" dhandles=\"+s.wiredTiger[\"data-handle\"][\"connection data handles currently active\"]+\" conns=\"+s.connections.current+\" leaked_dbs=\"+n)" 2>/dev/null || echo "wt_files=-1 dhandles=-1 conns=-1 leaked_dbs=-1")
+              echo "$t fds=$fd $m"
+              sleep 15
+            done' > /tmp/mongo-watch.log 2>&1 < /dev/null &
+          sleep 16
+          echo "--- first sample (baseline, before any test has run) ---"
+          cat /tmp/mongo-watch.log
+          # ⚠️ Prove the instrument works BEFORE the suite depends on it. A
+          # watcher that silently produced nothing would leave the next run
+          # as undiagnosable as the last one.
+          grep -qE 'wt_files=[0-9]+ ' /tmp/mongo-watch.log || {
+            echo "::error::the mongod watcher is not producing usable samples — fix it before trusting this run"; exit 1; }
+      - name: Run the suite
+        id: run
+        env:
+          FILTER: ${{ github.event.inputs.filter }}
+          THREADS: ${{ github.event.inputs.threads || '2' }}
+          REPORT_TIME: ${{ github.event.inputs.report_time || 'false' }}
+          SHARD_INDEX: ${{ strategy.job-index }}
+          SHARD_TOTAL: ${{ strategy.job-total }}
+          # FR-69 P4/P5a — the test binary is a DEBUG build whose frames are
+          # enormous, and `peer_relay_mint_tests::every_refusal_is_audited…`
+          # builds SEVEN servers in one body. On the harness's default 2 MiB
+          # test thread it overflowed twice, deterministically: once when the
+          # conference module made the server-construction future bigger
+          # (fixed by boxing it in the fixture), and again when the fleet
+          # module added one more Core-sized state per server — the margin
+          # that boxing bought was ~25 KB. 8 MiB is the honest floor for a
+          # server-in-a-test binary at opt-level 0; it costs nothing (stack
+          # pages are committed on touch).
+          RUST_MIN_STACK: "8388608"
+        run: |
+          set -o pipefail
+          # 2 threads per shard. Every test creates and drops its OWN database
+          # (~246 WiredTiger files), and mongod closes a dropped database's
+          # files only minutes later, so what bounds one mongod's threads is
+          # its open files, not the runner's 4 cores. At 2 they peak at 22-35 k
+          # of the 64 k ceiling; at 4 they reached it and mongod aborted (FR-6
+          # wave 24). More speed comes from more shards, each its own mongod.
+          #
+          # The skips were MEASURED here (run 32671814889), not inherited from
+          # the build host — porting that box's list across would have been the
+          # same environment-assumption this lane exists to catch. There is now
+          # ONE, and it needs a reason and a way out:
+          #
+          #   conference … call_leave_cleans_up_participant_media
+          #     Wants a live mediasoup worker; the runner has none, so it gets
+          #     `media:error` where `media:router_capabilities` is expected.
+          #     Un-skip if the worker is ever provisioned in CI.
+          #
+          # (`rate_limit … returns_429_after_burst` used to be the second skip.
+          # It was not environmental: the test issued its 65 requests
+          # SEQUENTIALLY against a limiter that refills 1/s, so on a slow
+          # runner the loop outlasted the burst it was exhausting and nothing
+          # was ever limited. Fired concurrently it depends on the limiter
+          # rather than the runner, so the skip is gone.)
+          #
+          # ⚠️ Adding a second skip should feel expensive. If this list grows,
+          # the lane is drifting back toward the unfalsifiable state it
+          # replaced.
+          skip=conference_tests::call_leave_cleans_up_participant_media
+          # FR-6 wave 24 (#773): the shard runs the test binaries itself, with
+          # the exact names it owns, from the directory cargo runs them in.
+          # Every shard lists the same binaries and sorts the same (test,
+          # binary) pairs, so every shard computes the same plan, and between
+          # them the shards run each test exactly once. (The crate has no doc
+          # tests to lose.)
+          #
+          # 2026-12-10: who takes what. The biggest binary, the crate's own
+          # tests, goes round-robin over shards 2..N, so a module's tests
+          # spread over all of them. Shard 1 runs every OTHER binary and none
+          # of the biggest one's. Those are the targets under
+          # `crates/tests/tests/`, each a process of its own because what it
+          # drives is process-wide in the daemon, and caps_probe_retry's one
+          # test waits out the daemon's real probe windows: 374 s, as long as
+          # a shard's share of the rest. Dealt like the others, it landed on
+          # top of a full share. If shard 1 ever becomes the longest, deal
+          # those binaries over more shards. With one binary, or one shard,
+          # every shard takes every Nth test as before.
+          mapfile -t bins < <(cargo test -p roomler-ai-tests --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
+          echo "test binaries: ${#bins[@]}"
+          [ "${#bins[@]}" -gt 0 ] || { echo "::error::cargo listed no test binaries"; exit 1; }
+          cd crates/tests
+          for b in "${bins[@]}"; do
+            "$b" --list --format terse ${FILTER:+"$FILTER"} | sed -n 's/: test$//p' \
+              | awk -v b="$b" '{ print b "\t" $0 }'
+          done | awk -F'\t' -v s="$skip" '$2 != s' | LC_ALL=C sort -t$'\t' -k2,2 -k1,1 > /tmp/suite-listing.tsv
+          # The biggest binary by listed tests; a tie goes to the first path.
+          main=$(cut -f1 /tmp/suite-listing.tsv | LC_ALL=C sort | uniq -c \
+            | LC_ALL=C sort -k1,1nr -k2,2 | awk 'NR == 1 { print $2 }')
+          if [ "$SHARD_TOTAL" -gt 1 ] \
+             && awk -F'\t' -v m="$main" '$1 != m { found = 1; exit } END { exit !found }' /tmp/suite-listing.tsv; then
+            awk -F'\t' -v m="$main" -v n="$((SHARD_TOTAL - 1))" -v i="$SHARD_INDEX" '
+              $1 != m { if (i == 0) print; next }
+              { if (i == 1 + (c++ % n)) print }' /tmp/suite-listing.tsv > /tmp/shard-plan.tsv
+          else
+            awk -v n="$SHARD_TOTAL" -v i="$SHARD_INDEX" '(NR - 1) % n == i' /tmp/suite-listing.tsv > /tmp/shard-plan.tsv
+          fi
+          echo "suite: $(wc -l < /tmp/suite-listing.tsv) tests; shard $((SHARD_INDEX + 1))/$SHARD_TOTAL runs $(wc -l < /tmp/shard-plan.tsv)"
+          for b in "${bins[@]}"; do
+            mapfile -t names < <(awk -F'\t' -v b="$b" '$1 == b { print $2 }' /tmp/shard-plan.tsv)
+            [ "${#names[@]}" -gt 0 ] || continue
+            echo "     Running ${b##*/} (${#names[@]} tests)"
+            if [ "$REPORT_TIME" = true ]; then
+              # FR-6 wave 23: libtest prints each test's duration only under
+              # `-Z unstable-options --report-time`, which a stable test binary
+              # accepts when RUSTC_BOOTSTRAP is set in ITS environment. Here it
+              # is, and the build never sees it.
+              RUSTC_BOOTSTRAP=1 "$b" --exact --test-threads="$THREADS" \
+                -Z unstable-options --report-time "${names[@]}"
+            else
+              "$b" --exact --test-threads="$THREADS" "${names[@]}"
+            fi
+          done 2>&1 | tee /tmp/itest.log
+      - name: The mongod watch log (READ THIS FIRST on a failure)
+        if: always()
+        run: |
+          echo "--- mongod descriptors + leaked databases over the run ---"
+          cat /tmp/mongo-watch.log || echo "(watcher produced nothing)"
+      - name: Where the suite's time went (report_time)
+        if: always() && github.event.inputs.report_time == 'true'
+        env:
+          THREADS: ${{ github.event.inputs.threads || '2' }}
+          MONGO_TMPFS: ${{ github.event.inputs.mongo_tmpfs || 'false' }}
+        run: |
+          set -uo pipefail
+          sed -nE 's/^test ([^ ]+) \.\.\. ([A-Za-z]+) <([0-9.]+)s>.*/\3 \2 \1/p' /tmp/itest.log \
+            | sort -rn > /tmp/test-times.txt
+          peak() { grep -oE "$1=[0-9]+" /tmp/mongo-watch.log | cut -d= -f2 | sort -n | tail -1; }
+          {
+            echo "### Test durations: threads=$THREADS, mongo_tmpfs=$MONGO_TMPFS"
+            awk '{ s += $1 } END { printf "%d tests, %.0f s of test time\n", NR, s }' /tmp/test-times.txt
+            echo "mongod peaks: fds=$(peak fds) wt_files=$(peak wt_files) dhandles=$(peak dhandles)"
+            echo '#### Slowest 40'
+            echo '```'
+            head -40 /tmp/test-times.txt
+            echo '```'
+            echo '#### Seconds per module (sum, count)'
+            echo '```'
+            awk '{ split($3, p, "::"); s[p[1]] += $1; c[p[1]]++ }
+                 END { for (m in s) printf "%8.1f %4d %s\n", s[m], c[m], m }' /tmp/test-times.txt \
+              | sort -rn | head -40
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Assert the suite actually ran
+        if: ${{ github.event.inputs.filter == '' }}
+        run: |
+          set -euo pipefail
+          sum() { grep -oE '^test result: .*' /tmp/itest.log | grep -oE "[0-9]+ $1" \
+                  | grep -oE '^[0-9]+' | awk '{s+=$1} END {print s+0}'; }
+          listed=$(wc -l < /tmp/suite-listing.tsv)
+          planned=$(wc -l < /tmp/shard-plan.tsv)
+          passed=$(sum passed); ignored=$(sum ignored)
+          echo "suite listed: $listed tests; this shard was handed $planned, passed $passed, ignored $ignored"
+          MIN=200
+          if [ "$listed" -lt "$MIN" ]; then
+            echo "::error::the suite lists only $listed tests (floor $MIN). A green run that executes nothing is the failure this lane exists to prevent — find out what stopped running before touching this number."
+            exit 1
+          fi
+          if [ $((passed + ignored)) -ne "$planned" ]; then
+            echo "::error::this shard was handed $planned tests and reported $((passed + ignored)) (passed + ignored). Tests went missing between the plan and the run."
+            exit 1
+          fi
+      - name: Assert the harness cleaned up after itself
+        if: always()
+        run: |
+          set -uo pipefail
+          touch "$ROOMLER_TEST_DB_LEDGER"
+          if left=$(docker exec roomler-test-mongo mongosh --quiet --eval \
+                'db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(d=>d.name.startsWith("roomler_ai_test")).forEach((d,i)=>{const x=db.getSiblingDB(d.name);const rows=i<20?x.getCollectionNames().map(c=>[c,x[c].countDocuments({})]).filter(r=>r[1]>0).map(r=>r.join("=")).join(" "):"(not read)";print(d.name+"\t"+rows)})' \
+                2>/dev/null); then
+            n=$(grep -c . <<< "$left") || true
+          else
+            n=""
+          fi
+          peak=$(grep -oE 'leaked_dbs=[0-9]+' /tmp/mongo-watch.log 2>/dev/null \
+                 | grep -oE '[0-9]+' | sort -n | tail -1) || true
+          echo "test databases still present: ${n:-<unreadable>}   (peak during the run: ${peak:-<none>})"
+          # A teardown that failed, whether or not its database is still here.
+          awk -F'\t' '$2 ~ /^drop-failed/ { print "::warning::the teardown of " $4 " did not drop " $3 ": " substr($2, 14, 300) }' "$ROOMLER_TEST_DB_LEDGER"
+          if [ -z "$n" ]; then
+            echo "::notice::mongod did not outlive the suite, so the final count could not be read — the watch log above is the evidence. Not failing the job twice for one fault."
+            exit 0
+          fi
+          while IFS=$'\t' read -r name rows; do
+            [ -n "$name" ] || continue
+            awk -F'\t' -v d="$name" -v rows="$rows" '
+              $3 == d { test = $4; end = $2 }
+              END {
+                if (test == "") { test = "a test that is not in the ledger"; end = "unknown" }
+                sub(/^drop-failed.*/, "drop-failed", end)
+                print "::warning::" d " was left behind by " test " (its teardown: " end "). Rows in: " rows
+              }' "$ROOMLER_TEST_DB_LEDGER"
+          done <<< "$left"
+          # Every teardown is done before its test returns, so the count to
+          # expect is 0. A few harm nothing. Hundreds stop mongod.
+          MAX=5
+          if [ "$n" -gt "$MAX" ]; then
+            echo "::error::$n test databases were left behind (max $MAX); the warnings above name them and their tests. Their teardown is impl Drop for DropDatabase in crates/tests/src/fixtures/test_app.rs. Left unchecked this exhausts mongod's file descriptors mid-suite."
+            exit 1
+          fi
+      - name: Did MongoDB survive?
+        if: failure()
+        run: |
+          echo "--- container state ---"
+          docker inspect -f 'Status={{.State.Status}} OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}} Restarts={{.RestartCount}}' \
+            roomler-test-mongo || true
+          echo "--- mongod fatal/error lines (the CAUSE) ---"
+          # ⚠️ Grep for severity first. A plain `--tail` catches only the
+          # BACKTRACE frames mongod prints on its way out — which says it died
+          # but not why. That happened on run 32672829603: 59 `Frame` lines and
+          # no assertion, because the fatal message had already scrolled past.
+          docker logs roomler-test-mongo 2>&1 | grep -E '"s":"[FE]"' | tail -20 || true
+          echo "--- last 120 lines ---"
+          docker logs --tail 120 roomler-test-mongo 2>&1 || true
+  unit:
+    name: Rust unit tests (server + crates)
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    needs: overlay
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Salt the cargo cache key with this job's definition
+        uses: ./.github/actions/cargo-cache-salt
+      - name: Restore the cargo cache (release-asset store)
+        id: seed
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: unit
+          max-target-mb: "16000"
+      - name: System packages — GTK/WebKit + libvpx/xcb/alsa sets (cached apt, verified)
+        uses: ./.github/actions/ci-linux-system-deps
+      - name: Run API unit tests
+        run: cargo test -p roomler-ai-api --lib
+      - name: Run core unit tests
+        run: cargo test -p roomler-core --lib
+      - name: Run fleet module unit tests
+        run: cargo test -p roomler-ai-mod-fleet --lib
+      - name: Run the remaining crates' unit tests
+        run: >-
+          cargo test --lib
+          -p roomler-ai-remote-control -p roomler-ai-mod-network
+          -p roomler-node-core -p roomler-cli -p roomler-localapi -p roomler-os-lookup
+          -p roomler-ai-services -p roomler-ai-db -p roomler-ai-config
+          -p roomler-ai-mod-chat -p roomler-ai-mod-saas
+          -p tcp-turn-conn -p roomler-setup-core -p roomler-setup -p roomler-fetch
+          -p roomler-ai-mod-remote
+          -p roomler-ai-mod-conference
+      - name: Run the log-capture helper's tests (#3403)
+        run: cargo test -p roomler-log-capture
+      - name: "LocalAPI, as root — a socket another uid serves is refused (#3736)"
+        run: |
+          cargo test -p roomler-localapi --lib --no-run --message-format=json > /tmp/lapi.json
+          BIN=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' /tmp/lapi.json | head -1)
+          if [ -z "$BIN" ]; then echo "::error::no roomler-localapi lib test binary in the build output"; exit 1; fi
+          sudo ROOMLERD_TEST_REQUIRE_ROOT=1 "$BIN" as_root_
+      - name: Run the PoP relay's tests
+        run: cargo test -p derp-relay --bins
+      - name: Test the desktop companion (roomler-desktop)
+        run: cargo test -p roomler-desktop --bins
