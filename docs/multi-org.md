@@ -1170,8 +1170,8 @@ which does not beat meanwhile, and rc.443 would have a joiner evict it after
 10 s and open a capture of its own. That takes the desktop's one request over
 ([linux-capture.md §4.6](linux-capture.md#46-one-request-per-host-and-an-open-that-holds-no-worker-fr-93-p2d)),
 so the first viewer's open ends with nothing. While the kept notice is a dialog
-with time left, the joiner joins instead (`waits_for_the_person`,
-`agents/roomlerd/src/media_share.rs:338`):
+with time left, the joiner joins instead (`an_open_holds_the_pump`,
+`agents/roomlerd/src/media_share.rs:344`):
 
 | | What bounds it |
 |---|---|
@@ -1180,6 +1180,13 @@ with time left, the joiner joins instead (`waits_for_the_person`,
 | the owner's viewer is gone, its session not yet | its peer reads `Disconnected`, `Failed` or `Closed`, as in §6.1, and the eviction is due as before |
 | the joiner may be the owner's own page, loaded again, or is a second window of the same person | nothing: it takes the wait over, as before |
 | the person answers | the return of the open counts as a beat, and nobody who comes after it is told to wait. A pump that is silent for 10 s from then on is evicted as before, also one that has shown no picture yet. Allowed, everyone sees the one capture. Refused, everyone is told so, and nobody is let go into an open that would ask again, until a viewer who comes later than 10 s: a pump with no capture does not beat, so that one evicts it and opens its own |
+
+**Nor is one whose open waits for a dark Windows display** (#5632,
+[remote-control.md §5.1a](remote-control.md)). It can wait all night, so a viewer
+who comes meanwhile joins and is told what it waits for, with the same bounds: the
+notice's own hour, which the open tells again, its session, its viewer's peer, and
+its page loaded again. Only an open's own wait counts. A pump whose running capture
+waits beats all the time, so one that hangs under such a notice is evicted as before.
 
 ## 7. P6 — InputArbiter (shipped rc.305/306, #329 + #334)
 

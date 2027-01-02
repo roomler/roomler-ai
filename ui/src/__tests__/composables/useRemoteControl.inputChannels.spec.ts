@@ -209,6 +209,61 @@ afterEach(() => {
   localStorage.clear()
 })
 
+// #5632 — the display of the computer is off, and only input wakes it: the
+// notice over the stage must not stand in the way of that.
+describe('#5632 — input while the notice of a dark display is shown', () => {
+  /** The stage as the view has it: the picture's element, which is as small as
+   *  an empty one until a picture came, and the notice over all of it. */
+  function dark(v: Rig, permissions: string) {
+    v.deliver({ t: 'rc:session.created', session_id: 'session-1', permissions })
+    const video = document.createElement('video')
+    video.className = 'remote-video'
+    video.getBoundingClientRect = () => ({ left: 0, top: 0, width: 30, height: 15, right: 30, bottom: 15, x: 0, y: 0 }) as DOMRect
+    v.stage.appendChild(video)
+    const control = v.pc.made.find((c) => c.label === 'control')!
+    ;(control.onmessage as (e: { data: string }) => void)({
+      data: JSON.stringify({ t: 'rc:media-waiting', for: 'display_wake', waits_ms: 60_000, hint: 'Move the mouse.' }),
+    })
+    expect(v.rc.mediaWaiting.value?.for).toBe('display_wake')
+    const notice = v.stage.appendChild(document.createElement('div'))
+    v.pc.wire.length = 0
+    /** The mouse over the notice, which is what the browser hits. */
+    const over = (type: string, x: number, y: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 })
+      Object.defineProperty(ev, 'pointerId', { value: 1 })
+      Object.defineProperty(ev, 'pointerType', { value: 'mouse' })
+      notice.dispatchEvent(ev)
+    }
+    return { over }
+  }
+
+  for (const scale of ['adaptive', 'original', 'custom'] as const) {
+    it(`the viewer's mouse and keys go to the computer (${scale}, no picture yet)`, async () => {
+      const v = await viewer(FIXTURE.device_words.new)
+      v.rc.setScaleMode(scale)
+      const { over } = dark(v, 'VIEW | INPUT')
+      over('pointermove', 150, 50)
+      await vi.advanceTimersByTimeAsync(20)
+      v.key('keydown', { key: 'a', code: 'KeyA' })
+      v.key('keyup', { key: 'a', code: 'KeyA' })
+      const [move, ...keys] = v.frames()
+      expect(move).toMatchObject({ t: 'mouse_move', x: 0.75, y: 0.5 })
+      expect(keys.map((f) => f.t)).toEqual(['key_text'])
+      expect(v.rc.mediaWaiting.value, 'input alone does not end the notice').not.toBeNull()
+    })
+  }
+
+  it('a viewer who may not send input sends none, notice or not', async () => {
+    const v = await viewer(FIXTURE.device_words.new)
+    const { over } = dark(v, 'VIEW')
+    expect(v.rc.inputGranted.value).toBe(false)
+    over('pointermove', 150, 50)
+    await vi.advanceTimersByTimeAsync(20)
+    v.key('keydown', { key: 'a', code: 'KeyA' })
+    expect(v.frames()).toEqual([])
+  })
+})
+
 describe('#3316 — which channel a frame goes on', () => {
   it('with a device that takes them, keys and buttons go on a reliable, ordered channel, motion stays', async () => {
     const v = await viewer(FIXTURE.device_words.new)

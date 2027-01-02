@@ -274,6 +274,161 @@ describe('FR-138 P1c — hold', () => {
   })
 })
 
+// #5632 — an unlocked computer whose display is off: its frames go on, some of what
+// they show stands still, and the notice over them is the only thing that says so.
+describe('#5632 — the notice over a picture that may be old', () => {
+  const say = (r: Rig, m: Msg) => r.control().onmessage?.({ data: JSON.stringify(m) })
+  const dark = (r: Rig, more: Msg = { shown: true }) =>
+    say(r, { t: 'rc:media-waiting', for: 'display_wake', waits_ms: 3_600_000, hint: 'off', ...more })
+  /** From now on a frame comes only when the cell sends one. */
+  const still = () =>
+    vi.spyOn(FakePc.prototype, 'getStats').mockImplementation(async function (this: FakePc) {
+      return new Map([['in', { type: 'inbound-rtp', kind: 'video', bytesReceived: this.bytes, timestamp: Date.now() }]])
+    })
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('no frame takes it away, however many come; "live again" does, with no frame after it', async () => {
+    const r = makeRig()
+    await live(r)
+    dark(r)
+    await flush(15_000)
+    expect(r.rc.mediaWaiting.value?.shown, 'an old picture passes for live').toBe(true)
+    expect(FakePc.all).toHaveLength(1)
+    still()
+    say(r, { t: 'rc:media-live' })
+    expect(r.rc.mediaWaiting.value).toBeNull()
+  })
+
+  it('a wait with no picture ends with its first frame, as before, and not with "live again"', async () => {
+    const r = makeRig()
+    await live(r)
+    still()
+    dark(r, {})
+    await flush(2_000)
+    say(r, { t: 'rc:media-live' })
+    expect(r.rc.mediaWaiting.value?.for).toBe('display_wake')
+    r.pc().bytes += 10_000
+    await flush(2_000)
+    expect(r.rc.mediaWaiting.value).toBeNull()
+    r.rc.disconnect()
+  })
+
+  // The watchdog's own numbers: it asks for a key frame after 6 s without media,
+  // and makes the session anew after 10.
+  const asks = (r: Rig) => r.control().sent.filter((m) => String(m).includes('rc:keyframe')).length
+  /** A session that is up with no picture yet, and told that it may be old. */
+  const upWithNoPicture = (r: Rig, sid: string) => {
+    r.pc().setState('connected')
+    r.control().open()
+    dark(r)
+    expect(r.rc.sessionId.value).toBe(sid)
+  }
+
+  for (const pictures of ['no picture at all', 'pictures that stop']) {
+    it(`with ${pictures} a key frame is asked for, and then a new session`, async () => {
+      const r = makeRig()
+      if (pictures === 'no picture at all') still()
+      await live(r)
+      if (pictures !== 'no picture at all') await flush(2_000)
+      still()
+      dark(r)
+      await flush(6_500)
+      expect(asks(r), 'the picture is asked for').toBe(1)
+      expect(FakePc.all).toHaveLength(1)
+      await flush(6_000)
+      expect(r.sentOf('rc:session.request'), 'and then the session is made anew').toHaveLength(2)
+      r.rc.disconnect()
+    })
+  }
+
+  it('a picture that the key frame brings ends it: nothing is made anew', async () => {
+    const r = makeRig()
+    const silence = still()
+    await live(r)
+    dark(r)
+    await flush(6_500)
+    expect(asks(r)).toBe(1)
+    silence.mockRestore()
+    await flush(60_000)
+    expect(asks(r)).toBe(1)
+    expect(FakePc.all).toHaveLength(1)
+    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
+    r.rc.disconnect()
+  })
+
+  it('a wait with no picture starts the ladder of the redials again, as before; this notice does not', async () => {
+    const r = makeRig()
+    still()
+    await live(r)
+    await flush(12_000)
+    await nextRequest(r)
+    const sid = S2
+    r.deliver({ t: 'rc:session.created', session_id: sid, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: sid })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: sid, sdp: 'v=0\r\n' })
+    await flush()
+    upWithNoPicture(r, sid)
+    expect(r.rc.reconnectAttempt.value).toBeGreaterThan(0)
+    dark(r, {})
+    expect(r.rc.reconnectAttempt.value).toBe(0)
+    r.rc.disconnect()
+  })
+
+  it('ten sessions in a row without one: each waits longer than the last, up to 8 s, and no network is blamed', async () => {
+    const r = makeRig()
+    const at: Record<string, number[]> = { 'rc:terminate': [], 'rc:session.request': [] }
+    const send = r.ws.sendRaw
+    r.ws.sendRaw = (m: unknown) => {
+      at[(m as Msg).t]?.push(Date.now())
+      send(m)
+    }
+    still()
+    await live(r)
+    dark(r)
+    for (let n = 2; n <= 10; n += 1) {
+      for (let i = 0; i < 100 && at['rc:session.request']!.length < n; i += 1) await flush(250)
+      expect(r.rc.notice.value, `before session ${n}`).toBeNull()
+      const sid = `${S1.slice(0, -2)}${(0xd0 + n).toString(16)}`
+      r.deliver({ t: 'rc:session.created', session_id: sid, agent_id: AGENT })
+      r.deliver({ t: 'rc:ready', session_id: sid })
+      await flush()
+      r.deliver({ t: 'rc:sdp.answer', session_id: sid, sdp: 'v=0\r\n' })
+      await flush()
+      upWithNoPicture(r, sid)
+    }
+    const waited = at['rc:session.request']!.slice(1).map((t, i) => t - at['rc:terminate']![i]!)
+    expect(waited).toEqual([250, 500, 1000, 2000, 4000, 8000, 8000, 8000, 8000])
+    // The picture came at last, so the next trouble begins at the ladder's foot.
+    r.pc().bytes += 10_000
+    await flush(2_000)
+    expect(r.rc.reconnectAttempt.value).toBe(0)
+    r.rc.disconnect()
+  })
+
+  it('it ends with the session, and the next one says it again', async () => {
+    const r = makeRig()
+    await live(r)
+    dark(r)
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'agent_disconnect' })
+    await nextRequest(r)
+    expect(r.rc.mediaWaiting.value).toBeNull()
+    r.deliver({ t: 'rc:session.created', session_id: S2, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S2 })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: S2, sdp: 'v=0\r\n' })
+    await flush()
+    r.pc().setState('connected')
+    r.control().open()
+    dark(r)
+    await flush(5_000)
+    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
+    r.rc.disconnect()
+  })
+})
+
 describe('#5012 — a candidate never overtakes the offer', () => {
   const candidate = (n: number) => ({ candidate: { toJSON: () => ({ candidate: `candidate:${n}` }) } })
   const order = (r: Rig) =>

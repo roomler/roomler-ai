@@ -36,6 +36,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::capture::display::Locks;
 use crate::capture::{DirtyRect, Frame, PixelFormat, bench_marker};
 
 // ── Palette ─────────────────────────────────────────────────────────
@@ -72,6 +73,28 @@ pub fn gate(
         on_edge();
     }
     over(frame, seen.holds())
+}
+
+/// #5632 — `kept`, a sender's own last picture, under a wait for a dark display on
+/// Windows, or where its number of locks in the dark (`locks`) has moved while the
+/// sender was held up: the lock frame in its place, which its keepalives and key frames
+/// are made of until the next frame. `covered`: done for this wait.
+pub(crate) fn cover(
+    kept: &mut Option<Arc<Frame>>,
+    locks: &mut Locks,
+    covered: &mut bool,
+    waits: Option<crate::capture::WaitFor>,
+) {
+    let moved = locks.moved();
+    let covers = cfg!(any(target_os = "windows", test))
+        && (moved || waits == Some(crate::capture::WaitFor::DisplayWake));
+    if covers && !*covered {
+        *kept = kept.take().map(|frame| over(frame, true));
+    }
+    if moved {
+        *locks = Locks::now();
+    }
+    *covered = covers;
 }
 
 /// Produce a BGRA `Frame` of the requested dimensions painted with

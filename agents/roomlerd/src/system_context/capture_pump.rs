@@ -71,6 +71,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+#[cfg(feature = "scrap-capture")]
+use crate::capture::display;
 use crate::capture::gate::SlotFirst;
 use crate::capture::pace::{FLOOD_LINE_EVERY, LineEvery, Open, floor_remaining};
 use crate::capture::{DownscalePolicy, Frame, PixelFormat, ScreenCapture};
@@ -1054,6 +1056,8 @@ fn capture_one_blocking(
     #[cfg(feature = "scrap-capture")]
     if matches!(backend, ActiveBackend::Gdi(_))
         && last_dxgi_reclimb.elapsed() >= DXGI_RECLIMB_INTERVAL
+        // #5632 — a duplication of a display that is off has nothing better.
+        && !display::off_lately()
     {
         *last_dxgi_reclimb = Instant::now();
         if let Some(b) = try_build_dxgi(build) {
@@ -1073,14 +1077,28 @@ fn capture_one_blocking(
 
     match backend {
         #[cfg(feature = "scrap-capture")]
-        ActiveBackend::Dxgi(b) => match b.frame(cmd.output_cap, cmd.acquire_wait_ms()) {
-            Ok(frame) => {
+        ActiveBackend::Dxgi(b) => match b
+            .frame(cmd.output_cap, cmd.acquire_wait_ms())
+            .map(|f| (f.readback_us, dxgi_to_frame(f, start)))
+            .and_then(|(readback_us, frame)| {
+                // #5632 — of a display that is off, or just came on, a duplication can
+                // hand out one black picture and then nothing. That is no delivery:
+                // GDI comes, as where it is silent, and a black one of GDI goes out.
+                // One on the card is read back for it only until the first.
+                let first = !*delivered_since_build;
+                if (first || !frame.is_on_the_card()) && display::is_none(&frame, first) {
+                    *delivered_since_build = false;
+                    return Err(BackendBail::Transient);
+                }
+                Ok((readback_us, frame))
+            }) {
+            Ok((readback_us, frame)) => {
                 *consecutive_hard = 0;
                 *consecutive_access_lost = 0;
                 *consecutive_empty = 0;
                 *delivered_since_build = true;
-                readback.record(frame.readback_us);
-                Ok(Some(dxgi_to_frame(frame, start)))
+                readback.record(readback_us);
+                Ok(Some(frame))
             }
             // `SeatBusy` comes from an open and `frame` opens nothing. Were it
             // ever to come here it would mean what Transient means: not now.
@@ -1432,6 +1450,113 @@ mod tests {
         assert!(!capture_is_stuck(true, Duration::from_secs(3600)));
         // exactly at the threshold counts (>=)
         assert!(capture_is_stuck(false, STUCK_CAPTURE_RECOVERY_AFTER));
+    }
+
+    /// #5632 — what a duplication of a display that is off does on Windows Server
+    /// 2025 and Windows 11: one picture, wholly black, and then nothing, while GDI
+    /// reads the screen all the time.
+    #[cfg(feature = "scrap-capture")]
+    struct Duplication(std::collections::VecDeque<u8>);
+
+    #[cfg(feature = "scrap-capture")]
+    impl DxgiCapture for Duplication {
+        fn frame(&mut self, _: Option<(u32, u32)>, _: u32) -> Result<DxgiFrame, BackendBail> {
+            let colour = self.0.pop_front().ok_or(BackendBail::Transient)?;
+            Ok(DxgiFrame {
+                data: vec![colour; 8 * 8 * 4].into(),
+                width: 8,
+                height: 8,
+                stride: 8 * 4,
+                damage: crate::capture::Damage::Unknown,
+                source: None,
+                readback_us: None,
+            })
+        }
+        fn reset(&mut self) -> Result<(), BackendBail> {
+            Ok(())
+        }
+        fn dimensions(&self) -> (u32, u32) {
+            (8, 8)
+        }
+        fn kind(&self) -> &'static str {
+            "a cell's"
+        }
+    }
+
+    /// The one black picture is no delivery: it goes to nobody, and GDI is asked
+    /// within the 2 s of a silent duplication, and stays while the display is off.
+    /// So where the session had a picture before the display went off, and where the
+    /// duplication opens just after the display came on. With the display on, a black
+    /// window is a picture, also right after the dark where a picture came before it,
+    /// and the duplication a working one that is idle.
+    ///
+    /// Red: the black picture counted as a delivery; the climb back in the dark; the
+    /// display that just came on left out.
+    #[cfg(feature = "scrap-capture")]
+    #[tokio::test]
+    async fn a_black_picture_of_a_dark_display_brings_gdi() {
+        for (on, before, was_off) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let words = display::words_are_mine();
+            words.display(!was_off);
+            words.display(true);
+            let gives = if before { vec![9, 0] } else { vec![0] };
+            let mut backend = ActiveBackend::Dxgi(Box::new(Duplication(gives.into())));
+            let (mut hard, mut lost, mut empty) = (0, 0, 0);
+            let (mut climbed, mut built) = (Instant::now(), Instant::now());
+            let (mut delivered, mut primed) = (false, false);
+            let (start, totals) = (Instant::now(), ReadbackTotals::default());
+            let (reply, _answer) = oneshot::channel();
+            let cmd = CaptureCmd {
+                reply,
+                output_cap: None,
+                pace: None,
+            };
+            let build = Build::new(Open::default());
+            let mut asks = |backend: &mut ActiveBackend, climbed: &mut Instant| {
+                let got = capture_one_blocking(
+                    backend,
+                    &mut hard,
+                    &mut lost,
+                    &mut empty,
+                    climbed,
+                    &mut built,
+                    &mut delivered,
+                    &mut primed,
+                    start,
+                    &cmd,
+                    &totals,
+                    &build,
+                );
+                got.expect("no error").map(|frame| frame.width)
+            };
+            if before {
+                assert_eq!(asks(&mut backend, &mut climbed), Some(8));
+            }
+            words.display(on);
+            let mut frames = Vec::new();
+            while start.elapsed() < STUCK_CAPTURE_RECOVERY_AFTER + Duration::from_millis(500) {
+                frames.extend(asks(&mut backend, &mut climbed));
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            let gdi = matches!(backend, ActiveBackend::Gdi(_));
+            let none = !on || was_off && !before;
+            assert_eq!(gdi, none, "on: {on}, {before}, {was_off}");
+            if !none {
+                assert_eq!(frames, [8], "the black one goes out");
+                continue;
+            }
+            assert!(!frames.is_empty() && !frames.contains(&8), "{frames:?}");
+            climbed = Instant::now() - DXGI_RECLIMB_INTERVAL;
+            let at = climbed;
+            asks(&mut backend, &mut climbed);
+            assert_eq!(climbed, at, "no climb back in the dark");
+        }
     }
 
     #[test]

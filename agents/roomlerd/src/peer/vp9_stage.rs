@@ -395,8 +395,8 @@ impl<F: FrameSource> FrameSource for LockOverlay<F> {
     fn set_output_cap(&mut self, cap: Option<(u32, u32)>) {
         self.inner.set_output_cap(cap);
     }
-    fn waiting(&self) -> bool {
-        self.inner.waiting()
+    fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+        self.inner.waits_for()
     }
     fn hold(&self) {
         self.inner.hold();
@@ -1103,8 +1103,8 @@ mod tests {
             }
         }
         fn set_output_cap(&mut self, _cap: Option<(u32, u32)>) {}
-        fn waiting(&self) -> bool {
-            false
+        fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+            None
         }
         fn hold(&self) {}
         fn pace(&self, _paced: Option<u32>) {}
@@ -1565,8 +1565,8 @@ mod tests {
             }
         }
         fn set_output_cap(&mut self, _cap: Option<(u32, u32)>) {}
-        fn waiting(&self) -> bool {
-            false
+        fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+            None
         }
         fn hold(&self) {}
         fn pace(&self, _paced: Option<u32>) {}
@@ -1841,8 +1841,8 @@ mod tests {
             Taken::Frame(f, Some(Instant::now()), Vec::new())
         }
         fn set_output_cap(&mut self, _cap: Option<(u32, u32)>) {}
-        fn waiting(&self) -> bool {
-            false
+        fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+            None
         }
         fn hold(&self) {}
         fn pace(&self, _paced: Option<u32>) {}

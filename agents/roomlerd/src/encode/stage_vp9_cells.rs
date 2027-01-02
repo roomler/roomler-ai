@@ -98,8 +98,8 @@ impl FrameSource for TestSource {
         )
     }
     fn set_output_cap(&mut self, _: Option<(u32, u32)>) {}
-    fn waiting(&self) -> bool {
-        false
+    fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+        None
     }
     fn hold(&self) {}
     fn pace(&self, _: Option<u32>) {}

@@ -1161,7 +1161,7 @@ sequenceDiagram
 
 | On the pass | What it takes | Why it may |
 |---|---|---|
-| R4b's slot and its `commands`, `facts`, `due` and `stopped` | a short mutex each | the capture stage's hand-off (R4b) |
+| R4b's slot and its `commands`, `facts`, `due` and `stopped`; on Windows `capture::display`'s `WORDS` after `facts` | a short mutex each | the capture stage's hand-off (R4b), and what Windows says of its display (#5632) |
 | The sink's park (R7, I1) | tokio's `Notify` waiter list | the park is the wait; the list is held only to register |
 | An open | `OpenTrail` | at an open only, for `rc:media-plan`'s trail |
 | `PlanCell::load_or` | nothing: a seqlock read, at most 64 spins and 4 yields while a publish is under way, then the last plan (#5008 review m3) | a publish never holds the pass |

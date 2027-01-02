@@ -100,6 +100,7 @@ const NEXT_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 /// then `take()`s the slot. Semantics are "latest frame wins" — if a
 /// new frame arrives before the async side reads, the old one is
 /// dropped, matching scrap's DXGI behaviour.
+#[derive(Default)]
 struct SharedSlot {
     latest: Mutex<Option<FramePayload>>,
     notify: Notify,
@@ -138,10 +139,22 @@ struct FramePayload {
     height: u32,
     stride: u32,
     captured_at: Instant,
+    /// #5632 — read as the handler begins.
+    locks: super::display::Locks,
     damage: Damage,
     /// Phase B — native dims when the handler GPU-scaled before the
     /// readback; `None` = the payload is native-sized.
     source: Option<(u32, u32)>,
+}
+
+impl SharedSlot {
+    /// The frame that waits. #5632 — one whose number of locks in the dark has moved
+    /// stays, and with it the damage that the next one takes on as it replaces it: one
+    /// frame, as the slot holds on any still screen.
+    fn take(&self) -> Option<FramePayload> {
+        let mut slot = self.latest.lock().unwrap();
+        slot.take_if(|frame| !frame.locks.moved())
+    }
 }
 
 /// Cap on accumulated damage rects (slot unions can grow the list). Past
@@ -196,6 +209,33 @@ pub struct WgcCapture {
 /// it is always ON there.
 fn bake_cursor(request: PointerRequest, env_escape_hatch: bool) -> bool {
     request == PointerRequest::InFrame || env_escape_hatch
+}
+
+/// The workers that an open gave up, of every session.
+struct Late(Vec<thread::JoinHandle<()>>);
+
+impl Late {
+    fn add(&mut self, worker: thread::JoinHandle<()>) {
+        self.0.retain(|worker| !worker.is_finished());
+        self.0.push(worker);
+    }
+
+    fn any(&self) -> bool {
+        self.0.iter().any(|worker| !worker.is_finished())
+    }
+}
+
+fn late() -> std::sync::MutexGuard<'static, Late> {
+    static LATE: Mutex<Late> = Mutex::new(Late(Vec::new()));
+    LATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// #5632 — a worker that an open gave up is still at it. An open that is tried
+/// again and again in the dark (`display::opens_in_the_dark`) starts none beside
+/// it.
+pub(super) fn a_worker_is_late() -> bool {
+    late().any()
 }
 
 /// The worker gave no ready-ack within the open's 2 s: it may still be setting
@@ -306,7 +346,7 @@ impl WgcCapture {
 
         // Ready-ack channel so init failures surface synchronously to
         // the caller instead of silently starving next_frame().
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SizeInt32>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(SizeInt32, bool)>>();
 
         let worker = thread::Builder::new()
             .name("roomlerd-wgc-capture".into())
@@ -320,7 +360,7 @@ impl WgcCapture {
                     ready_tx.clone(),
                     wake_for_worker,
                 ) {
-                    tracing::error!(%e, "wgc worker init failed");
+                    unless_again!(error, %e, "wgc worker init failed");
                     let _ = ready_tx.send(Err(e));
                 }
             })
@@ -328,10 +368,16 @@ impl WgcCapture {
 
         // Wait up to 2 s for init (D3D11 device + WGC session setup is
         // usually <200 ms but we allow slack for slow GPUs).
-        let size = match ready_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(size)) => size,
+        let (size, pointer_in_frame) = match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(ready)) => ready,
             Ok(Err(e)) => return Err(e),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(AckTimeout.into()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // #5632 — nobody takes its frames any more: once it is set up,
+                // its loop ends at the first look.
+                shutdown.store(true, std::sync::atomic::Ordering::Release);
+                late().add(worker);
+                return Err(AckTimeout.into());
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(anyhow!("wgc worker ended without an ack"));
             }
@@ -381,7 +427,7 @@ impl WgcCapture {
     /// the gate pace it (`capture::gate`). The legacy gate in `next_frame`
     /// sleeps first and looks second.
     async fn next_frame_slot_first(&mut self) -> Result<Option<Frame>> {
-        let mut payload = self.shared.latest.lock().unwrap().take();
+        let mut payload = self.shared.take();
         if payload.is_none() {
             // Same wait as the legacy path: bail with None on timeout so the
             // pump can loop and decide idle behaviour (keepalive).
@@ -393,7 +439,7 @@ impl WgcCapture {
             {
                 return Ok(None);
             }
-            payload = self.shared.latest.lock().unwrap().take();
+            payload = self.shared.take();
         }
         let Some(mut payload) = payload else {
             return Ok(None);
@@ -405,7 +451,7 @@ impl WgcCapture {
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
             // A fresher frame may have landed while the source was paced.
-            if let Some(newer) = self.shared.latest.lock().unwrap().take() {
+            if let Some(newer) = self.shared.take() {
                 payload = newer;
             }
         }
@@ -456,7 +502,7 @@ impl ScreenCapture for WgcCapture {
         self.last_frame_at = Some(Instant::now());
 
         // Fast path: a frame is already waiting in the slot.
-        if let Some(payload) = self.shared.latest.lock().unwrap().take() {
+        if let Some(payload) = self.shared.take() {
             return Ok(Some(payload_to_frame(payload, self.monitor, self.start)));
         }
 
@@ -469,7 +515,7 @@ impl ScreenCapture for WgcCapture {
             return Ok(None);
         }
 
-        let Some(payload) = self.shared.latest.lock().unwrap().take() else {
+        let Some(payload) = self.shared.take() else {
             // Handler fired but another reader beat us to the slot
             // (shouldn't happen with a single reader, but be robust).
             return Ok(None);
@@ -594,7 +640,7 @@ fn worker_main(
     shared: Arc<SharedSlot>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     bake_cursor: bool,
-    ready_tx: std::sync::mpsc::Sender<Result<SizeInt32>>,
+    ready_tx: std::sync::mpsc::Sender<Result<(SizeInt32, bool)>>,
     min_update_wake: Option<std::sync::mpsc::Receiver<()>>,
 ) -> Result<()> {
     // RoInitialize must be called on every thread that touches WinRT
@@ -628,7 +674,8 @@ fn worker_main(
         Some((adapter, name)) => match create_d3d11_device(Some(&adapter)) {
             Ok((device, context)) => (device, context, Some(name)),
             Err(e) => {
-                tracing::warn!(
+                unless_again!(
+                    warn,
                     %e,
                     adapter = %name,
                     "FR-118: WGC's device would not open on the GPU-input encoder's adapter — the default adapter"
@@ -646,7 +693,7 @@ fn worker_main(
         match TexturePool::new(&d3d_device) {
             Ok(pool) => Some(Arc::new(pool)),
             Err(e) => {
-                tracing::warn!(%e, "FR-118: zero-copy is on, but WGC's device takes no texture pool — CPU frames");
+                unless_again!(warn, %e, "FR-118: zero-copy is on, but WGC's device takes no texture pool — CPU frames");
                 None
             }
         }
@@ -654,7 +701,8 @@ fn worker_main(
         None
     };
     if zero_copy {
-        tracing::info!(
+        unless_again!(
+            info,
             adapter = adapter_name.as_deref().unwrap_or("the default adapter"),
             gpu_frames = texture_pool.is_some(),
             "FR-118: WGC zero-copy ON — frames stay on the GPU, read back only if a consumer asks"
@@ -720,10 +768,12 @@ fn worker_main(
     // without a rebuild if a field regression appears. FR-85 P1d: a
     // RECORDING's session always bakes it — the file has no other channel
     // (`bake_cursor`, decided by the constructor).
-    let _ = session.SetIsCursorCaptureEnabled(bake_cursor);
+    // #5632 — a Windows before 2004 has no such switch, and always draws it.
+    let switched = session.SetIsCursorCaptureEnabled(bake_cursor).is_ok();
+    let pointer_in_frame = bake_cursor || !switched;
 
     // Size is known now — ack to the constructor so it can return.
-    ready_tx.send(Ok(size)).ok();
+    ready_tx.send(Ok((size, pointer_in_frame))).ok();
 
     // 5. Register the FrameArrived handler. State captured into the
     //    closure: the frame pool (for TryGetNextFrame), a reusable
@@ -741,6 +791,7 @@ fn worker_main(
             let Some(pool) = sender.as_ref() else {
                 return Ok(());
             };
+            let locks = super::display::Locks::now();
             let frame = match pool.TryGetNextFrame() {
                 Ok(f) => f,
                 Err(e) => {
@@ -824,6 +875,7 @@ fn worker_main(
                 height: h,
                 stride,
                 captured_at: Instant::now(),
+                locks,
                 damage,
                 source: None,
             };
@@ -1267,6 +1319,84 @@ fn pin_mta() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5632 — the slot, and a frame on it as the computer is locked in the dark. It is
+    /// not taken any more, and it stays, so that the next frame takes on its damage. That
+    /// one goes out, and there is never a second. Every ask takes from the slot this way,
+    /// and the number is read before Windows is asked for the frame.
+    ///
+    /// Red: the number not asked at the take; the frame thrown away there; the number
+    /// read after the frame; an ask that takes by itself.
+    #[test]
+    fn a_frame_whose_number_has_moved_waits_for_the_next_one() {
+        let words = crate::capture::display::words_are_mine();
+        let slot = SharedSlot::default();
+        let arrives = |pixel: u8| {
+            *slot.latest.lock().unwrap() = Some(FramePayload {
+                data: FrameData::Cpu(vec![pixel; 4]),
+                width: 1,
+                height: 1,
+                stride: 4,
+                captured_at: Instant::now(),
+                locks: crate::capture::display::Locks::now(),
+                damage: Damage::Unknown,
+                source: None,
+            });
+        };
+        let takes = || {
+            let taken = slot.take()?;
+            Some(payload_to_frame(taken, 0, Instant::now()).cpu()[0])
+        };
+        arrives(7);
+        assert_eq!((takes(), takes()), (Some(7), None));
+        arrives(8);
+        words.off_locked_and_on();
+        assert_eq!((takes(), takes()), (None, None));
+        assert!(slot.latest.lock().unwrap().is_some(), "for its damage");
+        arrives(9);
+        assert_eq!((takes(), takes()), (Some(9), None));
+
+        let src = include_str!("wgc_backend.rs");
+        let product = src.split("\nmod tests {").next().expect("the product part");
+        assert_eq!(product.matches("self.shared.take()").count(), 5, "the asks");
+        assert!(!product.contains("latest.lock().unwrap().take()"));
+        let read = product.find("let locks = super::display::Locks::now();");
+        assert!(read.expect("read") < product.find("pool.TryGetNextFrame()").expect("asked"));
+    }
+
+    /// #5632 — two sessions, and WGC hangs for both. The worker of the second open
+    /// ends, the first one's does not: it is still late.
+    ///
+    /// Red: the last one alone kept.
+    #[test]
+    fn a_late_worker_is_not_forgotten_for_a_later_one() {
+        let hangs = || {
+            let (go, goes) = std::sync::mpsc::channel::<()>();
+            (go, thread::spawn(move || _ = goes.recv()))
+        };
+        let ends = |late: &Late, left: usize| {
+            let from = Instant::now();
+            while late.0.iter().filter(|w| !w.is_finished()).count() > left {
+                assert!(from.elapsed() < Duration::from_secs(20), "it never ends");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut late = Late(Vec::new());
+        assert!(!late.any());
+        let ((first, one), (second, two)) = (hangs(), hangs());
+        late.add(one);
+        late.add(two);
+        drop(second);
+        ends(&late, 1);
+        assert!(late.any(), "the first one's");
+        drop(first);
+        ends(&late, 0);
+        assert!(!late.any());
+        let (third, three) = hangs();
+        late.add(three);
+        assert_eq!(late.0.len(), 1, "the ones that ended are let go");
+        drop(third);
+    }
 
     /// FR-135 R12 (FR-167 #4996) — off the stage's path the worker keeps its
     /// literal 100 ms sleep between shutdown checks; the wake exists only on

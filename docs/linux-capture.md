@@ -1811,7 +1811,7 @@ sequenceDiagram
 |---|---|---|
 | "off" | the grab found no plane bound, a connector is `connected`, and no CRTC drives a mode (`display_off`) | a passing modeset keeps its CRTC. A host with no monitor connected has no display to wake, so it is not "off" and falls through as before |
 | the running session | while dark, `next_frame` looks again every 250 ms and says "no frame"; `DrmCapture::waits_for` answers `DisplayWake` | nothing changes until the display wakes, so a frame period's worth of ioctls would buy nothing |
-| the pumps | a "no frame" whose capture waits goes to `CaptureWait`. It tells the controller once (`rc:media-waiting`, `for: "display_wake"`, 60 minutes) and again every 30 minutes, and no keepalive goes out. A frame ends the wait | the viewer clears its notice at the first decoded frame, and a keepalive would be one; the viewer holds its watchdog only until the deadline it was told |
+| the pumps, and the encode stage's shell (`peer/encode_stage.rs`, off by default) | a "no frame" whose capture waits goes to `CaptureWait`. It tells the controller once (`rc:media-waiting`, `for: "display_wake"`, 60 minutes) and again every 30 minutes, and no keepalive goes out. A frame ends the wait. The shell asks on its own 50 ms tick, since its stage has no word for a wait (#5632) | the viewer clears its notice at the first decoded frame, and a keepalive would be one; the viewer holds its watchdog only until the deadline it was told |
 | the open | a session that opens during the blank waits for the wake: `open_through_wait` with `DISPLAY_OFF` (§5.3's wait, which P3e generalised). Told once, the display asked every second, the open tried again as it wakes, up to an hour, and dropped when the session ends. `capture-smoke` and the recorder fail at once, as before | the same wait GNOME's lock screen gets, with the DRM node's own state as the signal |
 | the hint | *This computer's display is off: it went to sleep. Moving the mouse or pressing a key wakes it, from this viewer when it controls the computer, or at the computer itself* | a system install's input goes through `uinput`, which the compositor counts as someone at the computer |
 | a system install that captures by itself (§1.2.1), at the open (#3696) | the viewer's input wakes the display while the person's session is on screen, unlocked, and does nothing else until a second after the first frame went out. The hint adds *Until the picture is back, and for a moment after it, a click or a key from this viewer does nothing but wake the display* (`WaitFor::GuardDark`, still `display_wake` on the wire), unless another automatic capture is viewing. If the screen locks in the dark or the person leaves it, the viewer is told `screen_unlock` or `session_away` instead, and back (`open_through_dark`) | the capture is not open yet, so without this its input was dropped, and the wait lasted until someone touched the computer |
@@ -1820,9 +1820,9 @@ sequenceDiagram
 The viewer titles the notice *This computer's display is asleep*, with no "if
 nobody answers" line (`mediaWaitingCopy`).
 
-⚠️ A shared stream's follower viewers (the multi-viewer pipeline) are not told.
-The notice goes to the session whose pump owns the capture, as P2d-2's and
-P5b's do.
+A shared stream's follower viewers (the multi-viewer pipeline) are told with the
+session whose pump owns the capture, and a viewer that joins while it waits is
+told as it joins (#3423, `media_share::Pipeline::tell_waiting`).
 
 **Kill switch**: `ROOMLERD_DRM_WAKE_WAIT=0` reads a dark display as before P3e.
 The worker logs the transitions: `drm capture: the display is off; waiting for

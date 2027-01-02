@@ -78,6 +78,7 @@ import {
   nextStallTicks,
   isDeadAir,
   agentIsWaiting,
+  waitRestsTheWatch,
   advanceEndsWait,
   mediaStopAfterTick,
   waitKeptAcrossReconnect,
@@ -2040,18 +2041,24 @@ describe('parseControlInbound', () => {
       parseControlInbound(
         '{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":117250,"hint":"asked to share"}',
       ),
-    ).toEqual({ kind: 'media_waiting', for: 'person_at_screen', waitsMs: 117250, hint: 'asked to share' })
+    ).toEqual({ kind: 'media_waiting', for: 'person_at_screen', waitsMs: 117250, hint: 'asked to share', shown: false })
+    // #5632 — over a picture, which an older agent never says.
+    expect(
+      parseControlInbound('{"t":"rc:media-waiting","for":"display_wake","waits_ms":1,"shown":true,"hint":"off"}'),
+    ).toEqual({ kind: 'media_waiting', for: 'display_wake', waitsMs: 1, hint: 'off', shown: true })
     expect(parseControlInbound('{"t":"rc:media-waiting","for":"some_future_wait","waits_ms":0}')).toEqual({
       kind: 'media_waiting',
       for: 'some_future_wait',
       waitsMs: 0,
       hint: '',
+      shown: false,
     })
     // No duration, or a nonsense one, is not a wait the watchdog can honour.
     expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen"}')).toBeNull()
     expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":-5}')).toBeNull()
     expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":"120000"}')).toBeNull()
     expect(parseControlInbound('{"t":"rc:media-waiting","waits_ms":1000}')).toBeNull()
+    expect(parseControlInbound('{"t":"rc:media-live"}')).toEqual({ kind: 'media_live' })
   })
 
   it('returns null for non-string input', () => {
@@ -5998,6 +6005,13 @@ describe('FR-93: an agent that says it cannot capture is believed', () => {
     expect(agentIsWaiting(w, 999_999)).toBe(true)
     expect(agentIsWaiting(w, 1_000_000 + RC_MEDIA_WAITING_GRACE_MS - 1)).toBe(true)
     expect(agentIsWaiting(w, 1_000_000 + RC_MEDIA_WAITING_GRACE_MS)).toBe(false)
+    // #5632 — over a picture it does not hold the watchdog back: frames go on.
+    const over = { ...w, for: 'display_wake', shown: true }
+    expect(waitRestsTheWatch(null, 0)).toBe(false)
+    expect(waitRestsTheWatch(w, 999_999)).toBe(true)
+    expect(waitRestsTheWatch({ ...over, shown: false }, 999_999)).toBe(true)
+    expect(waitRestsTheWatch(over, 999_999)).toBe(false)
+    expect(waitRestsTheWatch(w, 1_000_000 + RC_MEDIA_WAITING_GRACE_MS)).toBe(false)
   })
 
   // FR-93 P5f — the agent's last frame travels on the video channel and its

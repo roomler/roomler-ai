@@ -250,6 +250,52 @@ pub(crate) fn reopen_with(
     now
 }
 
+/// #5632 — what a DataChannel pump does before it opens its capture again itself,
+/// in its error arm (`backoff`, its ladder) and at the FFmpeg pump's transport flip,
+/// which has none: the old capture is let go of (`None`), or held until the new one is open,
+/// and then the pump waits.
+///
+/// - Where the capture waits (`paced`) it goes first: a paced open waits for a
+///   seat, and it would wait on the one held here (FR-135 R4a).
+/// - On Windows it always does. Desktop Duplication gives a process an output
+///   once, so an open beside the old capture is refused (0x80070057, #3272). One
+///   in the dark tries again for as long as it is ([`super::display`]): all
+///   night, if the old capture is here all night. The flip waits [`LET_GO_WITHIN`].
+/// - Elsewhere it is held, and the flip waits for nothing, as before: no open there
+///   waits for a dark display, and the desktop's portal has its own rules.
+///
+/// Nothing reads the old capture while the new one opens, so a viewer loses no
+/// picture by it. The track pump lets go first everywhere.
+pub async fn dc_let_go(
+    paced: bool,
+    old: Box<dyn super::ScreenCapture>,
+    backoff: Option<&mut super::ReopenBackoff>,
+) -> Option<Box<dyn super::ScreenCapture>> {
+    let_go_on(cfg!(target_os = "windows"), paced, old, backoff).await
+}
+
+/// The thread behind a Windows capture lets go a moment after its drop, which does
+/// not wait for it: WGC's looks whether it is to end every 100 ms
+/// (`wgc_backend::worker_main`), and scrap's ends a grab that is under way within
+/// 100 ms (`scrap_backend::capture_one_blocking`). That, and as much again.
+pub(super) const LET_GO_WITHIN: Duration = Duration::from_millis(200);
+
+/// [`dc_let_go`], with the platform passed in.
+pub(crate) async fn let_go_on(
+    windows: bool,
+    paced: bool,
+    old: Box<dyn super::ScreenCapture>,
+    backoff: Option<&mut super::ReopenBackoff>,
+) -> Option<Box<dyn super::ScreenCapture>> {
+    let held = (!windows && !paced).then_some(old);
+    match backoff {
+        Some(ladder) => ladder.rest().await,
+        None if windows => tokio::time::sleep(LET_GO_WITHIN).await,
+        None => {}
+    }
+    held
+}
+
 /// FR-167 D32 (#5025, the hub's q1 = A) — the hold at the capture stage's
 /// reopen (`capture::stage`, FR-135 R4b): a lost capture, or the transport
 /// flip's `reopen_at`. Either DataChannel pump's stage: the FFmpeg pump's,
@@ -2382,12 +2428,15 @@ mod tests {
             capture::pace::dc_open(pace_capture, false, &media_paths, session_id";
         // FR-167 D32 (#5025): the old capture is held aside, let go of first
         // where the capture waits, and the hold read again before the open.
-        const LET_GO: &str = "let mut old = Some(capturer); if pace_capture { drop(old.take()); }";
+        // #5632: in one call with the backoff, which the flip does not have.
+        const LET_GO: &str = "let backoff = Some(&mut reopen_backoff); \
+            let mut old = capture::pace::dc_let_go(pace_capture, capturer, backoff).await;";
+        const LET_GO_AT_THE_FLIP: &str =
+            "let mut old = capture::pace::dc_let_go(pace_capture, capturer, None).await;";
         const REREAD_VP9: &str = "pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, false); \
             if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture);";
         const REREAD_FFMPEG: &str = "pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, true); \
             if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture);";
-        const BACKOFF: &str = "tokio::time::sleep(reopen_backoff.delay()).await;";
         const REST_VP9: &str = "if pace_capture { \
             empty_guard.rest(capture_started.elapsed(), capturer.backend()).await; \
             continue; }";
@@ -2430,7 +2479,7 @@ mod tests {
             pump,
             &code,
             1,
-            &format!("{LET_GO} {BACKOFF} {REREAD_VP9} capturer = {REOPEN_VP9}"),
+            &format!("{LET_GO} {REREAD_VP9} capturer = {REOPEN_VP9}"),
         );
         // The stage's reopen opens the first open again, on the hold it read
         // again (`vp9_stage::Opens::restage`, its cell and D32's below).
@@ -2474,16 +2523,14 @@ mod tests {
             &format!(
                 "let t = watch.start(); \
                  if let Some(s) = stage.as_ref() {{ s.reopen_at(target_fps); }} else {{ \
-                 {LET_GO} {REREAD_FFMPEG} capturer = {REOPEN_FFMPEG}"
+                 {LET_GO_AT_THE_FLIP} {REREAD_FFMPEG} capturer = {REOPEN_FFMPEG}"
             ),
         );
         want(
             pump,
             &code,
             1,
-            &format!(
-                "let t = watch.start(); {LET_GO} {BACKOFF} {REREAD_FFMPEG} capturer = {REOPEN_FFMPEG}"
-            ),
+            &format!("let t = watch.start(); {LET_GO} {REREAD_FFMPEG} capturer = {REOPEN_FFMPEG}"),
         );
         // The fourth is the capture stage's reopen, the same paced open, which
         // carries the session's `copy_readback` as the other three do. The
@@ -2599,7 +2646,7 @@ mod tests {
     /// not spelled `open.paced_by_stage` (a destructured `Open`); an override
     /// that answers a constant instead of its `Open`; and a product module
     /// whose `#[cfg(..)]` line holds "test" for another reason. The wrapper
-    /// rule (`.next_frame(`) has no impl to hold today.
+    /// rule (`.next_frame(`) holds one impl, #5632's `DisplayGate`.
     #[test]
     fn every_capture_that_drops_its_gate_for_a_stage_answers_paced_by_stage_itself() {
         // Built from `Open::paced_by_stage` to drop the backend's own gate.
@@ -2619,6 +2666,9 @@ mod tests {
             ("capture/stage.rs", "StagedCapture"),
             // Holds nothing of the capture it stands for.
             ("capture/stage.rs", "Unstaged"),
+            // #5632 — takes its frames from another, and hands the question
+            // on to it (the wrapper rule below).
+            ("capture/display.rs", "DisplayGate"),
         ];
         // The product's reads of an `Open`'s `paced_by_stage`, by file: the
         // opener's two (WGC's `primary_paced`, `scrap_open`), and the
@@ -2636,6 +2686,11 @@ mod tests {
                 "media_share/notice_tests.rs",
                 "media_share.rs",
                 "mod notice_tests;",
+            ),
+            (
+                "peer/encode_stage/m6_tests.rs",
+                "peer/encode_stage.rs",
+                "mod m6_tests;",
             ),
         ];
         // The override, at whatever indent its impl stands.
@@ -2767,6 +2822,112 @@ mod tests {
         );
     }
 
+    /// #5632 — which reopen of a pump's own lets its old capture go first, and how
+    /// long it waits after that: the error arm its backoff, and the flip nothing,
+    /// except on Windows, where the thread behind the old one needs a moment. The
+    /// old one goes before the wait. That each reopen asks is read above, in
+    /// `with_the_switch_on_no_dc_pump_sleeps_on_an_empty`.
+    ///
+    /// Red: an unpaced one held on Windows; no wait at its flip; one elsewhere; or
+    /// the old one dropped after the wait.
+    #[tokio::test(start_paused = true)]
+    async fn the_old_capture_goes_first_on_windows_and_where_the_new_one_waits() {
+        type WentAt = std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>;
+        struct Old(WentAt);
+        impl Drop for Old {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = Some(tokio::time::Instant::now());
+            }
+        }
+        #[async_trait::async_trait]
+        impl ScreenCapture for Old {
+            async fn next_frame(&mut self) -> anyhow::Result<Option<crate::capture::Frame>> {
+                Ok(None)
+            }
+            fn monitor_count(&self) -> u8 {
+                1
+            }
+            fn refresh_hz(&self) -> Option<u16> {
+                None
+            }
+        }
+        for (windows, paced, held) in [
+            (true, false, false),
+            (true, true, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            for (fails, waits) in [(true, 500), (false, if windows { 200 } else { 0 })] {
+                let mut ladder = crate::capture::ReopenBackoff::new();
+                let (went, from) = (WentAt::default(), tokio::time::Instant::now());
+                let old = Box::new(Old(went.clone()));
+                let given = fails.then_some(&mut ladder);
+                let kept = let_go_on(windows, paced, old, given).await;
+                let case = format!("Windows {windows}, paced {paced}, it fails: {fails}");
+                assert_eq!(kept.is_some(), held, "{case}");
+                assert_eq!(*went.lock().unwrap(), (!held).then_some(from), "{case}");
+                assert_eq!(from.elapsed(), Duration::from_millis(waits), "{case}");
+            }
+        }
+        let (went, from) = (WentAt::default(), tokio::time::Instant::now());
+        let here = dc_let_go(false, Box::new(Old(went)), None).await.is_some();
+        assert_eq!(here, !cfg!(target_os = "windows"));
+        assert_eq!(!from.elapsed().is_zero(), cfg!(target_os = "windows"));
+    }
+
+    /// #5632 — who opens a failed capture again, the track pump, the two DataChannel
+    /// pumps and the capture stage, waits by [`super::super::ReopenBackoff::rest`],
+    /// which a display that comes on ends. The stage ends at its stop first,
+    /// whatever the display does.
+    ///
+    /// Red: a plain sleep in one of them, or the stage's stop behind the wait.
+    #[test]
+    fn who_opens_a_failed_capture_again_waits_by_the_one_rest() {
+        let squeezed = |src: &str| {
+            let product = src.split("\nmod tests {").next().expect("the product");
+            product.split_whitespace().collect::<String>()
+        };
+        let pumps = squeezed(include_str!("../peer.rs"));
+        let stage = squeezed(include_str!("stage.rs"));
+        let here = squeezed(include_str!("pace.rs"));
+        for (src, rest, times) in [
+            (&pumps, "drop(capturer);reopen_backoff.rest().await;", 1),
+            (&pumps, "letbackoff=Some(&mutreopen_backoff);", 2),
+            (&pumps, "reopen_backoff", 3 + 3),
+            (&here, "Some(ladder)=>ladder.rest().await,", 1),
+            (
+                &stage,
+                "biased;_=stop.cancelled()=>returnNone,_=super::pace::dc_let_go(true,old,backoff)=>{}",
+                1,
+            ),
+        ] {
+            assert_eq!(src.matches(rest).count(), times, "{rest}");
+        }
+    }
+
+    /// #5632 — [`LET_GO_WITHIN`] is longer than either thread needs, as their own
+    /// sources have it, and a viewer does not notice it.
+    ///
+    /// Red: a worker that looks less often, or grabs for longer, than it allows.
+    #[test]
+    fn the_flip_waits_for_longer_than_a_capture_thread_needs() {
+        for (src, its) in [
+            (
+                include_str!("scrap_backend.rs"),
+                "let deadline = Instant::now() + Duration::from_millis(100);",
+            ),
+            (
+                include_str!("wgc_backend.rs"),
+                "Some(wake) => wait_for_a_move(wake, Duration::from_millis(100)), \
+                 None => thread::sleep(Duration::from_millis(100)), }",
+            ),
+        ] {
+            assert!(code_of(src).contains(&code_of(its)), "{its}");
+        }
+        assert!(LET_GO_WITHIN >= Duration::from_millis(100) * 2);
+        assert!(LET_GO_WITHIN <= Duration::from_millis(500));
+    }
+
     /// FR-167 D32 (#5025), red first — the pumps, read from `peer.rs` as
     /// compiled: every capture a DataChannel pump opens after its first reads
     /// the hold again. Each inline reopen (the VP9 pump's error arm; the FFmpeg
@@ -2797,7 +2958,10 @@ mod tests {
             );
             for (what, want) in [
                 (reread.as_str(), reopens),
-                ("let mut old = Some(capturer);", reopens),
+                (
+                    "let mut old = capture::pace::dc_let_go(pace_capture, capturer,",
+                    reopens,
+                ),
                 ("drop(old);", reopens),
                 (RESTAGE, stages),
                 (first.as_str(), 1),

@@ -205,6 +205,9 @@ enum OwnerNotice {
     Waiting {
         why: crate::capture::WaitFor,
         until: std::time::Instant,
+        /// #5632 — the owner's own open told it, on Windows: it waits for a dark
+        /// display, perhaps all night ([`WaitTeller::tell`]).
+        in_the_dark: bool,
     },
 }
 
@@ -335,10 +338,18 @@ impl PipelineInner {
     /// until the dialog gives up by itself, counted from when the desktop was
     /// asked (`capture::portal::pending`), and only while the owner's own viewer
     /// may still see what it waits for ([`a_notice_keeps_the_followers`]).
-    fn waits_for_the_person(&self) -> bool {
-        let asked = matches!(&self.notice, Some(OwnerNotice::Waiting { why, until })
-            if is_dialog(*why) && std::time::Instant::now() < *until);
-        asked && a_notice_keeps_the_followers(self.owner_peer_state())
+    /// #5632 — so with an open that waits for a dark display, until it gives up or
+    /// tells its wait again. Not with what a pump's own capture waits for: that
+    /// pump beats, and one that hangs under its notice is a corpse.
+    fn an_open_holds_the_pump(&self) -> bool {
+        let waits = matches!(&self.notice, Some(OwnerNotice::Waiting { why, until, in_the_dark })
+            if (is_dialog(*why) || *in_the_dark) && std::time::Instant::now() < *until);
+        waits && a_notice_keeps_the_followers(self.owner_peer_state())
+    }
+
+    /// #5632 — the kept notice is of an open that waits for a dark display.
+    fn an_open_waits_in_the_dark(&self) -> bool {
+        matches!(self.notice, Some(OwnerNotice::Waiting { in_the_dark, .. }) if in_the_dark)
     }
 
     /// #5081 — the state of the owner's own peer connection. `None`: none is
@@ -360,8 +371,9 @@ impl PipelineInner {
     /// #5345 — the open that asked the person at the screen is back. Nobody who
     /// comes from now on waits for them, and a pump that hangs before its next
     /// picture is a corpse again after [`PIPELINE_STALE`], counted from here:
-    /// its loop beats only once it runs.
-    fn the_person_answered(&mut self) {
+    /// its loop beats only once it runs. #5632 — or one that waited for a dark
+    /// display.
+    fn the_open_is_back(&mut self) {
         if let Some(OwnerNotice::Waiting { until, .. }) = &mut self.notice {
             *until = std::time::Instant::now();
         }
@@ -441,8 +453,8 @@ fn is_dialog(why: crate::capture::WaitFor) -> bool {
 /// The owner beats every pump-loop iteration (including backpressure skips
 /// and empty polls, ≤ ~35 ms apart in a healthy pump), so 10 s of silence
 /// means a wedged task, or an open that waits on its host. One that waits for
-/// the person at the screen is no corpse (#5345,
-/// [`PipelineInner::waits_for_the_person`]).
+/// the person at the screen is no corpse (#5345), nor is one that waits for a
+/// dark display on Windows (#5632, [`PipelineInner::an_open_holds_the_pump`]).
 const PIPELINE_STALE: Duration = Duration::from_secs(10);
 
 /// #5337 — how long a follower that may be the owner's own page, loaded again
@@ -687,6 +699,22 @@ impl Pipeline {
             }
         }
         (wanted, inner.followers.len())
+    }
+
+    /// #5632 — the picture is live: each viewer that shares it and was told
+    /// that it may be old hears so (`peer::old_picture`).
+    pub(crate) fn says_live(&self) {
+        let sharing: Vec<_> = self
+            .inner
+            .lock()
+            .unwrap()
+            .followers
+            .iter()
+            .map(|f| (f.sink.session_id, f.sink.control_dc.clone()))
+            .collect();
+        for (session, cdc) in sharing {
+            crate::peer::old_picture::is_live(session, &cdc);
+        }
     }
 
     /// Floor-merge of the resolution dial: the smallest requested area wins
@@ -958,7 +986,7 @@ impl Pipeline {
         inner.last_fan_out_ms = now_ms();
         // #5081 — and from now on its quiet is read at the 4 s release.
         if !std::mem::replace(&mut inner.fanned_out, true)
-            && matches!(inner.notice, Some(OwnerNotice::Waiting { .. }))
+            && matches!(inner.notice, Some(OwnerNotice::Waiting { why, .. }) if !why.over_a_picture())
         {
             // #5345 — the first picture. A pump on the encode stage never calls
             // [`Self::on_frame`] (#5002), and what its opening waited for is over.
@@ -1112,7 +1140,7 @@ impl Pipeline {
     /// #5345 — whatever the open came to, it is over: a mark that the session
     /// brought along from the pump before it goes. Who joined during the dialog
     /// keeps theirs until the first picture, and who comes after the answer is
-    /// not told to wait for one ([`PipelineInner::the_person_answered`]).
+    /// not told to wait for one ([`PipelineInner::the_open_is_back`]).
     pub fn opened(&self, arm: Option<crate::capture::CaptureArm>) {
         let mut inner = self.inner.lock().unwrap();
         inner.opened = Some(arm);
@@ -1122,7 +1150,7 @@ impl Pipeline {
         if !inner.dialog_asks() {
             inner.nobody_asks();
         } else {
-            inner.the_person_answered();
+            inner.the_open_is_back();
             if let Some(owner) = inner.owner {
                 session_notices::asking(owner, false);
             }
@@ -1150,7 +1178,7 @@ impl Pipeline {
     /// calls it; an open waits off the loop and tells through
     /// [`Self::wait_teller`].
     pub fn tell_waiting(&self, wait: crate::capture::OpenWait) {
-        tell_waiting(&self.inner, wait, &tokio::runtime::Handle::current());
+        tell_waiting(&self.inner, wait, false, &tokio::runtime::Handle::current());
     }
 
     /// #3423 — what the owner's capture open keeps of this pipeline. The
@@ -1176,8 +1204,18 @@ impl Pipeline {
     /// notice was told: an owner that captures and sends nothing is let go.
     /// Called for every captured frame, so it only takes the lock that
     /// [`Self::beat`] takes on every pass.
-    pub fn on_frame(&self) {
+    /// #5632 — `waits`: what the capture waits for all the same. A frame of an
+    /// unlocked computer whose display is still off ends no notice that its
+    /// picture may be old: a viewer that joins from now on sees that picture, and
+    /// hears the word at once.
+    pub fn on_frame(&self, waits: Option<crate::capture::WaitFor>) {
+        let waits = waits.filter(|why| why.over_a_picture());
         let mut inner = self.inner.lock().unwrap();
+        if let Some(OwnerNotice::Waiting { why, .. }) = inner.notice
+            && Some(why) == waits
+        {
+            return;
+        }
         if inner.notice.take().is_some() {
             inner.last_fan_out_ms = now_ms();
             inner.nobody_asks();
@@ -1189,7 +1227,7 @@ impl Pipeline {
     #[cfg(test)]
     pub(crate) fn kept_wait(&self) -> Option<(crate::capture::WaitFor, Duration)> {
         match self.inner.lock().unwrap().notice {
-            Some(OwnerNotice::Waiting { why, until }) => Some((
+            Some(OwnerNotice::Waiting { why, until, .. }) => Some((
                 why,
                 until.saturating_duration_since(std::time::Instant::now()),
             )),
@@ -1205,9 +1243,13 @@ pub struct WaitTeller {
 }
 
 impl WaitTeller {
-    /// [`Pipeline::tell_waiting`], from an open's wait hook.
+    /// [`Pipeline::tell_waiting`], from an open's wait hook. #5632 — one that waits
+    /// for a dark display on Windows can hold its pump for hours
+    /// (`capture::display`). The cells read it on every OS.
     pub fn tell(&self, wait: crate::capture::OpenWait) {
-        tell_waiting(&self.inner, wait, &self.runtime);
+        let dark = wait.why == crate::capture::WaitFor::DisplayWake;
+        let in_the_dark = dark && cfg!(any(target_os = "windows", test));
+        tell_waiting(&self.inner, wait, in_the_dark, &self.runtime);
     }
 
     /// #5345 — this teller, for as long as one open runs: what the open's wait
@@ -1222,7 +1264,8 @@ impl WaitTeller {
 /// again, a dialog of that open is over with it, answered or not: every session
 /// saw the desktop before it, so nobody is `asking` any more. Refused, no
 /// picture would come to end the marks. The first open's end is
-/// [`Pipeline::opened`]'s.
+/// [`Pipeline::opened`]'s. #5632 — a wait for a dark display ends here, whichever
+/// open told it.
 pub struct OpenWaits(WaitTeller);
 
 impl OpenWaits {
@@ -1240,8 +1283,8 @@ impl Drop for OpenWaits {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.opened.is_some() && inner.dialog_asks() {
-            inner.the_person_answered();
+        if inner.an_open_waits_in_the_dark() || inner.opened.is_some() && inner.dialog_asks() {
+            inner.the_open_is_back();
             inner.nobody_asks();
         }
     }
@@ -1536,12 +1579,15 @@ fn ask_for(inner: &Arc<Mutex<PipelineInner>>, due: Vec<(bson::oid::ObjectId, boo
 fn tell_waiting(
     inner: &Mutex<PipelineInner>,
     wait: crate::capture::OpenWait,
+    in_the_dark: bool,
     runtime: &tokio::runtime::Handle,
 ) {
     let mut guard = inner.lock().unwrap();
     guard.notice = Some(OwnerNotice::Waiting {
         why: wait.why,
         until: std::time::Instant::now() + wait.gives_up_in,
+        // A stage opens on a thread of its own, and the pump beats beside it.
+        in_the_dark: in_the_dark && guard.stage_reopens.is_none(),
     });
     // #5345 — nobody on this pipeline sees anything while the dialog asks. The
     // owner's own mark is its open's (`peer::media_waiting_hook`).
@@ -1710,7 +1756,10 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     }
     // #5081 — where the owner told a notice, the state of its own peer.
     let mut told: Option<Option<RTCPeerConnectionState>> = None;
-    if guard.notice.is_some() {
+    // #5632 — not a word over a picture: that one goes on, keepalives and all.
+    let over =
+        matches!(guard.notice, Some(OwnerNotice::Waiting { why, .. }) if why.over_a_picture());
+    if guard.notice.is_some() && !over {
         let owner_peer = guard.owner_peer_state();
         if a_notice_keeps_the_followers(owner_peer) {
             return;
@@ -2101,8 +2150,9 @@ pub fn try_join(
     // #5345 — an owner that waits for the person at the screen is no corpse. Its
     // own page, loaded again, takes the wait over as before: the old session is
     // about to end, and an answer that went to it would be asked for again.
+    // #5632 — nor is one whose open waits for a dark display.
     let silent_ms = now_ms().saturating_sub(guard.last_beat_ms.load(Relaxed));
-    let waits = guard.waits_for_the_person() && !guard.may_be_its_owner_again(sink.session_id);
+    let waits = guard.an_open_holds_the_pump() && !guard.may_be_its_owner_again(sink.session_id);
     if silent_ms > PIPELINE_STALE.as_millis() as u64 && !waits {
         guard.closed = true;
         let left: Vec<Follower> = guard.followers.drain(..).collect();
@@ -2196,7 +2246,7 @@ pub fn try_join(
     // this moment tells this one either way, and only once. #3423 — a wait
     // is told with the time it has left; one past its deadline is not told.
     let notice = match guard.notice.clone() {
-        Some(OwnerNotice::Waiting { why, until }) => until
+        Some(OwnerNotice::Waiting { why, until, .. }) => until
             .checked_duration_since(std::time::Instant::now())
             .filter(|left| !left.is_zero())
             .map(|gives_up_in| JoinNotice::Waiting(crate::capture::OpenWait { gives_up_in, why })),
@@ -2648,13 +2698,13 @@ pub(crate) fn takes_joiners(key: PipelineKey) -> bool {
 // tests against the process-global registry, and every await inside is a
 // local Notify (no cross-test lock dependency → no deadlock).
 #[allow(clippy::await_holding_lock)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bson::oid::ObjectId;
 
     use super::test_serial as serial;
 
-    pub(super) fn sink(session: ObjectId) -> FollowerSink {
+    pub(crate) fn sink(session: ObjectId) -> FollowerSink {
         FollowerSink {
             session_id: session,
             video_bytes_dc: Arc::new(tokio::sync::Mutex::new(None)),
@@ -2984,6 +3034,41 @@ mod tests {
         );
         assert_eq!(owner.follower_count(), 1);
         drop((follower, owner));
+    }
+
+    /// #5632 — a word over the picture of an unlocked computer whose display is off is
+    /// no such notice: its owner sends on, keepalives and all. So one that falls
+    /// silent lets its followers go, as with the display on. And the word outlives
+    /// the owner's first fan-out, which ends a wait for a picture: who joins then
+    /// hears it, on a pump of either kind.
+    ///
+    /// Red: the word counted among the notices, in either place.
+    #[tokio::test]
+    async fn a_word_over_a_picture_keeps_nobody_with_a_silent_owner() {
+        use crate::capture::WaitFor::{DisplayOld, DisplayWake};
+        let _s = serial();
+        for (why, stands) in [(DisplayOld, true), (DisplayWake, false)] {
+            let key = PipelineKey::FfmpegDc("TEST-5632-SILENT");
+            let owner = Pipeline::register(key, ObjectId::new());
+            let tells = || {
+                owner.tell_waiting(crate::capture::OpenWait {
+                    gives_up_in: Duration::from_secs(60 * 60),
+                    why,
+                });
+            };
+            tells();
+            owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+            assert_eq!(owner.kept_wait().is_some(), stands, "{why:?}");
+            tells();
+            let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
+            owner.force_quiet();
+            let wait = Duration::from_millis(1_500);
+            let gone = tokio::time::timeout(wait, follower.detached())
+                .await
+                .is_ok();
+            assert_eq!(gone, stands, "{why:?}");
+            drop((follower, owner));
+        }
     }
 
     /// #5077, the mirror — a follower whose queue stays full (its viewer
@@ -3713,7 +3798,7 @@ mod tests {
                 vec![id],
                 "{what}: the notice keeps the follower through 30 s of it"
             );
-            owner.on_frame();
+            owner.on_frame(None);
             release_a_quiet_owner(&owner.inner, id);
             assert_eq!(
                 owner.follower_sessions(),
@@ -3753,7 +3838,7 @@ mod tests {
         owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
         owner.force_quiet();
         for _ in 0..3 {
-            owner.on_frame();
+            owner.on_frame(None);
         }
         release_a_quiet_owner(&owner.inner, id);
         assert_eq!(
@@ -4980,7 +5065,7 @@ mod tests {
             let owner = Pipeline::register(key, ObjectId::new());
             if by_frame {
                 owner.tell_waiting(dialog(Duration::from_secs(120)));
-                owner.on_frame();
+                owner.on_frame(None);
             } else {
                 owner.tell_waiting(dialog(Duration::from_millis(200)));
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -5031,7 +5116,7 @@ mod tests {
         let key = PipelineKey::FfmpegDc("TEST-3423-RECOVERED");
         let owner = Pipeline::register(key, ObjectId::new());
         owner.tell_unavailable(&no_display());
-        owner.on_frame();
+        owner.on_frame(None);
         let (pcs, dc, mut heard) = viewer_channel().await;
         let joiner = sink(ObjectId::new());
         *joiner.control_dc.lock().await = Some(dc);
