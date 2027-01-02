@@ -1,93 +1,1499 @@
-diff --git a/crates/tunnel-core/src/overlay/runtime/establish.rs b/crates/tunnel-core/src/overlay/runtime/establish.rs
-index eb1b0c24e2..4e56c37937 100644
---- a/crates/tunnel-core/src/overlay/runtime/establish.rs
-+++ b/crates/tunnel-core/src/overlay/runtime/establish.rs
-@@ -801,7 +801,22 @@ impl OverlayRuntime {
-                 self.book_lost_data(&nid, &e, now)
-             } else {
-                 self.shadow(|s| s.mon.on_death(&nid, tier, reason, mbb, now));
--                "own-penalty"
-+                // A path that went dark right behind its handshake is remembered too. What the
-+                // give-up itself costs stays as it is: nothing where the question went
-+                // unanswered, else 60 s.
-+                let unanswered = tier.is_direct() && reason == DeathReason::RekeyUnanswered;
-+                let stale = tier.is_direct() && reason == DeathReason::RxStale;
-+                let from_major = e.poke.is_some_and(|p| p.from_major);
-+                if self.data_proof
-+                    && (one_way || stale || (unanswered && !from_major))
-+                    && super::follow::went_dark_at_once(&e)
-+                {
-+                    self.remember_address(&nid, &e, now)
-+                } else if unanswered {
-+                    "nothing"
-+                } else {
-+                    "own-penalty"
-+                }
-             };
-             self.shadow(|s| {
-                 // Stage 2 — a RekeyUnanswered death deliberately books NO
-@@ -857,7 +872,7 @@ impl OverlayRuntime {
-                     // direct re-upgrade of the same pair).
-                     warn!(
-                         peer = %nid, tier = tier_name,
--                        from_major = e.poke.is_some_and(|p| p.from_major),
-+                        from_major = e.poke.is_some_and(|p| p.from_major), booked,
-                         "overlay: established direct carrier failed active revalidation (forced rekey unanswered — path filtered / VPN / NAT rebind?) — rebuilding via relay"
-                     );
-                 } else if reason == DeathReason::RxStale {
-@@ -885,7 +900,7 @@ impl OverlayRuntime {
-                             paused.as_secs()
-                         ),
-                         None => warn!(
--                            peer = %nid, tier = tier_name,
-+                            peer = %nid, tier = tier_name, booked,
-                             "overlay: established direct carrier went silent (no keepalive within the rx-stale deadline — peer roamed / NAT rebind / path died) — rebuilding via relay"
-                         ),
-                     }
-diff --git a/crates/tunnel-core/src/overlay/runtime/follow.rs b/crates/tunnel-core/src/overlay/runtime/follow.rs
-index 27e2f5532b..4c40bad79d 100644
---- a/crates/tunnel-core/src/overlay/runtime/follow.rs
-+++ b/crates/tunnel-core/src/overlay/runtime/follow.rs
-@@ -151,6 +151,21 @@ pub(super) fn only_handshakes_pass(wg: &WgDevice, e: &Installed) -> bool {
-         && !wg.peer_brought_data(&e.pubkey)
- }
+diff --git a/crates/tunnel-core/src/overlay/path.rs b/crates/tunnel-core/src/overlay/path.rs
+index 5ddb4b0003..f8c2d32d65 100644
+--- a/crates/tunnel-core/src/overlay/path.rs
++++ b/crates/tunnel-core/src/overlay/path.rs
+@@ -81,2 +81,3 @@ use std::time::{Duration, Instant};
+ use bson::oid::ObjectId;
++use tracing::info;
  
-+/// A direct carrier that brought nothing later than this after it went in never carried the
-+/// pair: two sweeps, so that what came with the latch itself has been looked at.
-+const DARK_AT_ONCE: Duration = Duration::from_secs(2 * FALLBACK_TICK.as_secs());
-+
-+/// This end gives the direct carrier `e` up, because nothing comes back on it. Did the path
-+/// go dark right behind its handshake ([`DARK_AT_ONCE`])?
-+///
-+/// A carrier that worked and then died says nothing of the next dial, which is the repair. This
-+/// one never worked, and its latch took the strikes of the dial before away. So without a
-+/// memory of the address each dial is the first one: dark for 45 to 55 s in every two minutes
-+/// or so, and for about 20 s in every 80 to 110 s where the pair is in use.
-+pub(super) fn went_dark_at_once(e: &Installed) -> bool {
-+    e.last_rx_at.saturating_duration_since(e.since) <= DARK_AT_ONCE
-+}
-+
- /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
- /// The entry's `since` is when the follow began.
- #[derive(Clone)]
-@@ -298,8 +313,19 @@ impl OverlayRuntime {
-         now: Instant,
-     ) -> &'static str {
-         let mbb = crate::overlay::direct::make_before_break_enabled();
-+        self.shadow(|s| s.mon.on_death(nid, e.tier, DeathReason::OneWay, mbb, now));
-+        self.remember_address(nid, e, now)
+@@ -339,5 +340,8 @@ const LOST_DATA_MEMORY: Duration = Duration::from_secs(60 * 60);
+ const LOST_DATA_CAP: usize = 8;
++/// #5648 — the longest that such an address is held: 15 minutes, 30, and then this.
++const LOST_DATA_LONGEST_HOLD: Duration = Duration::from_secs(60 * 60);
+ 
+-/// #3618 — an address of the peer's whose path passed a handshake and never brought a
+-/// data packet ([`PathMonitor::on_lost_data`]). Without its port, which a NAT changes.
++/// #3618, #5648 — an address of the peer's whose path passed a handshake, and no data
++/// packet or none for long ([`PathMonitor::on_lost_data`]). Without its port, which a NAT
++/// changes.
+ #[derive(Clone, Copy, Debug)]
+@@ -345,17 +349,14 @@ struct LostData {
+     ip: IpAddr,
++    /// When it last lost data. Where that holds the address, it is the END of the hold:
++    /// the memory runs from there. Else the longest hold would outlive it, and each loss
++    /// would be the first one.
+     at: Instant,
+-    stage: Lost,
+-}
+-
+-/// What is held against such an address ([`PathMonitor::held_until`]).
+-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+-enum Lost {
+-    /// It is the only loss of its tier so far, and costs what any failure costs: 60 s.
+-    /// But no direct path that works is risked for the address.
+-    Once,
+-    /// Not the first one: it is no candidate on a relay either.
+-    Again,
+-    /// Our network changed since, or our sockets did: nothing is held against it. But
+-    /// the next loss of its tier is not the first one.
+-    Lifted,
++    /// For how long that holds it ([`PathMonitor::held_until`]).
++    ///
++    /// - Zero: it is the only loss of its tier so far, and costs what any failure costs,
++    ///   60 s. But no direct path that works is risked for the address.
++    /// - More: not the first one. It is no candidate on a relay either.
++    /// - `None`: our network changed since, or our sockets did, and nothing is held against
++    ///   it. But the next loss of its tier is not the first one.
++    hold: Option<Duration>,
+ }
+@@ -390,4 +391,5 @@ impl TierState {
+     fn lift_lost(&mut self) {
+-        for l in &mut self.lost {
+-            l.stage = Lost::Lifted;
++        for l in self.lost.iter_mut().filter(|l| l.hold.is_some()) {
++            info!(addr = %l.ip, "overlay: our network changed — address no longer held (#5648)");
++            l.hold = None;
+         }
+@@ -532,2 +534,6 @@ pub(crate) enum ProbeOutcome {
+     Expired,
++    /// #5648 — this address of the peer's went dark behind a handshake before
++    /// ([`PathMonitor::lossy`]). It answered the first question of this dial, and not
++    /// the second.
++    SecondUnanswered(IpAddr),
+ }
+@@ -616,6 +622,10 @@ impl PathMonitor {
+     /// #3618 — this end gave a carrier on `tier` to the peer's address `ip` up, whose
+-    /// path passed a handshake and never brought a data packet. The caller has booked the
+-    /// death. `ours`: this end dialled it. A peer that does not know the rule dials such
+-    /// an address again and again, and that is no reason to keep away from it for longer.
+-    /// Returns whether the address is held for that now.
++    /// path passed a handshake and never brought a data packet, or went dark right behind
++    /// it (#5648). The caller has booked the death. `ours`: this end dialled it. A peer that
++    /// does not know the rule dials such an address again and again, and that is no reason
++    /// to keep away from it for longer. Returns whether the address is held for that now.
++    ///
++    /// #5648 — a dial of ours that waited a hold out and lost data all the same makes the
++    /// next hold twice as long. One that went out beside a hold, because there was no relay
++    /// to wait on, does not.
+     pub(crate) fn on_lost_data(
+@@ -637,8 +647,11 @@ impl PathMonitor {
+             .retain(|l| now.saturating_duration_since(l.at) <= LOST_DATA_MEMORY);
+-        let stage = if t.lost.is_empty() {
+-            Lost::Once
+-        } else {
+-            Lost::Again
++        let known = t.lost.iter().position(|l| l.ip == ip);
++        let hold = match known.map(|n| t.lost.remove(n)) {
++            None if t.lost.is_empty() => Duration::ZERO,
++            known => {
++                let waited = ours && known.is_some_and(|l| l.at <= now);
++                let last = known.and_then(|l| l.hold).unwrap_or_default();
++                (last * (1 + u32::from(waited))).clamp(H_ESCALATED, LOST_DATA_LONGEST_HOLD)
++            }
+         };
+-        t.lost.retain(|l| l.ip != ip);
+         if t.lost.len() == LOST_DATA_CAP {
+@@ -646,4 +659,26 @@ impl PathMonitor {
+         }
+-        t.lost.push(LostData { ip, at: now, stage });
+-        stage == Lost::Again
++        let (at, hold) = (now + hold, Some(hold));
++        t.lost.push(LostData { ip, at, hold });
++        at > now
 +    }
 +
-+    /// The address that the direct carrier `e` went to lost what was sent on it. Returns
-+    /// whether it is held for that now, for the log line.
-+    pub(super) fn remember_address(
++    /// #5648 — was data lost on the peer's address `ip`, on the network we are on? Then a
++    /// dial to it has to be answered twice before the pair moves
++    /// ([`WgDevice::ask_twice`](super::wg::WgDevice::ask_twice)).
++    pub(crate) fn lossy(&self, id: &ObjectId, tier: DirectTier, ip: IpAddr, now: Instant) -> bool {
++        let of_peer = self.peers.get(id).zip(tier_idx(tier));
++        of_peer.is_some_and(|(p, idx)| {
++            let mut lost = p.tiers[idx].lost(now);
++            lost.any(|l| l.ip == ip && l.hold.is_some())
++        })
++    }
++
++    /// #5648 — a direct carrier to `ip` has carried the pair for some minutes: what was lost
++    /// there is forgotten.
++    pub(crate) fn on_carried(&mut self, peer: &ObjectId, tier: DirectTier, ip: IpAddr) {
++        if let Some((p, idx)) = self.peers.get_mut(peer).zip(tier_idx(tier)) {
++            for l in p.tiers[idx].lost.extract_if(.., |l| l.ip == ip) {
++                info!(addr = %l.ip, ?tier, "overlay: address carries data, its losses are forgotten (#5648)");
++            }
++        }
+     }
+@@ -651,6 +686,6 @@ impl PathMonitor {
+     /// #3618 — until when is the peer's address `ip` no candidate for a dial of `tier`,
+-    /// because data was lost on it? `None`: it is one. The hold is [`H_ESCALATED`], and what
+-    /// the dial would take the place of decides whether there is one. A direct path of a
+-    /// lower tier works, so any loss is enough. On a relay it takes [`Lost::Again`]. Where
+-    /// there is no carrier at all, nothing waits.
++    /// because data was lost on it? `None`: it is one. The first hold is [`H_ESCALATED`], and
++    /// what the dial would take the place of decides whether there is one. A direct path of a
++    /// lower tier works, so any loss is enough. On a relay it takes a second one. Where there
++    /// is no carrier at all, nothing waits.
+     pub(crate) fn held_until(
+@@ -669,9 +704,8 @@ impl PathMonitor {
+             matches!(incumbent, Incumbent::Direct(cur) if tier_idx(cur).is_some_and(|c| idx < c));
+-        let held = match (incumbent, l.stage) {
+-            (Incumbent::None, _) | (_, Lost::Lifted) => false,
+-            (_, Lost::Once) => upgrade,
+-            (_, Lost::Again) => true,
++        let until = match (incumbent, l.hold?) {
++            (Incumbent::None, _) => return None,
++            (_, hold) if upgrade && hold.is_zero() => l.at + H_ESCALATED,
++            _ => l.at,
+         };
+-        let until = l.at + H_ESCALATED;
+-        (held && now < until).then_some(until)
++        (now < until).then_some(until)
+     }
+@@ -935,2 +969,14 @@ impl PathMonitor {
+             }
++            // #5648 — a miss like any other, and no other address's: the waits grow as on a
++            // tier where nothing lost data. That it did is remembered for an hour from now.
++            ProbeOutcome::SecondUnanswered(ip) => {
++                self.book_failure(peer, tier, mbb, now);
++                if let Some((p, idx)) = self.peers.get_mut(peer).zip(tier_idx(tier)) {
++                    let t = &mut p.tiers[idx];
++                    let half_life = suppression_half_life(tier, t.fails, mbb);
++                    t.penalty = t.penalty.map(|pen| Penalty { half_life, ..pen });
++                    let its_own = t.lost.iter_mut().filter(|l| l.ip == ip);
++                    its_own.for_each(|l| l.at = l.at.max(now));
++                }
++            }
+         }
+@@ -3626,2 +3672,84 @@ mod tests {
+ 
++    /// #5648 — each dial of ours that waited the hold out, and lost data all the same, makes
++    /// the next one twice as long, up to an hour. Half an hour goes by on the relay before each
++    /// dial: the memory runs from the end of the hold, so the longest one does not outlive it.
++    #[test]
++    fn each_dial_that_loses_data_again_holds_the_address_for_twice_as_long() {
++        for tier in DIRECT {
++            let (mut m, mut t) = (PathMonitor::default(), Instant::now());
++            let mut got = vec![];
++            for _ in 0..6 {
++                loses(&mut m, tier, 1, t);
++                got.push(free_in(&m, tier, 1, Relay, t));
++                t = after(t, got[got.len() - 1] + 1_800);
++            }
++            assert_eq!(got, [0, 900, 1_800, 3_600, 3_600, 3_600], "{tier:?}");
++            assert!(m.lossy(&oid(1), tier, ip(1), t), "{tier:?}");
++            assert!(!m.lossy(&oid(1), tier, ip(1), after(t, 1_801)), "{tier:?}");
++        }
++    }
++
++    /// #5648 — but not a dial of the peer's, and not one of ours that went out beside the hold,
++    /// because there was no relay to wait on.
++    #[test]
++    fn no_other_dial_makes_a_hold_longer() {
++        let (a, t0) = (oid(1), Instant::now());
++        let held = |m: &PathMonitor, t| free_in(m, LAN, 1, Relay, t);
++        for (ours, later, want) in [(true, 901, 1_800), (false, 901, 900), (true, 300, 900)] {
++            let mut m = PathMonitor::default();
++            loses(&mut m, LAN, 1, t0);
++            loses(&mut m, LAN, 1, t0);
++            let t = after(t0, later);
++            assert!(m.on_lost_data(&a, LAN, ip(1), ours, t));
++            assert_eq!(held(&m, t), want, "ours {ours}, {later} s later");
++        }
++    }
++
++    /// #5648 — what carried the pair is forgotten: this address and no other, of this tier.
++    #[test]
++    fn an_address_that_carried_the_pair_is_forgotten() {
++        let (mut m, a, t0) = (PathMonitor::default(), oid(1), Instant::now());
++        for (tier, n) in [(LAN, 1), (LAN, 2), (SRFLX, 1)] {
++            loses(&mut m, tier, n, t0);
++        }
++        m.on_carried(&a, LAN, ip(1));
++        let lossy = |tier, n| m.lossy(&a, tier, ip(n), t0);
++        assert!(!lossy(LAN, 1) && lossy(LAN, 2) && lossy(SRFLX, 1));
++    }
++
++    /// #5648 — a dial that is answered once and not twice is a miss like any other: the waits
++    /// grow as on a tier that never lost data. A miss of another address of the tier still
++    /// costs 60 s (#3618), before it and behind it. And the address stays remembered for an
++    /// hour from each.
++    #[test]
++    fn a_second_question_that_nobody_answers_lengthens_the_waits() {
++        for (tier, want) in [
++            (LAN, [60; 5]),
++            (SRFLX, [60, 60, 900, 900, 900]),
++            (DirectTier::Public, [60, 900, 900, 900, 900]),
++        ] {
++            let (mut m, a, mut t) = (PathMonitor::default(), oid(1), Instant::now());
++            // What a path that goes dark costs the first time, on a question of our own.
++            assert!(!m.on_lost_data(&a, tier, ip(1), true, t));
++            let wait = |m: &PathMonitor, t| (0..).find(|s| m.eligible(&a, tier, after(t, *s)));
++            let mut got = vec![];
++            for _ in 0..5 {
++                let second = ProbeOutcome::SecondUnanswered(ip(1));
++                m.on_probe_result(&a, tier, second, true, t);
++                got.push(wait(&m, t).unwrap());
++                assert_eq!(free_in(&m, tier, 1, Relay, t), 0, "{tier:?}: no hold");
++                let other = after(t, 1);
++                m.on_probe_result(&a, tier, ProbeOutcome::Expired, true, other);
++                assert_eq!(wait(&m, other), Some(60), "{tier:?}: another address");
++                // The strike of the other address is not this one's.
++                if let Some(idx) = tier_idx(tier) {
++                    m.peers.get_mut(&a).unwrap().tiers[idx].fails -= 1;
++                }
++                t = after(t, 3_000);
++                assert!(m.lossy(&a, tier, ip(1), t), "{tier:?}");
++            }
++            assert_eq!(got, want, "{tier:?}");
++        }
++    }
++
+     /// Eight addresses a tier. The ninth takes the place of the one that lost data the
+@@ -3898,7 +4026,7 @@ mod tests {
+         let want = [
+-            ([40, 800, 0], [5, 100, 0]),
+-            ([40, 800, 0], [5, 100, 0]),
+-            ([80, 1_600, 0], [10, 200, 0]),
++            ([40, 800, 0], [4, 80, 0]),
++            ([40, 800, 0], [4, 80, 0]),
++            ([80, 1_600, 0], [8, 160, 0]),
+             ([40, 800, 0], [3, 40, 3_420]),
+-            ([61, 620, 2_670], [8, 80, 3_480]),
++            ([61, 620, 2_670], [6, 60, 3_500]),
+         ];
+diff --git a/crates/tunnel-core/src/overlay/runtime.rs b/crates/tunnel-core/src/overlay/runtime.rs
+index 4047c2af7c..f8502322a8 100644
+--- a/crates/tunnel-core/src/overlay/runtime.rs
++++ b/crates/tunnel-core/src/overlay/runtime.rs
+@@ -609,2 +609,7 @@ pub(crate) const PROMOTE_FOLLOW_GRACE: Duration = Duration::from_secs(15);
+ const MUTE_RELAY_AFTER: Duration = Duration::from_secs(15);
++/// #5648 — a direct carrier that brings the peer's packets this long after it went in has
++/// carried the pair, and what its address lost before is forgotten. Three minutes, because
++/// WireGuard makes a new handshake after two: the path has passed a second one by then, and
++/// data behind it.
++const CARRIED_FOR: Duration = Duration::from_secs(3 * 60);
+ /// #28 — how soon after the `/derp` WS returns to pull the establish walk in.
+diff --git a/crates/tunnel-core/src/overlay/runtime/establish.rs b/crates/tunnel-core/src/overlay/runtime/establish.rs
+index eb1b0c24e2..c0b5128621 100644
+--- a/crates/tunnel-core/src/overlay/runtime/establish.rs
++++ b/crates/tunnel-core/src/overlay/runtime/establish.rs
+@@ -615,2 +615,7 @@ impl OverlayRuntime {
+             }
++            // #5648 — it brings the peer's packets, minutes after it went in.
++            let carried = v.clear_tier_strikes && e.since.elapsed() >= CARRIED_FOR;
++            if let Some(dst) = e.carrier_dst.filter(|_| carried) {
++                self.shadow(|s| s.mon.on_carried(nid, e.tier, dst.ip()));
++            }
+             e.bad_sweeps = v.bad_sweeps;
+@@ -803,2 +808,3 @@ impl OverlayRuntime {
+                 self.shadow(|s| s.mon.on_death(&nid, tier, reason, mbb, now));
++                self.remember_if_dark(wg, &nid, &e, now);
+                 "own-penalty"
+@@ -1898,2 +1904,3 @@ impl OverlayRuntime {
+                                 target,
++                                replaces,
+                                 now,
+@@ -1990,2 +1997,3 @@ impl OverlayRuntime {
+                                     target,
++                                    replaces,
+                                     now,
+@@ -2064,2 +2072,3 @@ impl OverlayRuntime {
+                                 tier,
++                                replaces,
+                                 now,
+@@ -2386,2 +2395,3 @@ impl OverlayRuntime {
+                                 DirectTier::Lan,
++                                replaces,
+                                 now,
+@@ -2497,2 +2507,4 @@ impl OverlayRuntime {
+     /// until [`Self::sweep_upgrade_probes`] promotes this on a latched handshake.
++    /// `replaces`: what carries the pair now. From a relay, an address that lost data has to
++    /// answer twice (#5648).
+     #[allow(clippy::too_many_arguments)]
+@@ -2507,4 +2519,10 @@ impl OverlayRuntime {
+         tier: DirectTier,
++        replaces: path::Incumbent,
+         now: Instant,
+     ) {
++        // #5648 — an address that lost data is asked twice, where a relay carries the pair
++        // meanwhile. Without a carrier one answer is enough. So it is on a direct path, where
++        // the other end goes over at the first question, and would hear nothing for 15 s.
++        let twice = replaces == path::Incumbent::Relay
++            && self.shadow(|s| s.mon.lossy(&node_id, tier, dst.ip(), now)) == Some(true);
+         // P3 PR-A — mirror the probe start (per-peer serialization + the
+@@ -2516,4 +2534,7 @@ impl OverlayRuntime {
+         let probe_local = sock.local_addr().ok();
+-        wg.start_direct_probe(sock, cfg.public_key, cfg.overlay_ip, dst, true)
++        wg.start_direct_probe(sock, cfg.public_key, cfg.overlay_ip, dst, !twice)
+             .await;
++        if twice {
++            wg.ask_twice(&cfg.public_key);
++        }
+         upgrade_probes.insert(
+@@ -2533,3 +2554,3 @@ impl OverlayRuntime {
+         info!(
+-            peer = %node_id, overlay_ip = %cfg.overlay_ip, %dst, ?tier,
++            peer = %node_id, overlay_ip = %cfg.overlay_ip, %dst, ?tier, asks_twice = twice,
+             "overlay: make-before-break — probing direct upgrade (relay held; cuts over only if the probe handshakes)"
+@@ -2646,5 +2667,7 @@ impl OverlayRuntime {
+             // `lifecycle::probe_tick`; this loop executes the disposition.
++            // #5648 — a second question has the tier's deadline to itself.
++            let asked_again = wg.probe_asked_again(&p.pubkey);
+             let verdict = probe_tick(
+                 wg.probe_handshake_done(&p.pubkey) == Some(true),
+-                now.duration_since(p.since),
++                asked_again.unwrap_or(now.duration_since(p.since)),
+                 p.tier,
+@@ -2685,2 +2708,3 @@ impl OverlayRuntime {
+                     relay_bq.invalidate(nid);
++                    let lossy = self.shadow(|s| s.mon.lossy(nid, p.tier, p.dst.ip(), now));
+                     let off_link = matches!(p.tier, DirectTier::Public | DirectTier::Srflx);
+@@ -2709,3 +2733,3 @@ impl OverlayRuntime {
+                         probe_ms = now.saturating_duration_since(p.since).as_millis() as u64,
+-                        via = cause.as_str(),
++                        via = cause.as_str(), lost_data_before = lossy.unwrap_or(false),
+                         "overlay: make-before-break — direct carrier promoted (relay held throughout; zero stall)"
+@@ -2729,5 +2753,6 @@ impl OverlayRuntime {
+                 // must be ineligible immediately after.
++                let second = path::ProbeOutcome::SecondUnanswered(p.dst.ip());
++                let outcome = asked_again.map_or(path::ProbeOutcome::Expired, |_| second);
+                 self.shadow(|s| {
+-                    s.mon
+-                        .on_probe_result(nid, p.tier, path::ProbeOutcome::Expired, mbb, now);
++                    s.mon.on_probe_result(nid, p.tier, outcome, mbb, now);
+                     s.assert_ineligible(nid, p.tier, now);
+@@ -2756,2 +2781,3 @@ impl OverlayRuntime {
+                     peer = %nid, tier = tier_name, dst = %p.dst, waited_ms, saw_inbound,
++                    second_unanswered = asked_again.is_some(),
+                     "overlay: make-before-break — direct probe did not handshake within deadline; kept relay (no stall)"
+@@ -3443,2 +3469,3 @@ impl OverlayRuntime {
+                 let booked = by_node.get(&nid).filter(|e| e.is_direct).map(|e| {
++                    self.remember_if_dark(wg, &nid, e, now);
+                     self.book_follow(&nid, e.tier, super::follow::carrier_was_silent(wg, e, now))
+diff --git a/crates/tunnel-core/src/overlay/runtime/follow.rs b/crates/tunnel-core/src/overlay/runtime/follow.rs
+index 60b657a74a..0b93ed4da2 100644
+--- a/crates/tunnel-core/src/overlay/runtime/follow.rs
++++ b/crates/tunnel-core/src/overlay/runtime/follow.rs
+@@ -153,2 +153,6 @@ pub(super) fn only_handshakes_pass(wg: &WgDevice, e: &Installed) -> bool {
+ 
++/// #5648 — a direct carrier that brought nothing later than this after it went in never
++/// carried the pair. The sweep looks each 5 s, so what it calls 10 s was 5 to 10.
++const DARK_AT_ONCE: Duration = Duration::from_secs(10);
++
+ /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
+@@ -312,2 +316,30 @@ impl OverlayRuntime {
+ 
++    /// #5648 — the pair leaves the direct carrier `e`, given up or followed off. Did its path
++    /// go dark right behind the handshake ([`DARK_AT_ONCE`])? Then the address it went to is
++    /// remembered as one that lost data, and the next dial to it has to be answered twice.
++    ///
++    /// The give-up itself says nothing of the next dial, which is the repair of a path that
++    /// worked. This one never did, and each latch clears the strikes of the dial before. So a
++    /// pair went back to such a path every two minutes and was dark for a third of the time.
++    /// What our own network change put in question is no such path.
++    pub(super) fn remember_if_dark(
 +        &self,
++        wg: &WgDevice,
 +        nid: &ObjectId,
 +        e: &Installed,
 +        now: Instant,
-+    ) -> &'static str {
-         let held = self.shadow(|s| {
--            s.mon.on_death(nid, e.tier, DeathReason::OneWay, mbb, now);
-             e.carrier_dst
-                 .is_some_and(|dst| s.mon.on_lost_data(nid, e.tier, dst.ip(), e.initiated, now))
-         });
++    ) {
++        let heard = e.last_rx_at.saturating_duration_since(e.since);
++        let latched = self.data_proof && e.is_direct && e.hs_done;
++        let dark = heard <= DARK_AT_ONCE && !wg.peer_heard_since_the_sweep(&e.pubkey);
++        let moved = e.poke.is_some_and(|p| p.from_major);
++        if let Some(dst) = e.carrier_dst.filter(|_| latched && dark && !moved) {
++            let held = self.shadow(|s| s.mon.on_lost_data(nid, e.tier, dst.ip(), e.initiated, now));
++            warn!(
++                peer = %nid, tier = ?e.tier, %dst, heard_s = heard.as_secs(), held = held == Some(true),
++                "overlay: a direct path went dark right behind its handshake — its address is remembered, and has to answer twice at the next dial (#5648)"
++            );
++        }
++    }
++
+     /// Start a follow for a peer held on an established carrier: ask a direct
+@@ -547,2 +579,6 @@ impl OverlayRuntime {
+                 FollowVerdict::Moved => {
++                    // Before the promotion, which puts `/derp` in the place of that carrier.
++                    if let Some(e) = by_node.get(&nid) {
++                        self.remember_if_dark(wg, &nid, e, now);
++                    }
+                     if wg.promote_direct_probe(&pk) {
+@@ -597,3 +633,3 @@ mod tests {
+     use crate::overlay::router::Cidr;
+-    use crate::overlay::wg::test_genuine_init;
++    use crate::overlay::wg::{SECOND_QUESTION_AFTER, test_genuine_init};
+     use crate::transport::derp::OutboundFrame;
+@@ -639,2 +675,7 @@ mod tests {
+         theirs: bool,
++        /// B dials as its walk does from `/derp`: twice, where the address lost data (#5648).
++        /// Else it asks once, as on a release before that.
++        as_the_walk: bool,
++        /// Did the last dial of [`walks`](Self::walks) wait for a second answer?
++        twice: bool,
+         /// The control socket: a relay request needs one to be sent on.
+@@ -776,2 +817,32 @@ mod tests {
+ 
++    /// What ends a direct carrier on which nothing comes back.
++    #[derive(Clone, Copy, PartialEq, Debug)]
++    enum Ends {
++        /// The pair has no more than its pings. B's sweep finds the silence after 30 s, asks, and
++        /// nobody has answered 15 s later.
++        Asked,
++        /// The same on the public tier, where the answer has more time and the silence is over
++        /// its 60 s first.
++        Stale,
++        /// B sends in every sweep, and the third one in a row brings nothing.
++        InUse,
++        /// B's network changed, and the question of that went unanswered for 2 s.
++        Major,
++    }
++
++    /// Numbered packets, one each way at a time, and which of them arrived: A's, and B's.
++    #[derive(Default)]
++    struct Flow {
++        sent: u32,
++        got: [HashSet<u32>; 2],
++    }
++
++    impl Flow {
++        /// How many of the first `n` are missing: of A's, and of B's.
++        fn lost(&self, n: u32) -> [usize; 2] {
++            let missing = |got: &HashSet<u32>| (0..n).filter(|n| !got.contains(n)).count();
++            [missing(&self.got[0]), missing(&self.got[1])]
++        }
++    }
++
+     async fn hop(a: SocketAddr) -> Hop {
+@@ -891,2 +962,4 @@ mod tests {
+                 theirs: false,
++                as_the_walk: false,
++                twice: false,
+                 _to_server: to_server,
+@@ -1348,11 +1421,3 @@ mod tests {
+ 
+-        /// B dials a path that passes handshakes and loses `lost`, and the runtime's own
+-        /// sweep takes it into use on the latch. A goes where its runtime would: onto the
+-        /// path when B's keepalive reaches it there, and else it stays on `/derp`.
+-        /// `used`: the path carries both ways at first, and then loses `lost`. B's promote
+-        /// grace is over, and its sweep has found two bad ones. Whether A asks
+-        /// or sends over `/derp`, where B has no carrier for it: the signal of a follow.
+-        /// Its answer to what B's `/derp` floor asked before the dial is none.
+-        async fn dial(&mut self, tier: DirectTier, lost: Filter, used: bool) -> bool {
+-            while self.b_got.try_recv().is_ok() || self.a_got.try_recv().is_ok() {}
++        async fn with_a_hop(&mut self) {
+             if self.hop.is_none() {
+@@ -1360,3 +1425,7 @@ mod tests {
+             }
+-            self.filter((!used).then_some(lost));
++        }
++
++        /// B dials A, which is on `/derp` and answers on a shadow probe, and the runtime's
++        /// own sweep takes the path into use on the latch.
++        async fn latch(&mut self, tier: DirectTier) {
+             self.cooldown.clear();
+@@ -1367,18 +1436,26 @@ mod tests {
+             self.a_relays_and_answers().await;
+-            let via = self.hop.as_ref().unwrap().addr;
+-            self.b
+-                .start_direct_probe(self.sock_b.clone(), self.pk_a, IP_A, via, true)
+-                .await;
+-            let probe = UpgradeProbe {
+-                pubkey: self.pk_a,
+-                overlay_ip: IP_A,
+-                dst: self.at.unwrap_or(via),
+-                tier,
+-                since: Instant::now(),
+-                initiated: !self.theirs,
+-                local: None,
+-                follow: None,
+-                beside: None,
+-            };
+-            self.probes.insert(self.nid, probe);
++            if self.as_the_walk {
++                self.b_walks_to_the_hop(tier, path::Incumbent::Relay).await;
++                if self.b.test_waits(&self.pk_a) {
++                    self.answered_once().await;
++                    self.later(SECOND_QUESTION_AFTER).await;
++                }
++            } else {
++                let via = self.hop.as_ref().unwrap().addr;
++                self.b
++                    .start_direct_probe(self.sock_b.clone(), self.pk_a, IP_A, via, true)
++                    .await;
++                let probe = UpgradeProbe {
++                    pubkey: self.pk_a,
++                    overlay_ip: IP_A,
++                    dst: self.at.unwrap_or(via),
++                    tier,
++                    since: Instant::now(),
++                    initiated: !self.theirs,
++                    local: None,
++                    follow: None,
++                    beside: None,
++                };
++                self.probes.insert(self.nid, probe);
++            }
+             let t0 = Instant::now();
+@@ -1387,15 +1464,256 @@ mod tests {
+                 tokio::time::sleep(Duration::from_millis(10)).await;
+-                self.rt
+-                    .sweep_upgrade_probes(
+-                        &mut self.b,
+-                        &mut self.by_node,
+-                        &mut self.relay,
+-                        &self.tun,
+-                        &self.peers,
+-                        &mut self.probes,
+-                        &mut self.bq,
+-                        SweepCause::Latch,
+-                    )
++                self.sweep_probes().await;
++            }
++        }
++
++        /// The runtime's sweep of B's probes.
++        async fn sweep_probes(&mut self) {
++            self.rt
++                .sweep_upgrade_probes(
++                    &mut self.b,
++                    &mut self.by_node,
++                    &mut self.relay,
++                    &self.tun,
++                    &self.peers,
++                    &mut self.probes,
++                    &mut self.bq,
++                    SweepCause::Latch,
++                )
++                .await;
++        }
++
++        /// The dial of B's walk, where `replaces` carries the pair.
++        async fn b_walks_to_the_hop(&mut self, tier: DirectTier, replaces: path::Incumbent) {
++            let (via, sock) = (self.hop.as_ref().unwrap().addr, self.sock_b.clone());
++            let cfg = peer_config_from_netmap(&self.peers[&self.nid]).expect("A's netmap row");
++            let now = Instant::now();
++            self.rt
++                .start_upgrade_probe(
++                    &mut self.b,
++                    &mut self.probes,
++                    self.nid,
++                    &cfg,
++                    sock,
++                    via,
++                    tier,
++                    replaces,
++                    now,
++                )
++                .await;
++        }
++
++        /// The path answered B's first question, and moved nobody: neither end.
++        async fn answered_once(&mut self) {
++            let t0 = Instant::now();
++            while self.b.probe_asked_again(&self.pk_a).is_none() {
++                assert!(t0.elapsed() < Duration::from_secs(5), "one answer");
++                tokio::time::sleep(Duration::from_millis(5)).await;
++            }
++            tokio::time::sleep(Duration::from_millis(50)).await;
++            self.sweep_probes().await;
++            assert!(self.b.test_waits(&self.pk_a), "B waits");
++            assert_eq!(self.b.probe_handshake_done(&self.pk_a), Some(false));
++            let a_came = self.a.probe_handshake_done(&self.pk_b) == Some(true);
++            assert!(!a_came, "A went onto the path at the first question");
++        }
++
++        /// `by` later, on B's open probe. A has let its own go by then, and answers the next
++        /// question on a new one.
++        async fn later(&mut self, by: Duration) {
++            let via = self.hop.as_ref().unwrap().addr;
++            self.a
++                .start_direct_probe(self.sock_a.clone(), self.pk_b, IP_B, via, false)
++                .await;
++            self.b.test_age_answer(&self.pk_a, by);
++            self.probes.get_mut(&self.nid).unwrap().since -= by;
++        }
++
++        /// Does B remember that the address of its dials lost data? Then the next one from a
++        /// relay has to be answered twice.
++        fn is_lossy(&self, tier: DirectTier) -> bool {
++            let ip = self.ip().unwrap();
++            let lossy = |s: &mut PathShadow| s.mon.lossy(&self.nid, tier, ip, Instant::now());
++            self.rt.shadow(lossy) == Some(true)
++        }
++
++        /// What B remembers of the path through the hop after it lost data there once.
++        fn lost_data_once(&mut self, tier: DirectTier) {
++            let ip = self.ip().unwrap();
++            let held = self.rt.shadow(|s| {
++                s.mon
++                    .on_lost_data(&self.nid, tier, ip, true, Instant::now())
++            });
++            assert_eq!(held, Some(false), "the first loss holds nothing");
++        }
++
++        /// Both ends are on `/derp`, and it carries.
++        async fn both_on_derp(&mut self) {
++            self.with_a_hop().await;
++            let mux = self.mux_b.clone();
++            self.b_holds_a_on_relay(&mux);
++            self.by_node.get_mut(&self.nid).unwrap().relay_kind = Some(RelayKind::Derp);
++            self.a_is_on_derp();
++            self.derp_carries().await;
++        }
++
++        /// A packet of each end's reaches the other, and no path is there but `/derp`.
++        async fn derp_carries(&mut self) {
++            assert!(!self.by_node[&self.nid].is_direct, "B is on /derp");
++            while self.b_got.try_recv().is_ok() || self.a_got.try_recv().is_ok() {}
++            let (t0, mut came) = (Instant::now(), [false; 2]);
++            while came != [true; 2] {
++                assert!(t0.elapsed() < Duration::from_secs(5), "/derp: {came:?}");
++                let a = synthetic_ipv4(IP_A, IP_B, b"a");
++                let b = synthetic_ipv4(IP_B, IP_A, b"b");
++                self.a.send_ip_packet(&a).await;
++                self.b.send_ip_packet(&b).await;
++                tokio::time::sleep(3 * DERP_ONE_WAY).await;
++                came[0] |= self.b_got.try_recv().is_ok();
++                came[1] |= self.a_got.try_recv().is_ok();
++            }
++        }
++
++        /// `n` times a packet each way, 10 ms apart.
++        async fn flows(&mut self, f: &mut Flow, n: u32) {
++            for _ in 0..n {
++                let no = f.sent.to_be_bytes();
++                self.a
++                    .send_ip_packet(&synthetic_ipv4(IP_A, IP_B, &no))
++                    .await;
++                self.b
++                    .send_ip_packet(&synthetic_ipv4(IP_B, IP_A, &no))
+                     .await;
++                f.sent += 1;
++                tokio::time::sleep(Duration::from_millis(10)).await;
++                for (from, rx) in [&mut self.b_got, &mut self.a_got].into_iter().enumerate() {
++                    while let Ok(pkt) = rx.try_recv() {
++                        // One of `derp_carries` has no number.
++                        if let Some(no) = pkt.get(20..24) {
++                            f.got[from].insert(u32::from_be_bytes(no.try_into().unwrap()));
++                        }
++                    }
++                }
++            }
++        }
++
++        /// B dials a path that passes the handshake and the keepalive behind it, which takes A
++        /// onto it, and from then on nothing at all, either way. Which second from B's give-up is
++        /// the first in which it may dial again. `heard_s`: A was heard for so long before that.
++        async fn dial_and_go_dark(&mut self, tier: DirectTier, heard_s: u64, ends: Ends) -> u64 {
++            self.with_a_hop().await;
++            let down = self.hop.as_ref().unwrap().down.clone();
++            down.store(false, Ordering::Relaxed);
++            self.filter(None);
++            self.latch(tier).await;
++            let t0 = Instant::now();
++            while self.a.probe_handshake_done(&self.pk_b) != Some(true) {
++                assert!(t0.elapsed() < Duration::from_secs(5), "A latches too");
++                tokio::time::sleep(Duration::from_millis(5)).await;
+             }
++            self.a.promote_direct_probe(&self.pk_b);
++            down.store(true, Ordering::Relaxed);
++            tokio::time::sleep(Duration::from_millis(50)).await;
++            assert!(self.sweep().await, "the sweep that still heard the latch");
++
++            // So long after A was heard last.
++            let quiet = Duration::from_secs(match ends {
++                Ends::InUse | Ends::Major => 9,
++                Ends::Asked => 36,
++                Ends::Stale => 61,
++            });
++            let e = self.by_node.get_mut(&self.nid).unwrap();
++            assert_eq!(e.tier, tier, "promoted");
++            e.since -= quiet + Duration::from_secs(heard_s);
++            e.last_rx_at -= quiet;
++            // A's answer to the dial is as old, and is none to what B asks now.
++            self.b.test_forget_initiator_hs(&self.pk_a);
++            match ends {
++                Ends::InUse => {
++                    for _ in 0..2 {
++                        assert!(self.send_and_sweep().await, "two bad ones");
++                    }
++                }
++                Ends::Asked => {
++                    assert!(self.sweep().await && self.by_node[&self.nid].poke.is_some());
++                    tokio::time::sleep(Duration::from_millis(50)).await;
++                    // Three sweeps later.
++                    let poke = self.by_node.get_mut(&self.nid).unwrap().poke.as_mut();
++                    poke.unwrap().at -= 3 * FALLBACK_TICK;
++                }
++                Ends::Stale => {}
++                Ends::Major => {
++                    let poke = PokeArm {
++                        at: Instant::now()
++                            - crate::overlay::lifecycle::MAJOR_POKE_DEADLINE
++                            - Duration::from_secs(1),
++                        from_major: true,
++                    };
++                    self.by_node.get_mut(&self.nid).unwrap().poke = Some(poke);
++                }
++            }
++            assert!(!self.send_and_sweep().await, "given up: nobody answered");
++            assert_eq!(self.kind(), Some(RelayKind::Derp));
++            // The floor works, as in the field: A is there.
++            self.b.test_latch_handshake_done(&self.pk_a);
++            self.back_in(tier)
++        }
++
++        /// B's walk dials a path that went dark before, from `/derp`. It passes the first
++        /// handshake again, and nothing 10 s later. Both ends stay on `/derp`, which carries
++        /// them all along. Which second from the end of that dial is the first in which B may
++        /// dial again. `heals`: the path passes everything this time, and takes the pair.
++        async fn dials_it_again(&mut self, tier: DirectTier, heals: bool) -> u64 {
++            let down = self.hop.as_ref().unwrap().down.clone();
++            down.store(false, Ordering::Relaxed);
++            self.a_is_on_derp();
++            self.a_answers_through_the_hop().await;
++            self.derp_carries().await;
++            let since = self.by_node[&self.nid].since;
++            self.b_walks_to_the_hop(tier, path::Incumbent::Relay).await;
++            self.answered_once().await;
++            self.derp_carries().await;
++            down.store(!heals, Ordering::Relaxed);
++            self.later(SECOND_QUESTION_AFTER).await;
++            tokio::time::sleep(Duration::from_millis(400)).await;
++            self.sweep_probes().await;
++            if heals {
++                assert!(
++                    self.by_node[&self.nid].is_direct,
++                    "answered twice: it moves"
++                );
++                return 0;
++            }
++            assert_eq!(
++                self.probes.len(),
++                1,
++                "the tier's time runs from that question"
++            );
++            self.b
++                .test_age_answer(&self.pk_a, tier.handshake_deadline() + FALLBACK_TICK);
++            self.sweep_probes().await;
++            assert!(self.probes.is_empty(), "nobody answered it");
++            assert_eq!(self.by_node[&self.nid].since, since, "on /derp all along");
++            self.derp_carries().await;
++            self.back_in(tier)
++        }
++
++        async fn a_answers_through_the_hop(&mut self) {
++            let via = self.hop.as_ref().unwrap().addr;
++            self.a
++                .start_direct_probe(self.sock_a.clone(), self.pk_b, IP_B, via, false)
++                .await;
++        }
++
++        /// B dials a path that passes handshakes and loses `lost`, and the runtime's own
++        /// sweep takes it into use on the latch. A goes where its runtime would: onto the
++        /// path when B's keepalive reaches it there, and else it stays on `/derp`.
++        /// `used`: the path carries both ways at first, and then loses `lost`. B's promote
++        /// grace is over, and its sweep has found two bad ones. Whether A asks
++        /// or sends over `/derp`, where B has no carrier for it: the signal of a follow.
++        /// Its answer to what B's `/derp` floor asked before the dial is none.
++        async fn dial(&mut self, tier: DirectTier, lost: Filter, used: bool) -> bool {
++            while self.b_got.try_recv().is_ok() || self.a_got.try_recv().is_ok() {}
++            self.with_a_hop().await;
++            self.filter((!used).then_some(lost));
++            self.latch(tier).await;
+             // B's keepalive takes A onto the path, where it passes.
+@@ -1585,2 +1903,3 @@ mod tests {
+             let dial = self.probes.remove(&self.nid)?;
++            self.twice = self.b.test_waits(&self.pk_a);
+             self.b.drop_direct_probe(&self.pk_a).await;
+@@ -2025,2 +2344,392 @@ mod tests {
+ 
++    /// #5648 — a path that passes a handshake and the first packets behind it, and from 8 to 10 s
++    /// on nothing at all, the next handshake included. Each dial latched, so the strikes of the
++    /// one before were gone, and the pair went onto it every two minutes and was dark for 20 to
++    /// 55 s each time. Now only the first dial takes the pair there. The later ones are asked
++    /// twice and miss, `/derp` carries the pair all along, and the waits grow as for any address
++    /// that does not answer. All that goes on for longer than an address is remembered.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_path_that_goes_dark_behind_its_handshake_takes_the_pair_once() {
++        let (srflx, public) = (DirectTier::Srflx, DirectTier::Public);
++        for (tier, ends, want) in [
++            (srflx, Ends::Asked, [0, 60, 60, 900, 900, 900, 900, 900]),
++            (srflx, Ends::InUse, [60, 60, 900, 900, 900, 900, 900, 900]),
++            (public, Ends::Stale, [60, 900, 900, 900, 900, 900, 900, 900]),
++        ] {
++            let mut p = Pair::new().await;
++            let mut got = vec![p.dial_and_go_dark(tier, 0, ends).await];
++            while got.len() < want.len() {
++                let wait = Duration::from_secs(got[got.len() - 1]);
++                p.rt.shadow(|s| s.mon.test_age(wait));
++                got.push(p.dials_it_again(tier, false).await);
++            }
++            println!("{tier:?}, {ends:?}: B may dial again after {got:?}");
++            assert_eq!(got, want, "{tier:?}, {ends:?}");
++            let wait = Duration::from_secs(got[got.len() - 1]);
++            p.rt.shadow(|s| s.mon.test_age(wait));
++            p.dials_it_again(tier, true).await; // it works again, and takes the pair
++        }
++    }
++
++    /// #5648 — the same where B does not give the path up by itself: A did before it, and its
++    /// packet on `/derp` takes B off the path. Not where A was heard for longer, be it since
++    /// the last sweep, and not where no handshake ever passed: that path is a miss.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_path_that_went_dark_is_remembered_by_the_end_that_follows() {
++        for (heard_s, now_too, hs_done, dark) in [
++            (0, false, true, true),
++            (9, false, true, true),
++            (12, false, true, false),
++            (0, true, true, false),
++            (0, false, false, false),
++        ] {
++            let mut p = Pair::new().await;
++            p.b_holds_a_on_lan(false).await;
++            let e = p.by_node.get_mut(&p.nid).unwrap();
++            e.hs_done = hs_done;
++            e.last_rx_at = e.since + Duration::from_secs(heard_s);
++            if now_too {
++                p.b.test_bump_rx_any(&p.pk_a);
++            }
++            p.a_is_on_derp();
++            p.at = p.by_node[&p.nid].carrier_dst;
++            assert!(p.follow(true).await.1, "B follows");
++            let what = format!("heard for {heard_s} s, and now {now_too}, latched {hs_done}");
++            assert_eq!(p.remembers(), dark, "{what}");
++        }
++    }
++
++    /// #5648 — a path that passes every handshake and no data, like a filter in the field. Two
++    /// answers do not tell it from a good one, so each dial takes B onto it. But each of those
++    /// comes after twice the time of the one before: 15 minutes, 30, and then an hour. The pair
++    /// is half an hour on `/derp` besides, each time: that is no reason to begin anew.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_path_that_answers_twice_and_loses_data_interrupts_less_and_less() {
++        for lost in [Filter::Both, Filter::FromB] {
++            let mut p = Pair::new().await;
++            p.as_the_walk = true;
++            let mut got = vec![];
++            for _ in 0..5 {
++                p.dial_and_give_up(DirectTier::Lan, lost).await;
++                let wait = p.back_in(DirectTier::Lan);
++                p.rt.shadow(|s| s.mon.test_age(Duration::from_secs(wait + 1_800)));
++                got.push(wait);
++            }
++            assert_eq!(got, [60, 900, 1_800, 3_600, 3_600], "{lost:?}");
++        }
++    }
++
++    /// #5648 — how many packets a move costs, while both ends send one every 10 ms.
++    /// `known`: the path lost data before, so B waits for the second answer. Of A's and of
++    /// B's: what was lost until that answer, and what was lost in all.
++    async fn a_move_under_traffic(known: bool) -> [[usize; 2]; 2] {
++        let mut p = Pair::new().await;
++        p.both_on_derp().await;
++        if known {
++            p.lost_data_once(DirectTier::Lan);
++        }
++        p.a_answers_through_the_hop().await;
++        let mut f = Flow::default();
++        p.flows(&mut f, 20).await;
++        p.b_walks_to_the_hop(DirectTier::Lan, path::Incumbent::Relay)
++            .await;
++        if known {
++            p.flows(&mut f, 60).await;
++            p.answered_once().await;
++            p.later(SECOND_QUESTION_AFTER).await;
++        }
++        let in_the_wait = f.sent;
++        let t0 = Instant::now();
++        let mut a_moved = false;
++        while !(a_moved && p.by_node[&p.nid].is_direct) {
++            assert!(t0.elapsed() < Duration::from_secs(5), "both ends move");
++            p.flows(&mut f, 1).await;
++            p.sweep_probes().await;
++            if p.a.probe_handshake_done(&p.pk_b) == Some(true) {
++                a_moved = p.a.promote_direct_probe(&p.pk_b);
++            }
++        }
++        p.flows(&mut f, 50).await;
++        tokio::time::sleep(3 * DERP_ONE_WAY).await;
++        p.flows(&mut f, 1).await; // what was on its way
++        [f.lost(in_the_wait), f.lost(f.sent - 1)]
++    }
++
++    /// #5648 — the relay carries the data of both ends through the whole wait, and the move
++    /// behind it costs no more than the move of a first dial.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn data_runs_over_the_relay_until_the_second_answer() {
++        let [_, first] = a_move_under_traffic(false).await;
++        let [waiting, in_all] = a_move_under_traffic(true).await;
++        println!(
++            "lost of A's and B's: first dial {first:?}, waiting {waiting:?}, in all {in_all:?}"
++        );
++        for from in [0, 1] {
++            // What is on its way over `/derp` at the move is in both.
++            assert!(waiting[from] <= first[from], "in the wait: {waiting:?}");
++            assert!(in_all[from] <= first[from] + 2, "at the move: {in_all:?}");
++        }
++    }
++
++    /// #5648 — the second question is lost on a path that works. WireGuard asks again after 5 s,
++    /// and the pair moves then. It was on the relay until then, and the dial is no miss.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_second_question_that_is_lost_once_costs_five_seconds_on_the_relay() {
++        let mut p = Pair::new().await;
++        p.both_on_derp().await;
++        p.lost_data_once(DirectTier::Lan);
++        p.a_answers_through_the_hop().await;
++        p.b_walks_to_the_hop(DirectTier::Lan, path::Incumbent::Relay)
++            .await;
++        p.answered_once().await;
++        p.hop.as_ref().unwrap().lose.store(1, Ordering::Relaxed);
++        p.later(SECOND_QUESTION_AFTER).await;
++        let t0 = Instant::now();
++        while !p.by_node[&p.nid].is_direct {
++            assert_eq!(p.probes.len(), 1, "no miss: {:?}", t0.elapsed());
++            tokio::time::sleep(Duration::from_millis(10)).await;
++            p.sweep_probes().await;
++        }
++        let took = t0.elapsed().as_millis();
++        println!("one lost second question: {took} ms more on the relay");
++        assert!((4_500..7_000).contains(&took), "{took} ms");
++        assert_eq!(p.lan(), (0, true), "no strike");
++    }
++
++    /// #5648 — WireGuard sends its own keepalive 25 s after a probe went out. Where the first
++    /// answer came late, the second one is not there by then. The keepalive is data, and would
++    /// take A onto the path.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn no_keepalive_of_ours_takes_the_peer_over_before_the_second_answer() {
++        let mut p = Pair::new().await;
++        p.both_on_derp().await;
++        p.lost_data_once(DirectTier::Public);
++        p.a_answers_through_the_hop().await;
++        p.hop.as_ref().unwrap().lose.store(3, Ordering::Relaxed);
++        let t0 = Instant::now();
++        p.b_walks_to_the_hop(DirectTier::Public, path::Incumbent::Relay)
++            .await;
++        while p.b.probe_asked_again(&p.pk_a).is_none() {
++            assert!(
++                t0.elapsed() < Duration::from_secs(20),
++                "the fourth is answered"
++            );
++            tokio::time::sleep(Duration::from_millis(50)).await;
++        }
++        let late = t0.elapsed();
++        assert!(late > Duration::from_secs(12), "{late:?}");
++        tokio::time::sleep_until((t0 + Duration::from_millis(26_500)).into()).await;
++        assert!(p.b.test_waits(&p.pk_a), "the second one goes out at 30 s");
++        let a_came = p.a.probe_handshake_done(&p.pk_b) == Some(true);
++        assert!(!a_came, "A went onto the path at our keepalive");
++    }
++
++    /// #5648 — a path that carried for a while and then died is dialled at once, as ever, and one
++    /// answer is enough: that is a NAT that changed its port, or a VPN that came up, and the next
++    /// dial is the repair.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_path_that_carried_and_then_died_is_dialled_at_once() {
++        let mut p = Pair::new().await;
++        for n in 1..=3 {
++            let got = p.dial_and_go_dark(DirectTier::Srflx, 20, Ends::Asked).await;
++            assert_eq!(got, 0, "dial {n}");
++            assert!(!p.is_lossy(DirectTier::Srflx), "dial {n}");
++        }
++    }
++
++    /// #5648 — B's own network changed, and the question of that change went unanswered: it is
++    /// about the network that is gone. With the switch off (`ROOMLERD_OVERLAY_DATA_PROOF=0`)
++    /// nothing is remembered either, and each dial costs what it did.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_dark_path_is_not_remembered_for_a_change_of_our_own_or_with_the_switch_off() {
++        for (ends, on) in [(Ends::Major, true), (Ends::Asked, false)] {
++            let mut p = Pair::new().await;
++            p.rt.data_proof = on;
++            for n in 1..=3 {
++                let got = p.dial_and_go_dark(DirectTier::Srflx, 0, ends).await;
++                assert_eq!(got, 0, "{ends:?}, switch {on}, dial {n}");
++                assert!(!p.is_lossy(DirectTier::Srflx), "{ends:?}, switch {on}");
++            }
++        }
++    }
++
++    /// #5648 — what was lost is forgotten when the address has carried the pair for three
++    /// minutes, and not before: one dial of a dark path brings packets for 10 s.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn an_address_that_carries_the_pair_for_minutes_is_forgotten() {
++        let mut p = Pair::new().await;
++        p.at = Some(LAN_1.parse().unwrap());
++        p.lost_data_once(DirectTier::Lan);
++        p.b_holds_a_on_lan(true).await;
++        for (secs, talks, known) in [
++            (20, true, true),
++            (170, true, true),
++            (181, false, true),
++            (181, true, false),
++        ] {
++            p.by_node.get_mut(&p.nid).unwrap().since = Instant::now() - Duration::from_secs(secs);
++            for _ in 0..2 {
++                let kept = if talks {
++                    p.send_and_sweep().await
++                } else {
++                    p.sweep().await
++                };
++                assert!(kept, "{secs} s");
++            }
++            assert_eq!(p.is_lossy(DirectTier::Lan), known, "{secs} s, {talks}");
++        }
++    }
++
++    /// #5648 — B waits for a second answer only where a relay that works carries the pair, and
++    /// only at an address that lost data. Everywhere else one handshake moves the pair, as ever.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn only_a_relay_that_works_waits_for_a_second_answer() {
++        let (lan, mut p) = (DirectTier::Lan, Pair::new().await);
++        p.with_a_hop().await;
++        p.at = Some(LAN_1.parse().unwrap());
++        p.lost_data_once(lan);
++        let (one, two) = (Some((lan, LAN_1.into())), Some((lan, LAN_2.into())));
++        p.b_holds_a_on_turn();
++        assert_eq!(p.walks(0, &[LAN_1], &[]).await, one);
++        assert!(p.twice, "the relay carries the pair");
++        assert_eq!(p.walks(0, &[LAN_2], &[]).await, two);
++        assert!(!p.twice, "an address that lost nothing");
++        for (secs, twice) in [(14, true), (16, false)] {
++            p.b_holds_a_on_a_mute_relay(secs).await;
++            assert_eq!(p.walks(0, &[LAN_1], &[]).await, one);
++            assert_eq!(p.twice, twice, "a relay that is mute for {secs} s");
++        }
++        p.b_holds_a_on_srflx().await;
++        assert_eq!(p.walks(901, &[LAN_1], &[SRFLX_1]).await, one, "an upgrade");
++        assert!(
++            !p.twice,
++            "A would leave the path that works at the first question"
++        );
++        p.b_holds_a_on_turn();
++        p.rt.shadow(|s| s.mon.on_network_changed());
++        assert_eq!(p.walks(0, &[LAN_1], &[]).await, one);
++        assert!(!p.twice, "on another network");
++    }
++
++    /// #5648 — a first dial is what it was: one question, and the pair moves on its answer.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_first_dial_moves_on_its_first_answer() {
++        let mut p = Pair::new().await;
++        p.both_on_derp().await;
++        p.a_answers_through_the_hop().await;
++        let t0 = Instant::now();
++        p.b_walks_to_the_hop(DirectTier::Lan, path::Incumbent::Relay)
++            .await;
++        while p.b.probe_handshake_done(&p.pk_a) != Some(true) {
++            assert!(t0.elapsed() < Duration::from_secs(5), "no latch");
++            tokio::time::sleep(Duration::from_millis(1)).await;
++        }
++        let took = t0.elapsed();
++        println!("a first dial latched after {took:?}");
++        assert!(
++            took < Duration::from_millis(200),
++            "no look each 250 ms in it"
++        );
++        p.sweep_probes().await;
++        assert!(p.by_node[&p.nid].is_direct);
++        assert_eq!(p.hop.as_ref().unwrap().inits.load(Ordering::Relaxed), 1);
++    }
++
++    /// #5648 — both ends dial the path at the same moment, and B has lost data on it before.
++    /// An A that asks once (an older release, or one that remembers nothing) goes onto the path
++    /// on B's answer, and its first packet there takes B along at once. Where both ask twice
++    /// neither moves before the second answers. So no pair is split for longer than today.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn two_ends_that_dial_at_once_move_together() {
++        for a_too in [false, true] {
++            let mut p = Pair::new().await;
++            let (to_a, to_b) = (p.sock_a.local_addr(), p.sock_b.local_addr());
++            let (to_a, to_b) = (to_a.unwrap(), to_b.unwrap());
++            p.b.start_direct_probe(p.sock_b.clone(), p.pk_a, IP_A, to_a, false)
++                .await;
++            p.a.start_direct_probe(p.sock_a.clone(), p.pk_b, IP_B, to_b, !a_too)
++                .await;
++            p.b.ask_twice(&p.pk_a);
++            if a_too {
++                p.a.ask_twice(&p.pk_b);
++                tokio::time::sleep(Duration::from_millis(600)).await;
++                assert!(p.a.test_waits(&p.pk_b) && p.b.test_waits(&p.pk_a));
++                for (dev, pk) in [(&p.a, p.pk_b), (&p.b, p.pk_a)] {
++                    assert_eq!(dev.probe_handshake_done(&pk), Some(false));
++                    assert!(dev.probe_asked_again(&pk).is_some(), "answered once");
++                    dev.test_age_answer(&pk, SECOND_QUESTION_AFTER);
++                }
++            }
++            let (t0, mut at) = (Instant::now(), [None; 2]);
++            while at.contains(&None) {
++                assert!(
++                    t0.elapsed() < Duration::from_secs(3),
++                    "{a_too}: split {at:?}"
++                );
++                for (at, (dev, pk)) in at.iter_mut().zip([(&p.a, p.pk_b), (&p.b, p.pk_a)]) {
++                    if at.is_none() && dev.probe_handshake_done(&pk) == Some(true) {
++                        *at = Some(t0.elapsed().as_millis());
++                    }
++                }
++                tokio::time::sleep(Duration::from_millis(1)).await;
++            }
++            let [a, b] = at.map(Option::unwrap);
++            println!("A asks twice: {a_too}. On the path: A after {a} ms, B after {b} ms");
++            assert!(a.abs_diff(b) < 300, "{a_too}: {a} and {b}");
++        }
++    }
++
++    /// #30, #33, #5648 — the holdoff is for B's own dials, and so is the second question. A dial
++    /// of A's is answered inside both, and its first packet takes B onto the path: an A on an
++    /// older release, that dials the dark path for as long as it is there, finds what it found.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_dial_of_the_peers_is_taken_into_use_as_before() {
++        let tier = DirectTier::Lan;
++        let mut p = Pair::new().await;
++        let mut dials = p.b.take_direct_events().unwrap();
++        let mux = p.mux_b.clone();
++        p.b_holds_a_on_relay(&mux);
++        p.by_node.get_mut(&p.nid).unwrap().relay_kind = Some(RelayKind::Derp);
++        p.at = Some(p.sock_a.local_addr().unwrap());
++        p.lost_data_once(tier);
++        for _ in 0..5 {
++            p.rt.book_follow(&p.nid, tier, false);
++        }
++        assert!(p.back_in(tier) >= 899, "B may not dial for 15 minutes");
++
++        let b = p.sock_b.local_addr().unwrap();
++        p.a.start_direct_probe(p.sock_a.clone(), p.pk_b, IP_B, b, true)
++            .await;
++        let inb = tokio::time::timeout(Duration::from_secs(5), dials.recv());
++        let inb = inb.await.unwrap().expect("A's question");
++        p.rt.handle_direct_inbound(
++            &mut p.b,
++            &mut p.by_node,
++            &mut p.relay,
++            &p.tun,
++            &p.peers,
++            &mut p.probes,
++            &mut p.bq,
++            inb,
++        )
++        .await;
++        let t0 = Instant::now();
++        while !p.by_node[&p.nid].is_direct {
++            assert!(t0.elapsed() < Duration::from_secs(5), "no latch");
++            tokio::time::sleep(Duration::from_millis(10)).await;
++            p.sweep_probes().await;
++        }
++        assert!(!p.by_node[&p.nid].initiated, "A's dial");
++        assert!(p.back_in(tier) >= 890, "and the holdoff still runs");
++    }
++
++    /// #5648 — by the time of the second question the other end has let its probe of the first
++    /// one go, on every release, and answers on a new one. Two things keep the old one alive no
++    /// longer than this: its deadline, and the tick that looks at it.
++    #[test]
++    fn the_second_question_finds_no_probe_of_the_first() {
++        let gone = crate::overlay::lifecycle::ACCEPTED_PROBE_DEADLINE + FALLBACK_TICK;
++        assert!(SECOND_QUESTION_AFTER > gone, "{gone:?}");
++    }
++
+     /// The same where only the data of the end that dials is lost.
+diff --git a/crates/tunnel-core/src/overlay/wg.rs b/crates/tunnel-core/src/overlay/wg.rs
+index ea0683d515..d09572c990 100644
+--- a/crates/tunnel-core/src/overlay/wg.rs
++++ b/crates/tunnel-core/src/overlay/wg.rs
+@@ -67,2 +67,7 @@ const KEEPALIVE_SECS: u16 = 25;
+ const TIMER_TICK_MS: u64 = 250;
++/// #5648 — how long after the first answer a probe that has to be answered twice asks again
++/// ([`WgDevice::ask_twice`]). In the field such a path was dark 8 to 10 s after the pair had
++/// moved onto it. And by then the other end has let its own probe of the first question go,
++/// on every release (8 s, looked at each 5), so it takes the second one for a new dial.
++pub(crate) const SECOND_QUESTION_AFTER: Duration = Duration::from_secs(15);
+ 
+@@ -711,2 +716,21 @@ pub struct PeerStats {
+     latch_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
++    /// #5648 — this probe has to be answered twice ([`WgDevice::ask_twice`]), and was not yet.
++    /// It is over with the second answer, or with a data packet of the peer's: then the peer
++    /// uses the path already, and this end follows it at once. Until then
++    /// [`handshake`](Self::handshake) does not latch, and no data leaves the probe. The first
++    /// data packet, which WireGuard sends by itself on an answer, would take the peer over.
++    unproven: AtomicBool,
++}
++
++impl PeerStats {
++    /// #5648 — is `datagram` data, on a probe that is [`unproven`](Self::unproven)?
++    fn keeps_back(&self, datagram: &[u8]) -> bool {
++        self.unproven.load(Ordering::Relaxed) && datagram.first() == Some(&4)
++    }
++
++    /// How long since a handshake that we initiated last completed. `None`: none did.
++    fn answered_ago(&self) -> Option<Duration> {
++        let at = self.hs_response_at.load(Ordering::Relaxed);
++        (at != 0).then(|| Duration::from_millis(mono_ms_now().saturating_sub(at)))
++    }
+ }
+@@ -719,2 +743,3 @@ static WG_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+ 
++#[cfg(not(test))]
+ fn wg_epoch() -> Instant {
+@@ -723,2 +748,8 @@ fn wg_epoch() -> Instant {
+ 
++/// Early enough for a cell to set a stamp back ([`WgDevice::test_age_answer`]).
++#[cfg(test)]
++fn wg_epoch() -> Instant {
++    *WG_EPOCH.get_or_init(|| Instant::now() - Duration::from_secs(120))
++}
++
+ /// Milliseconds of `wg_epoch()` elapsed — the `handshake_at` clock.
+@@ -1962,2 +1993,34 @@ impl WgDevice {
+ 
++    /// #5648 — ask the peer on its direct probe, which was started without a question, and
++    /// again [`SECOND_QUESTION_AFTER`] the first answer. The probe latches on the second one
++    /// ([`PeerStats::unproven`]). The pair stays where it is until then, at both ends, for the
++    /// peer's probe latches on our first data packet. WireGuard repeats a question that
++    /// nothing answers every 5 s. The task is the session's own and ends with it.
++    pub fn ask_twice(&mut self, peer_public: &[u8; 32]) {
++        let Some(p) = self.probes.get_mut(peer_public) else {
++            return;
++        };
++        let (tunn, carrier, stats) = (p.tunn.clone(), p.carrier.clone(), p.stats.clone());
++        stats.unproven.store(true, Ordering::Relaxed);
++        p.tasks.push(tokio::spawn(async move {
++            let _ = spawn_initiation(tunn.clone(), carrier.clone(), Duration::ZERO).await;
++            // Nothing answered yet is less than any time.
++            while stats.answered_ago() < Some(SECOND_QUESTION_AFTER) {
++                tokio::time::sleep(Duration::from_millis(TIMER_TICK_MS)).await;
++            }
++            if stats.unproven.load(Ordering::Relaxed) {
++                let _ = spawn_initiation(tunn, carrier, Duration::ZERO).await;
++            }
++        }));
++    }
++
++    /// #5648 — how long the second question of `peer_public`'s probe is out, zero before its
++    /// time. `None`: nothing answered the first yet, or one answer is enough.
++    pub fn probe_asked_again(&self, peer_public: &[u8; 32]) -> Option<Duration> {
++        let stats = &self.probes.get(peer_public)?.stats;
++        let waits = |_: &Duration| stats.unproven.load(Ordering::Relaxed);
++        let ago = stats.answered_ago().filter(waits)?;
++        Some(ago.saturating_sub(SECOND_QUESTION_AFTER))
++    }
++
+     /// #2952 — the wake every probe's handshake latch fires
+@@ -2357,2 +2420,4 @@ impl WgDevice {
+                     match t.update_timers(&mut buf) {
++                        // #5648 — the keepalive at 25 s is data too.
++                        TunnResult::WriteToNetwork(b) if timer_stats.keeps_back(b) => None,
+                         TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
+@@ -2917,9 +2982,3 @@ impl WgDevice {
+     pub fn peer_initiator_hs_age(&self, peer_public: &[u8; 32]) -> Option<Duration> {
+-        let at = self
+-            .peers
+-            .get(peer_public)?
+-            .stats
+-            .hs_response_at
+-            .load(Ordering::Relaxed);
+-        (at != 0).then(|| Duration::from_millis(mono_ms_now().saturating_sub(at)))
++        self.peers.get(peer_public)?.stats.answered_ago()
+     }
+@@ -2996,2 +3055,16 @@ impl WgDevice {
+ 
++    /// Test-only: `by` has passed since the last answer on `peer_public`'s probe (#5648).
++    #[cfg(test)]
++    pub fn test_age_answer(&self, peer_public: &[u8; 32], by: Duration) {
++        let at = &self.probes[peer_public].stats.hs_response_at;
++        at.fetch_sub(by.as_millis() as u64, Ordering::Relaxed);
++    }
++
++    /// Test-only: does `peer_public`'s probe wait for a second answer (#5648)?
++    #[cfg(test)]
++    pub fn test_waits(&self, peer_public: &[u8; 32]) -> bool {
++        let probe = self.probes.get(peer_public);
++        probe.is_some_and(|p| p.stats.unproven.load(Ordering::Relaxed))
++    }
++
+     /// Test-only: no handshake that WE initiated ever completed on this session,
+@@ -3147,2 +3220,3 @@ pub(crate) async fn process_inbound(
+             stats.brought_data.store(true, Ordering::Relaxed);
++            stats.unproven.store(false, Ordering::Relaxed);
+         }
+@@ -3156,2 +3230,6 @@ pub(crate) async fn process_inbound(
+         if n >= 4 && buf[0] == 2 && buf[1..4] == [0, 0, 0] {
++            // #5648 — this late it answers the second question ([`PeerStats::unproven`]).
++            if stats.answered_ago() >= Some(SECOND_QUESTION_AFTER) {
++                stats.unproven.store(false, Ordering::Relaxed);
++            }
+             stats
+@@ -3182,2 +3260,3 @@ pub(crate) async fn process_inbound(
+             }
++            outs.retain(|b| !stats.keeps_back(b));
+             let c = carrier.clone();
+@@ -3223,3 +3302,4 @@ pub(crate) async fn process_inbound(
+     // the Tunn lock is already held here (rc.137: never lock it from the sweep).
+-    if !stats.handshake.load(Ordering::Relaxed) && t.time_since_last_handshake().is_some() {
++    let waits = stats.handshake.load(Ordering::Relaxed) || stats.unproven.load(Ordering::Relaxed);
++    if !waits && t.time_since_last_handshake().is_some() {
+         latch_handshake(stats);
+diff --git a/docs/overlay-communication.md b/docs/overlay-communication.md
+index e06bd3887f..80b7080861 100644
+--- a/docs/overlay-communication.md
++++ b/docs/overlay-communication.md
+@@ -2762,3 +2762,3 @@ prefix is still honoured.
+ | `…_RELAY_MBB` | **on** (#5312) | a relay link that is ready while `/derp` carries the pair is tried beside it, and takes its place on the peer's handshake, a regrade's too (§8); off = it takes the place at once, and a regrade drops `/derp` first, as before. It acts on its own node only |
+-| `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. It acts on its own node only |
++| `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. Since #5648 also the address of a path that went dark right behind its handshake, and the next dial to a remembered address from a relay has to be answered twice ([why](overlay-nat-traversal.md#a-path-that-goes-dark-right-behind-its-handshake)). It acts on its own node only |
+ | `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
+diff --git a/docs/overlay-nat-traversal.md b/docs/overlay-nat-traversal.md
+index 51ea17f277..9990026053 100644
+--- a/docs/overlay-nat-traversal.md
++++ b/docs/overlay-nat-traversal.md
+@@ -1003,3 +1003,4 @@ up and the question was answered, the give-up is remembered for the **address**
+ (`PathMonitor::on_lost_data`), without its port, because a NAT changes that. A question that
+-nothing answered books nothing more: 60 s, as ever.
++nothing answered books nothing more: 60 s, as ever. But a path that went dark right behind the
++dial is remembered too ([below](#a-path-that-goes-dark-right-behind-its-handshake)).
+ 
+@@ -1026,3 +1027,3 @@ after the dial at the earliest. A peer that comes late costs what it cost before
+ | the data of the end that does not dial | the same, and there never is a frame | the address is remembered |
+-| the data, but only after some came through at each dial | given up after three sweeps, and never asked: the carrier did bring data | 60 s each time, as before |
++| the data, but only after some came through at each dial | given up after three sweeps, and never asked: the carrier did bring data | the address is remembered if nothing came later than 10 s after the move. Else 60 s each time, as before |
+ | the data of one end, on a pair that was direct already | ⚠️ nobody gives it up. The peer's own ping arrives every 15 s and starts the count again, and the peer sends too little to count | nothing, and both ends are dark for as long as it lasts: 180 of 180 s in the lab. Only a better address ends it, and one that is held is not dialled for what is left of its 15 minutes |
+@@ -1045,4 +1046,4 @@ after the dial at the earliest. A peer that comes late costs what it cost before
+   answer from before it says nothing of the path that is there now.
+-- `ROOMLERD_OVERLAY_DATA_PROOF=0` turns this section off on its own node: 60 s each time, no
+-  address is remembered, and a question outlives a Major change. It does not bring
++- `ROOMLERD_OVERLAY_DATA_PROOF=0` turns this section and the next one off on its own node: 60 s
++  each time, no address is remembered, one answer moves the pair, and a question outlives a Major change. It does not bring
+   `supports_overlay_echo` back into the join, which no release after rc.347 reads. With
+@@ -1050,2 +1051,59 @@ after the dial at the earliest. A peer that comes late costs what it cost before
+ 
++#### A path that goes dark right behind its handshake
++
++Some paths pass a handshake and the first packets, and then nothing for minutes, the next
++handshake included. In the field that was 8 to 10 s after the pair had moved there (#5648).
++Each dial latched, and a latch clears the strikes. So the pair went back to the same path every
++two minutes, and was dark for 20 to 55 s each time. Two rules end that:
++
++- **It is remembered.** A direct carrier that is given up, or left by following the peer, and
++  that brought nothing later than 10 s after it went in, puts its address on the list of those
++  that lost data (`remember_if_dark`, `follow.rs`). Not one that a Major net change on this host
++  had put in question: that says something about the network that is gone.
++- **The next dial has to be answered twice** (`WgDevice::ask_twice`), if this end dials it from
++  a relay that works:
++
++```mermaid
++sequenceDiagram
++    participant B as this end, on a relay
++    participant A as the peer, on any release
++    B->>A: first handshake, on the direct path
++    A-->>B: answer
++    Note over B: keeps back the empty packet that WireGuard sends now.<br/>It is what moves the peer
++    Note over A,B: the relay carries the pair
++    Note over A: lets its probe go after 8 to 13 s
++    B->>A: 15 s after the answer: second handshake
++    alt answered
++        A-->>B: answer
++        B->>A: data, and both ends move
++    else no answer until the tier's deadline
++        Note over B: a dial that failed
++    end
++```
++
++| The path | The second question | What it costs |
++|---|---|---|
++| goes dark after some seconds | no answer | one interruption, at the first dial. Each later dial is a miss, and the waits grow as for any address that does not answer: 60 s, and from the third strike in a row 15 minutes (the second on a public address, never on a LAN) |
++| passes every handshake and no data | an answer | about 20 s dark, as at the first dial. But the address is held for 15 minutes after the second one, then for 30, then for 60 |
++| works again | an answer | 15 s more on the relay. 5 s on top if the question is lost, because WireGuard repeats it |
++
++- **Why 15 s:** longer than the path in the field took to go dark, and longer than the peer
++  keeps the probe of the first question (8 s, looked at every 5). So the second one is a new dial
++  to it, on every release. Nothing changes on the wire.
++- **A data packet of the peer's ends the wait at once.** The peer is on the path then, because
++  it dialled it itself, and waiting any longer would split the pair.
++- **One answer is enough without a relay that works**, because nothing carries the pair
++  meanwhile. It is enough on a direct path of a lower tier too: there the peer goes over at the
++  first question, and would hear nothing from here for 15 s.
++- **It is forgotten after three minutes on the address with packets coming in** (`CARRIED_FOR`).
++  WireGuard makes a new handshake after two, so the path passed a second one by then, and data
++  behind it.
++- ⚠️ **A peer on an older release that dials such a path itself** still takes the pair there each
++  time, as before. This end answers, and the peer's first data packet moves it. That ends when
++  the peer updates.
++- ⚠️ **The open probe takes the pair's only place** for about 50 s on a public address and 32 s
++  elsewhere, if nobody answers the second question. A dial of the peer's from the same address is answered in that time, one from
++  another address is not. And a relay that dies in those 15 s is replaced as ever, but the
++  direct path is not taken any earlier.
++
+ ##### What is held against an address
+@@ -1053,4 +1111,4 @@ after the dial at the earliest. A peer that comes late costs what it cost before
+ Per peer and tier the monitor keeps the addresses that lost data, each for an hour after it
+-last did (`LostData`, `path.rs`). The walk passes a held one by and takes the next in the
+-same order, on every direct tier (`resolve_open_candidates`).
++last did, or after the end of its hold (`LostData`, `path.rs`). The walk passes a held one by
++and takes the next in the same order, on every direct tier (`resolve_open_candidates`).
+ 
+@@ -1058,3 +1116,3 @@ same order, on every direct tier (`resolve_open_candidates`).
+ |---|---|---|
+-| a relay | the 60 s of any failure, then the address is dialled once more | that address is held for 15 minutes |
++| a relay | the 60 s of any failure, then the address is dialled again and has to answer twice | that address is held for 15 minutes. If this end's dial after the hold loses data again, for 30, and then for 60 each time (#5648) |
+ | a direct path of a lower tier that works | the address waits 15 minutes, for a dial of ours and of the peer's | the same |
+@@ -1070,7 +1128,9 @@ same order, on every direct tier (`resolve_open_candidates`).
+   answers costs the plain 60 s, never the 15 minutes of repeated failures: it may be the miss
+-  of the address that was dialled in the other's place.
+-- **From a relay the peer is always answered**, held or not. The relay stays until the path
+-  has proved itself or was given up, so an answer costs nothing (#33). A dial of the peer's
+-  that loses data does not prolong a hold, or a peer on an older release, which dials every
+-  90 s, would keep this end away from a path that has healed.
++  of the address that was dialled in the other's place. Only where a remembered address itself
++  leaves its second question without an answer the waits grow as usual (#5648).
++- **From a relay the peer is always answered**, held or not (#33). The answer itself moves
++  nobody. But the peer's first data packet behind it moves this end, and on a path that goes
++  dark that is the interruption of any dial. A dial of the peer's that loses data does not
++  prolong a hold, or a peer on an older release, which dials every 90 s, would keep this end
++  away from a path that has healed.
+ - **A Major net change, a resume, or a rebuild of this end's own sockets lifts everything
+@@ -1090,8 +1150,10 @@ same order, on every direct tier (`resolve_open_candidates`).
+ 
+-- **It is found on the first walk after the 15 minutes**, on a relay and in place of a direct
+-  path that works. Where the LAN heals once in 92 minutes and no network changes, that is 272 s
+-  an hour less on the LAN with both ends on this rule, with a srflx path beside it or none.
+-  Beside a peer on an older release it is 94 s with such a path and nothing without.
+-- **A LAN that never heals, beside a srflx path that works, costs four dials an hour**, 80 s
+-  dark. Between two ends without this rule it is 712.
++- **It is found on the first walk after the hold**, on a relay and in place of a direct path
++  that works. That was 15 minutes each time before #5648, and is up to an hour now, for an
++  address that lost data at three dials in a row. Where the LAN heals once in 92 minutes and no
++  network changes, holds of 15 minutes cost 272 s an hour on the LAN with both ends on this
++  rule, with a srflx path beside it or none. Beside a peer on an older release it was 94 s with
++  such a path and nothing without.
++- **A LAN that never heals, beside a srflx path that works, costs three dials in the first
++  hour**, 60 s dark, and then about one an hour. Between two ends without this rule it is 712 s.
+ - **The next address can wait for a quarter of an hour.** A give-up that a frame of the
+@@ -1117,10 +1179,12 @@ real `PathMonitor` asked at its own times, and not a measurement
+ |---|---|---|---|---|---|---|
+-| one on the LAN, which loses data | 40 | 5 | 800 | 100 | 0 | 0 |
+-| one on srflx, which loses data | 40 | 5 | 800 | 100 | 0 | 0 |
+-| both of these | 80 | 10 | 1600 | 200 | 0 | 0 |
++| one on the LAN, which loses data | 40 | 4 | 800 | 80 | 0 | 0 |
++| one on srflx, which loses data | 40 | 4 | 800 | 80 | 0 | 0 |
++| both of these | 80 | 8 | 1600 | 160 | 0 | 0 |
+ | one on the LAN which loses data, and a second one that works | 40 | 3 | 800 | 40 | 0 | 3420 |
+-| one on the LAN which loses data, and one on srflx that works | 61 | 8 | 620 | 80 | 2670 | 3480 |
++| one on the LAN which loses data, and one on srflx that works | 61 | 6 | 620 | 60 | 2670 | 3500 |
+ 
+ And over 14000 made-up worlds of 2 hours each, with addresses that come, go, lose data and heal,
+-net changes on both sides and unanswered dials, in seconds an hour:
++net changes on both sides and unanswered dials, in seconds an hour. This table and the numbers of
++the price above, but for the LAN that never heals, are from before #5648: 15 minutes at each hold,
++and one answer a dial:
+ 
+@@ -1136,3 +1200,7 @@ net changes on both sides and unanswered dials, in seconds an hour:
+ |---|---|
+-| the line of the give-up, `direct carrier didn't establish` | `booked="address-remembered"`: 60 s, and the hour has begun. `booked="address-held"`: 15 minutes on a relay too. `dst` is the address |
++| the line of the give-up, `direct carrier didn't establish` | `booked="address-remembered"`: 60 s, and the hour has begun. `booked="address-held"`: 15 minutes and more on a relay too. `dst` is the address |
++| `a direct path went dark right behind its handshake` | `heard_s`: how long after the move the last packet came. `held`: whether the address is held for it, or only asked twice |
++| `probing direct upgrade` | `asks_twice=true`: this dial needs two answers |
++| `direct carrier promoted`, `direct probe did not handshake` | `lost_data_before=true`: the pair moved after the second answer. `second_unanswered=true`: it did not |
++| `address carries data, its losses are forgotten`, `our network changed — address no longer held` | the two ways off the list, beside its hour |
+ | `roomler why <peer>` | `HELD OFF` with the tier, the address and the seconds, unless the pair is on that address. `HELD DOWN` is the holdoff of a follow, for every direct tier |

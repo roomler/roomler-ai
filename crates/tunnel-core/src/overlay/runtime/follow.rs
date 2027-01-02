@@ -774,21 +774,6 @@ mod tests {
         narrow: Arc<AtomicUsize>,
     }
 
-    /// What ends a direct carrier on which nothing comes back.
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    enum Ends {
-        /// The pair has no more than its pings. B's sweep finds the silence after 30 s, asks, and
-        /// nobody has answered 15 s later.
-        Asked,
-        /// The same on the public tier, where the answer has more time and the silence is over
-        /// its 60 s first.
-        Stale,
-        /// B sends in every sweep, and the third one in a row brings nothing.
-        InUse,
-        /// B's network changed, and the question of that went unanswered for 2 s.
-        Major,
-    }
-
     async fn hop(a: SocketAddr) -> Hop {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let h = Hop {
@@ -1361,9 +1346,19 @@ mod tests {
             self.sweep().await
         }
 
-        /// B dials A, which is on `/derp` and answers on a shadow probe, and the runtime's
-        /// own sweep takes the path into use on the latch.
-        async fn latch(&mut self, tier: DirectTier) {
+        /// B dials a path that passes handshakes and loses `lost`, and the runtime's own
+        /// sweep takes it into use on the latch. A goes where its runtime would: onto the
+        /// path when B's keepalive reaches it there, and else it stays on `/derp`.
+        /// `used`: the path carries both ways at first, and then loses `lost`. B's promote
+        /// grace is over, and its sweep has found two bad ones. Whether A asks
+        /// or sends over `/derp`, where B has no carrier for it: the signal of a follow.
+        /// Its answer to what B's `/derp` floor asked before the dial is none.
+        async fn dial(&mut self, tier: DirectTier, lost: Filter, used: bool) -> bool {
+            while self.b_got.try_recv().is_ok() || self.a_got.try_recv().is_ok() {}
+            if self.hop.is_none() {
+                self.hop = Some(hop(self.sock_a.local_addr().unwrap()).await);
+            }
+            self.filter((!used).then_some(lost));
             self.cooldown.clear();
             self.relay.as_mut().unwrap().forget(&self.nid);
             // Nothing that A sent in the dial before waits still. With that A would ask as
@@ -1403,84 +1398,6 @@ mod tests {
                     )
                     .await;
             }
-        }
-
-        /// B dials a path that passes the handshake and the keepalive behind it, which takes A
-        /// onto it, and from then on nothing at all, either way. Which second from B's give-up is
-        /// the first in which it may dial again. `heard_s`: A was heard for so long before that.
-        async fn dial_and_go_dark(&mut self, tier: DirectTier, heard_s: u64, ends: Ends) -> u64 {
-            if self.hop.is_none() {
-                self.hop = Some(hop(self.sock_a.local_addr().unwrap()).await);
-            }
-            let down = self.hop.as_ref().unwrap().down.clone();
-            down.store(false, Ordering::Relaxed);
-            self.filter(None);
-            self.latch(tier).await;
-            let t0 = Instant::now();
-            while self.a.probe_handshake_done(&self.pk_b) != Some(true) {
-                assert!(t0.elapsed() < Duration::from_secs(5), "A latches too");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            self.a.promote_direct_probe(&self.pk_b);
-            down.store(true, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert!(self.sweep().await, "the sweep that still heard the latch");
-
-            // So long after A was heard last.
-            let quiet = Duration::from_secs(match ends {
-                Ends::InUse | Ends::Major => 9,
-                Ends::Asked => 36,
-                Ends::Stale => 61,
-            });
-            let e = self.by_node.get_mut(&self.nid).unwrap();
-            assert_eq!(e.tier, tier, "promoted");
-            e.since -= quiet + Duration::from_secs(heard_s);
-            e.last_rx_at -= quiet;
-            // A's answer to the dial is as old, and is none to what B asks now.
-            self.b.test_forget_initiator_hs(&self.pk_a);
-            match ends {
-                Ends::InUse => {
-                    for _ in 0..2 {
-                        assert!(self.send_and_sweep().await, "two bad ones");
-                    }
-                }
-                Ends::Asked => {
-                    assert!(self.sweep().await && self.by_node[&self.nid].poke.is_some());
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    // Three sweeps later.
-                    let poke = self.by_node.get_mut(&self.nid).unwrap().poke.as_mut();
-                    poke.unwrap().at -= 3 * FALLBACK_TICK;
-                }
-                Ends::Stale => {}
-                Ends::Major => {
-                    let poke = PokeArm {
-                        at: Instant::now() - MAJOR_POKE_DEADLINE - Duration::from_secs(1),
-                        from_major: true,
-                    };
-                    self.by_node.get_mut(&self.nid).unwrap().poke = Some(poke);
-                }
-            }
-            assert!(!self.send_and_sweep().await, "given up: nobody answered");
-            assert_eq!(self.kind(), Some(RelayKind::Derp));
-            // The floor works, as in the field: A is there.
-            self.b.test_latch_handshake_done(&self.pk_a);
-            self.back_in(tier)
-        }
-
-        /// B dials a path that passes handshakes and loses `lost`, and the runtime's own
-        /// sweep takes it into use on the latch. A goes where its runtime would: onto the
-        /// path when B's keepalive reaches it there, and else it stays on `/derp`.
-        /// `used`: the path carries both ways at first, and then loses `lost`. B's promote
-        /// grace is over, and its sweep has found two bad ones. Whether A asks
-        /// or sends over `/derp`, where B has no carrier for it: the signal of a follow.
-        /// Its answer to what B's `/derp` floor asked before the dial is none.
-        async fn dial(&mut self, tier: DirectTier, lost: Filter, used: bool) -> bool {
-            while self.b_got.try_recv().is_ok() || self.a_got.try_recv().is_ok() {}
-            if self.hop.is_none() {
-                self.hop = Some(hop(self.sock_a.local_addr().unwrap()).await);
-            }
-            self.filter((!used).then_some(lost));
-            self.latch(tier).await;
             // B's keepalive takes A onto the path, where it passes.
             let passes = used || lost == Filter::FromA;
             let t0 = Instant::now();
@@ -2104,133 +2021,6 @@ mod tests {
         assert_eq!(old, FROM_180[..6], "on the frame");
         let got = six_dials(true, Filter::Both, false).await;
         assert_eq!(got, old, "asked first");
-    }
-
-    /// A path that passes the handshake and the first packets, and then nothing, the next
-    /// handshake included. Each dial latches, so the strikes of the one before are gone. A pair
-    /// with nothing but its pings gives it up after 45 to 55 s by an unanswered question, which
-    /// books nothing. One that is in use gives it up after about 20 s, for 60 s. So B dialled it
-    /// again and again, for as long as the path stayed so. The second give-up within the hour
-    /// holds the address, as where handshakes pass and data is lost (#3618).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_path_that_goes_dark_after_its_handshake_is_dialled_less_and_less() {
-        let mut got = vec![];
-        let (srflx, public) = (DirectTier::Srflx, DirectTier::Public);
-        for (tier, ends) in [
-            (srflx, Ends::Asked),
-            (srflx, Ends::InUse),
-            (public, Ends::Stale),
-        ] {
-            let mut p = Pair::new().await;
-            for _ in 0..3 {
-                got.push(p.dial_and_go_dark(tier, 0, ends).await);
-            }
-        }
-        println!("B may dial again after: {got:?}");
-        assert_eq!(
-            [got[0], got[3], got[6]],
-            [0, 60, 60],
-            "once: a path can die of anything"
-        );
-        for n in [1, 2, 4, 5, 7, 8] {
-            assert!((890..=900).contains(&got[n]), "dial {n}: {got:?}");
-        }
-    }
-
-    /// A path that carried for a while and then died is dialled at once, as ever: that is a NAT
-    /// that changed its port, or a VPN that came up, and the next dial is the repair.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_path_that_carried_and_then_died_is_dialled_at_once() {
-        let mut p = Pair::new().await;
-        for n in 1..=3 {
-            let got = p.dial_and_go_dark(DirectTier::Srflx, 20, Ends::Asked).await;
-            assert_eq!(got, 0, "dial {n}");
-        }
-    }
-
-    /// B's own network changed, and the question of that change went unanswered: it is about the
-    /// network that is gone. With the switch off (`ROOMLERD_OVERLAY_DATA_PROOF=0`) nothing is
-    /// remembered either, and each dial costs what it did.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_dark_path_is_not_remembered_for_a_change_of_our_own_or_with_the_switch_off() {
-        for (ends, on) in [(Ends::Major, true), (Ends::Asked, false)] {
-            let mut p = Pair::new().await;
-            p.rt.data_proof = on;
-            for n in 1..=3 {
-                let got = p.dial_and_go_dark(DirectTier::Srflx, 0, ends).await;
-                assert_eq!(got, 0, "{ends:?}, switch {on}, dial {n}");
-            }
-        }
-    }
-
-    /// A peer on an older release dials the dark path for as long as it lasts. B gives each one
-    /// up, and answers the next one from its relay as before (#33). Its own dials wait.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_old_peer_that_goes_on_dialling_a_dark_path_is_answered_as_before() {
-        let tier = DirectTier::Lan;
-        let mut p = Pair::new().await;
-        p.theirs = true;
-        let mut got = vec![];
-        for _ in 0..4 {
-            got.push(p.dial_and_go_dark(tier, 0, Ends::Asked).await);
-            p.a_dials_the_lan().await;
-            let dial = p.probes.remove(&p.nid).expect("B answers A's dial");
-            assert!(!dial.initiated && dial.tier == tier, "{got:?}");
-            p.b.drop_direct_probe(&p.pk_a).await;
-            p.rt.shadow(|s| s.mon.on_probe_aborted(&p.nid));
-        }
-        println!("B may dial by itself after: {got:?}");
-    }
-
-    /// #30, #33 — the holdoff is for B's own dials. A's is answered inside it, and the latch
-    /// takes the pair onto the path: here with the holdoff at its 15 minutes.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_dial_of_the_peers_is_taken_into_use_inside_the_holdoff() {
-        let tier = DirectTier::Lan;
-        let mut p = Pair::new().await;
-        let mut dials = p.b.take_direct_events().unwrap();
-        let mux = p.mux_b.clone();
-        p.b_holds_a_on_relay(&mux);
-        p.by_node.get_mut(&p.nid).unwrap().relay_kind = Some(RelayKind::Derp);
-        for _ in 0..5 {
-            p.rt.book_follow(&p.nid, tier, false);
-        }
-        assert!(p.back_in(tier) >= 899, "B may not dial for 15 minutes");
-
-        let b = p.sock_b.local_addr().unwrap();
-        p.a.start_direct_probe(p.sock_a.clone(), p.pk_b, IP_B, b, true)
-            .await;
-        let inb = tokio::time::timeout(Duration::from_secs(5), dials.recv());
-        let inb = inb.await.unwrap().expect("A's question");
-        p.rt.handle_direct_inbound(
-            &mut p.b,
-            &mut p.by_node,
-            &mut p.relay,
-            &p.tun,
-            &p.peers,
-            &mut p.probes,
-            &mut p.bq,
-            inb,
-        )
-        .await;
-        let t0 = Instant::now();
-        while !p.by_node[&p.nid].is_direct {
-            assert!(t0.elapsed() < Duration::from_secs(5), "no latch");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            p.rt.sweep_upgrade_probes(
-                &mut p.b,
-                &mut p.by_node,
-                &mut p.relay,
-                &p.tun,
-                &p.peers,
-                &mut p.probes,
-                &mut p.bq,
-                SweepCause::Latch,
-            )
-            .await;
-        }
-        assert!(!p.by_node[&p.nid].initiated, "A's dial");
-        assert!(p.back_in(tier) >= 890, "and the holdoff still runs");
     }
 
     /// The same where only the data of the end that dials is lost.

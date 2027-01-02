@@ -1,6 +1,6 @@
-# Throwaway: the cells for a direct path that goes dark right behind its handshake, first on
-# master's code (red), then with the mend (green), then the mend without each of its conditions.
-# No secret, no cache, no artifact. Not for master.
+# Throwaway: the mend for a direct path that goes dark right behind its handshake. Its cells, every
+# cell of the overlay, CI's own lint lines, the mend with the public changes that stand before it, and then the mend without each of
+# its conditions. No secret, no cache, no artifact, nothing signed, no Mac. Not for master.
 name: lab pair goes dark
 on:
   push:
@@ -17,16 +17,30 @@ env:
 jobs:
   cells:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 1 }
       - uses: dtolnay/rust-toolchain@1.95.0
         with: { components: "rustfmt, clippy" }
-      - name: red, green, and each condition
-        run: python3 -I lab/pair-goes-dark/run.py
-      - name: the mend's format and clippy
+      - name: the cells, and every cell of the overlay
+        id: cells
+        run: python3 -I lab/pair-goes-dark/run.py cells
+      - name: format, and CI's lint lines for the overlay
         if: ${{ !cancelled() }}
         run: |
           cargo fmt --all -- --check
           cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets --locked -- -D warnings
+          cargo clippy -p roomler-ai-tunnel-core --features overlay-l3 --locked -- -D warnings
+          cargo clippy -p roomler-ai-tunnel-core --locked -- -D warnings
+      - name: with the changes that stand before it
+        if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
+        run: python3 -I lab/pair-goes-dark/run.py merge 6af65fc80f471873dfb0aac44ff138e89ef8403a
+      - name: without each condition in turn
+        if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
+        run: python3 -I lab/pair-goes-dark/run.py faults
+      - name: the daemon's lint line for the overlay
+        if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends pkg-config libvpx-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev cmake libclang-dev libasound2-dev
+          CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo clippy -p roomlerd --features overlay-l3 --locked -- -D warnings
