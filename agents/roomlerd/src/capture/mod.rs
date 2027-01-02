@@ -97,9 +97,23 @@ pub mod refresh;
 /// #5632 — a session's capture on a Windows display that is off.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod display;
-/// Elsewhere nothing here says that a display came on: a plain wait.
+/// Elsewhere nothing here says that a display came on: a plain wait, and a number of
+/// locks in the dark that never moves.
 #[cfg(not(any(target_os = "windows", test)))]
-mod display {
+pub(crate) mod display {
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct Locks;
+    impl Locks {
+        pub(crate) fn now() -> Self {
+            Self
+        }
+        pub(crate) fn moved(self) -> bool {
+            false
+        }
+        pub(crate) fn differs(self, _: Self) -> bool {
+            false
+        }
+    }
     pub fn lit() -> Option<tokio::time::Instant> {
         None
     }

@@ -717,18 +717,6 @@ impl Pipeline {
         }
     }
 
-    /// #5632 — whether a viewer that shares the picture waits for a key frame,
-    /// without taking the ask.
-    pub fn key_frame_asked(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
-        inner.kf_needed
-            || inner.followers.iter().any(|f| {
-                f.sink
-                    .keyframe_requested
-                    .load(std::sync::atomic::Ordering::SeqCst)
-            })
-    }
-
     /// Floor-merge of the resolution dial: the smallest requested area wins
     /// (`Native` requests no constraint). Composes BEFORE the relay/auto
     /// caps exactly like the owner's own dial.

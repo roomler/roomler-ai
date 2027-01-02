@@ -100,6 +100,7 @@ const NEXT_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 /// then `take()`s the slot. Semantics are "latest frame wins" — if a
 /// new frame arrives before the async side reads, the old one is
 /// dropped, matching scrap's DXGI behaviour.
+#[derive(Default)]
 struct SharedSlot {
     latest: Mutex<Option<FramePayload>>,
     notify: Notify,
@@ -138,10 +139,22 @@ struct FramePayload {
     height: u32,
     stride: u32,
     captured_at: Instant,
+    /// #5632 — read as the handler begins.
+    locks: super::display::Locks,
     damage: Damage,
     /// Phase B — native dims when the handler GPU-scaled before the
     /// readback; `None` = the payload is native-sized.
     source: Option<(u32, u32)>,
+}
+
+impl SharedSlot {
+    /// The frame that waits. #5632 — one whose number of locks in the dark has moved
+    /// stays, and with it the damage that the next one takes on as it replaces it: one
+    /// frame, as the slot holds on any still screen.
+    fn take(&self) -> Option<FramePayload> {
+        let mut slot = self.latest.lock().unwrap();
+        slot.take_if(|frame| !frame.locks.moved())
+    }
 }
 
 /// Cap on accumulated damage rects (slot unions can grow the list). Past
@@ -414,7 +427,7 @@ impl WgcCapture {
     /// the gate pace it (`capture::gate`). The legacy gate in `next_frame`
     /// sleeps first and looks second.
     async fn next_frame_slot_first(&mut self) -> Result<Option<Frame>> {
-        let mut payload = self.shared.latest.lock().unwrap().take();
+        let mut payload = self.shared.take();
         if payload.is_none() {
             // Same wait as the legacy path: bail with None on timeout so the
             // pump can loop and decide idle behaviour (keepalive).
@@ -426,7 +439,7 @@ impl WgcCapture {
             {
                 return Ok(None);
             }
-            payload = self.shared.latest.lock().unwrap().take();
+            payload = self.shared.take();
         }
         let Some(mut payload) = payload else {
             return Ok(None);
@@ -438,7 +451,7 @@ impl WgcCapture {
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
             // A fresher frame may have landed while the source was paced.
-            if let Some(newer) = self.shared.latest.lock().unwrap().take() {
+            if let Some(newer) = self.shared.take() {
                 payload = newer;
             }
         }
@@ -489,7 +502,7 @@ impl ScreenCapture for WgcCapture {
         self.last_frame_at = Some(Instant::now());
 
         // Fast path: a frame is already waiting in the slot.
-        if let Some(payload) = self.shared.latest.lock().unwrap().take() {
+        if let Some(payload) = self.shared.take() {
             return Ok(Some(payload_to_frame(payload, self.monitor, self.start)));
         }
 
@@ -502,7 +515,7 @@ impl ScreenCapture for WgcCapture {
             return Ok(None);
         }
 
-        let Some(payload) = self.shared.latest.lock().unwrap().take() else {
+        let Some(payload) = self.shared.take() else {
             // Handler fired but another reader beat us to the slot
             // (shouldn't happen with a single reader, but be robust).
             return Ok(None);
@@ -778,6 +791,7 @@ fn worker_main(
             let Some(pool) = sender.as_ref() else {
                 return Ok(());
             };
+            let locks = super::display::Locks::now();
             let frame = match pool.TryGetNextFrame() {
                 Ok(f) => f,
                 Err(e) => {
@@ -861,6 +875,7 @@ fn worker_main(
                 height: h,
                 stride,
                 captured_at: Instant::now(),
+                locks,
                 damage,
                 source: None,
             };
@@ -1304,6 +1319,50 @@ fn pin_mta() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5632 — the slot, and a frame on it as the computer is locked in the dark. It is
+    /// not taken any more, and it stays, so that the next frame takes on its damage. That
+    /// one goes out, and there is never a second. Every ask takes from the slot this way,
+    /// and the number is read before Windows is asked for the frame.
+    ///
+    /// Red: the number not asked at the take; the frame thrown away there; the number
+    /// read after the frame; an ask that takes by itself.
+    #[test]
+    fn a_frame_whose_number_has_moved_waits_for_the_next_one() {
+        let words = crate::capture::display::words_are_mine();
+        let slot = SharedSlot::default();
+        let arrives = |pixel: u8| {
+            *slot.latest.lock().unwrap() = Some(FramePayload {
+                data: FrameData::Cpu(vec![pixel; 4]),
+                width: 1,
+                height: 1,
+                stride: 4,
+                captured_at: Instant::now(),
+                locks: crate::capture::display::Locks::now(),
+                damage: Damage::Unknown,
+                source: None,
+            });
+        };
+        let takes = || {
+            let taken = slot.take()?;
+            Some(payload_to_frame(taken, 0, Instant::now()).cpu()[0])
+        };
+        arrives(7);
+        assert_eq!((takes(), takes()), (Some(7), None));
+        arrives(8);
+        words.off_locked_and_on();
+        assert_eq!((takes(), takes()), (None, None));
+        assert!(slot.latest.lock().unwrap().is_some(), "for its damage");
+        arrives(9);
+        assert_eq!((takes(), takes()), (Some(9), None));
+
+        let src = include_str!("wgc_backend.rs");
+        let product = src.split("\nmod tests {").next().expect("the product part");
+        assert_eq!(product.matches("self.shared.take()").count(), 5, "the asks");
+        assert!(!product.contains("latest.lock().unwrap().take()"));
+        let read = product.find("let locks = super::display::Locks::now();");
+        assert!(read.expect("read") < product.find("pool.TryGetNextFrame()").expect("asked"));
+    }
 
     /// #5632 — two sessions, and WGC hangs for both. The worker of the second open
     /// ends, the first one's does not: it is still late.

@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
+use super::display::Locks;
 use super::{
     CaptureArm, CaptureUnavailable, CaptureUnavailableCode, Damage, Frame, ReopenBackoff,
     ScreenCapture, WaitFor,
@@ -452,6 +453,8 @@ pub struct Staged {
     pub frame: Frame,
     /// When the stage's capture returned it.
     pub captured_at: Instant,
+    /// #5632 — the number of locks in the dark as the stage asked for it.
+    pub(crate) locks: Locks,
     /// Every capture this frame stands for, oldest first: the frames it
     /// replaced on the slot, then its own.
     pub motion: Vec<Motion>,
@@ -465,13 +468,14 @@ impl Staged {
     /// A frame as the stage captured it, its motion judged now (§6.2: damage
     /// is judged on the stage), as the pump's area leg judges it: on the frame
     /// as captured, before any downscale.
-    pub fn new(frame: Frame, captured_at: Instant) -> Self {
+    pub(crate) fn new(frame: Frame, captured_at: Instant, locks: Locks) -> Self {
         let area_pm = frame
             .damage
             .area_permille(frame.width as u64 * frame.height as u64);
         Self {
             frame,
             captured_at,
+            locks,
             motion: vec![Motion {
                 at: captured_at,
                 area_pm,
@@ -805,6 +809,22 @@ impl Shared {
         waits
     }
 
+    /// What a reader took from the slot, for both of them. #5632 — a frame whose number
+    /// of locks in the dark has moved goes to nobody, and is counted with the drained
+    /// ones: a reader that was held up meanwhile comes back to it.
+    fn taken(&self, staged: Option<Staged>) -> Option<Staged> {
+        let old = staged.as_ref().is_some_and(|staged| staged.locks.moved());
+        if old {
+            self.count_drained(staged.as_ref());
+        }
+        staged.filter(|_| !old)
+    }
+
+    fn count_drained(&self, staged: Option<&Staged>) {
+        let lost = staged.map_or(0, |s| s.replaced.saturating_add(1));
+        self.drained.fetch_add(lost, Ordering::Relaxed);
+    }
+
     fn wait_ended(&self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         let mut ended = lock(&self.ended);
@@ -982,7 +1002,7 @@ impl StageReader {
     /// The newest frame and what the stage read of it, waiting until
     /// `deadline`: [`StagedCapture::next_frame`]'s answer, on this thread.
     pub fn take_blocking(&mut self, deadline: Instant) -> Result<Option<(Frame, Took)>> {
-        match self.shared.slot.take_blocking(deadline) {
+        match self.shared.taken(self.shared.slot.take_blocking(deadline)) {
             Some(staged) => Ok(Some((
                 staged.frame,
                 Took {
@@ -1088,7 +1108,8 @@ impl StagedCapture {
 impl ScreenCapture for StagedCapture {
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
         let deadline = Instant::now() + TAKE_WAIT;
-        match self.shared.slot.take_until_async(deadline).await {
+        let staged = self.shared.slot.take_until_async(deadline).await;
+        match self.shared.taken(staged) {
             Some(staged) => {
                 *lock(&self.shared.took) = Some(Took {
                     captured_at: staged.captured_at,
@@ -1457,8 +1478,7 @@ impl Run {
     fn drain(&mut self) {
         self.released_at = None;
         let drained = self.shared.slot.drain();
-        let lost = drained.map_or(0, |s| s.replaced.saturating_add(1));
-        self.shared.drained.fetch_add(lost, Ordering::Relaxed);
+        self.shared.count_drained(drained.as_ref());
     }
 
     /// The capture says the screen is as it was: a frame withheld when the
@@ -1567,6 +1587,7 @@ impl Run {
             }
 
             let asked = Instant::now();
+            let locks = Locks::now();
             let got = tokio::select! {
                 biased;
                 _ = stop.cancelled() => return,
@@ -1619,13 +1640,13 @@ impl Run {
                     }
                     // A withheld frame is replaced like any other.
                     self.released_at = None;
-                    let replaced =
-                        self.shared
-                            .slot
-                            .publish_with(Staged::new(frame, now), |new, mut old| {
-                                new.absorb(&mut old);
-                                old
-                            });
+                    let replaced = self.shared.slot.publish_with(
+                        Staged::new(frame, now, locks),
+                        |new, mut old| {
+                            new.absorb(&mut old);
+                            old
+                        },
+                    );
                     // Freed here, on the stage's thread, not the pump's.
                     if let Some(old) = replaced {
                         counts.replaced += 1;
@@ -1768,14 +1789,12 @@ impl Run {
         // the transport flip's `reopen_at`. FR-167 #5036 — what it drops is
         // counted for the pump's heartbeat: the frame and those it replaced.
         self.drain();
-        drop(old);
         let stop = self.shared.stop.clone();
-        if let Some(backoff) = backoff {
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => return None,
-                _ = backoff.rest() => {}
-            }
+        // #5632 — let go of here, and the flip waits for its thread on Windows.
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return None,
+            _ = super::pace::dc_let_go(true, old, backoff) => {}
         }
         let waits = Arc::new(tokio::sync::Notify::new());
         let mut open =
@@ -2176,7 +2195,7 @@ mod tests {
         while present_at.min(pump_at) <= end {
             if present_at <= pump_at {
                 if cadence.admit(present_at) {
-                    slot.publish(Staged::new(frame_moving(1), present_at));
+                    slot.publish(Staged::new(frame_moving(1), present_at, Locks::now()));
                 }
                 let ask = cadence
                     .next_tick()
@@ -2249,9 +2268,10 @@ mod tests {
                     align.asked();
                     align.note_ask(c);
                     cadence.admit(at);
-                    slot.publish_with(Staged::new(frame_moving(1), at), |new, mut old| {
-                        new.absorb(&mut old)
-                    });
+                    slot.publish_with(
+                        Staged::new(frame_moving(1), at, Locks::now()),
+                        |new, mut old| new.absorb(&mut old),
+                    );
                     align.follow(&mut cadence, due);
                     free_at = at;
                 } else {
@@ -2693,7 +2713,13 @@ mod tests {
             w: 1000,
             h: 100,
         };
-        let staged = |y, at| Staged::new(frame_of(1000, 1000, Damage::Tracked(vec![rect(y)])), at);
+        let staged = |y, at| {
+            Staged::new(
+                frame_of(1000, 1000, Damage::Tracked(vec![rect(y)])),
+                at,
+                Locks::now(),
+            )
+        };
         let fold = |new: &mut Staged, mut old: Staged| {
             new.absorb(&mut old);
             old
@@ -2737,11 +2763,14 @@ mod tests {
             new.absorb(&mut old);
             old
         };
-        slot.publish_with(Staged::new(frame_moving(100), t0), fold);
+        slot.publish_with(Staged::new(frame_moving(100), t0, Locks::now()), fold);
         assert_eq!(slot.try_take().expect("a frame").replaced, 0, "none");
         let n = MAX_MOTION as u64 + 60;
         for i in 0..n {
-            slot.publish_with(Staged::new(frame_moving(100), t0 + ms(i)), fold);
+            slot.publish_with(
+                Staged::new(frame_moving(100), t0 + ms(i), Locks::now()),
+                fold,
+            );
         }
         let taken = slot.try_take().expect("a frame");
         assert_eq!(
@@ -2750,7 +2779,10 @@ mod tests {
             "the motion stops at its cap"
         );
         assert_eq!(u64::from(taken.replaced), n - 1, "the count does not");
-        slot.publish_with(Staged::new(frame_moving(100), t0 + ms(n)), fold);
+        slot.publish_with(
+            Staged::new(frame_moving(100), t0 + ms(n), Locks::now()),
+            fold,
+        );
         assert_eq!(slot.try_take().expect("a frame").replaced, 0, "a new count");
     }
 
@@ -2792,7 +2824,7 @@ mod tests {
         let mut fast_flips = Vec::new();
         let mut fast_major = 0;
         for (at, area) in &captures {
-            let staged = Staged::new(frame_moving(*area), *at);
+            let staged = Staged::new(frame_moving(*area), *at, Locks::now());
             let (_, judged, major) =
                 took(&staged).judge(&mut fast, |flip, _| fast_flips.push((*at, flip)));
             assert!(judged, "a tracked capture is the area leg's");
@@ -2806,9 +2838,12 @@ mod tests {
         let mut slow_flips = Vec::new();
         let mut slow_notes = 0;
         for (n, (at, area)) in captures.iter().enumerate() {
-            slot.publish_with(Staged::new(frame_moving(*area), *at), |new, mut old| {
-                new.absorb(&mut old);
-            });
+            slot.publish_with(
+                Staged::new(frame_moving(*area), *at, Locks::now()),
+                |new, mut old| {
+                    new.absorb(&mut old);
+                },
+            );
             if n % 3 == 2 {
                 let taken = slot.try_take().expect("a frame");
                 slow_notes += taken
@@ -2849,7 +2884,11 @@ mod tests {
                 w,
                 h: h / 2,
             };
-            Staged::new(frame_of(w, h, Damage::Tracked(vec![rect])), at)
+            Staged::new(
+                frame_of(w, h, Damage::Tracked(vec![rect])),
+                at,
+                Locks::now(),
+            )
         };
         let took = |s: &Staged| Took {
             captured_at: s.captured_at,
@@ -2868,7 +2907,11 @@ mod tests {
         assert!(major, "half the frame, twice");
 
         let mut newer = half(1000, 1000, t0 + ms(16));
-        newer.absorb(&mut Staged::new(frame_of(1000, 1000, Damage::Unknown), t0));
+        newer.absorb(&mut Staged::new(
+            frame_of(1000, 1000, Damage::Unknown),
+            t0,
+            Locks::now(),
+        ));
         let (_, judged, _) = took(&newer).judge(&mut lifted(t0), |_, _| {});
         assert!(!judged, "an untracked capture is the bytes leg's");
     }
@@ -2973,6 +3016,9 @@ mod tests {
         /// How many fakes were live when each open ran.
         live_at_open: Mutex<Vec<usize>>,
         ladder: Mutex<Vec<(String, String)>>,
+        /// #5632 — the test's words of the display, for the stage's thread
+        /// (`display::tests::Mine::elsewhere`).
+        words: Option<Box<dyn Fn() + Send + Sync>>,
         fps: Mutex<Vec<u32>>,
         caps: Mutex<Vec<Option<(u32, u32)>>>,
     }
@@ -3044,6 +3090,9 @@ mod tests {
             lock(&self.seen.asked_at).push(Instant::now());
             let n = self.seen.asks.fetch_add(1, Ordering::SeqCst) + 1;
             lock(&self.seen.asked_on).push(thread_name());
+            if let Some(words) = &self.seen.words {
+                words();
+            }
             let scripted = self.script.pop_front().unwrap_or(self.then);
             let ask = (*lock(&self.seen.next)).unwrap_or(scripted);
             match ask {
@@ -3908,6 +3957,91 @@ mod tests {
         }
     }
 
+    /// #5632 — the pump, or the encode stage, is held up while the display goes off, the
+    /// computer is locked and the display comes on again. The frame that waits on the
+    /// slot goes to nobody, by either take, and is counted as a drained one. The next
+    /// frame goes out.
+    ///
+    /// Red: the number not asked at a take, or not counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reader_held_up_through_a_lock_in_the_dark_takes_the_next_frame() {
+        for blocking in [false, true] {
+            let words = crate::capture::display::words_are_mine();
+            let seen = Arc::new(Seen {
+                words: Some(words.elsewhere()),
+                ..Seen::default()
+            });
+            let first = Fake::new("fake", &[], Ask::Frame, &seen);
+            let (mut capture, stage) = start(
+                first,
+                60,
+                "test14e",
+                opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+                ladder(&seen),
+            );
+            let stage = stage.expect("a stage");
+            let mut reader = stage.reader();
+            let mut takes = async || {
+                if blocking {
+                    let taken = reader.take_blocking(Instant::now() + TAKE_WAIT);
+                    taken.map(|taken| taken.map(|(frame, _)| frame))
+                } else {
+                    capture.next_frame().await
+                }
+            };
+            assert!(
+                until(ms(2000), || seen.asks.load(Ordering::SeqCst) >= 3).await,
+                "frames come"
+            );
+            *lock(&seen.next) = Some(Ask::Empty);
+            tokio::time::sleep(ms(100)).await;
+            words.off_locked_and_on();
+            assert!(matches!(takes().await, Ok(None)), "blocking {blocking}");
+            assert!(stage.take_drained() >= 1, "blocking {blocking}");
+            *lock(&seen.next) = None;
+            let deadline = Instant::now() + ms(2000);
+            while !is_frame(&takes().await) {
+                assert!(Instant::now() < deadline, "blocking {blocking}");
+            }
+            drop((capture, stage));
+        }
+    }
+
+    /// #5632 — all of that goes by while the stage's capture is asked. Its frame goes to
+    /// nobody.
+    ///
+    /// Red: the number read after the ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lock_in_the_dark_during_an_ask_of_the_stage_counts() {
+        let words = crate::capture::display::words_are_mine();
+        let seen = Arc::new(Seen {
+            words: Some(words.elsewhere()),
+            ..Seen::default()
+        });
+        *lock(&seen.next) = Some(Ask::Empty);
+        let first = Fake::new("fake", &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test14f",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let asks = || seen.asks.load(Ordering::SeqCst);
+        assert!(until(ms(2000), || asks() >= 1).await, "it asks");
+        *lock(&seen.next) = Some(Ask::Blocking(ms(300)));
+        let before = asks();
+        // The second one from here on is such an ask.
+        assert!(until(ms(2000), || asks() >= before + 2).await);
+        *lock(&seen.next) = Some(Ask::Empty);
+        words.off_locked_and_on();
+        assert!(until(ms(2000), || asks() >= before + 4).await, "it is over");
+        assert_eq!(stage.as_ref().expect("a stage").take_drained(), 0);
+        assert!(matches!(capture.next_frame().await, Ok(None)));
+        assert!(stage.as_ref().expect("a stage").take_drained() >= 1);
+        drop((capture, stage));
+    }
+
     /// #3272 (§6.9) — a capture that falls back inside itself, as the
     /// SYSTEM-context capture falls from DXGI to GDI, is one ladder step and
     /// one rung, with no reopen, and so is its climb back; its backend reads
@@ -4177,11 +4311,15 @@ mod tests {
         let seen = Arc::new(Seen::default());
         let (mut capture, stage) = held_with_a_frame_waiting("test24", &seen).await;
         let last = seen.asks.load(Ordering::SeqCst) as u64;
+        let flips = Instant::now();
         stage.reopen_at(20);
         assert!(
             until(ms(3000), || capture.backend() == "other").await,
             "the stage reopened while the gate held"
         );
+        // #5632 — the old capture's thread has let go by then.
+        let waits = flips.elapsed() >= super::super::pace::LET_GO_WITHIN;
+        assert!(waits || !cfg!(target_os = "windows"));
         stage.pace(None);
         nothing_from_before_the_reopen(&mut capture, last).await;
         drop((capture, stage));

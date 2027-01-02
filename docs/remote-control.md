@@ -1141,6 +1141,13 @@ and runs behind a `DisplayGate`:
   "on" the capture is asked half a second later, when the screen is drawn, and the
   encoders open anew. Of an unlocked computer the first frame after the "on" can still be
   partly old, for about 0.3 s.
+- **The first picture after the "on" is a new one**, also where nobody asked for a picture
+  while the computer was locked. Each picture carries the number of locks in the dark from
+  its capture (`display::Locks`), and one whose number has moved goes out no more: not from
+  WGC's slot, not from a capture stage's, and not as the picture a sender keeps for its
+  keepalives, in whose place the lock frame comes until the next picture. A lock that is
+  first read within 1.5 s after the "on" counts as one in the dark. Nothing of this is on
+  Linux or macOS.
 - **An open that finds no capture in the dark waits** (`opens_in_the_dark`). Where the
   per-user worker has Desktop Duplication alone, a dark display can refuse it until it
   is on. It tries again, one try at a time and every 5 s, off the runtime's threads, and

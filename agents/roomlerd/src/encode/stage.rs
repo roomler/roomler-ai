@@ -69,6 +69,7 @@ use super::resample::Resampler;
 use super::stall::{PassWatch, PhaseAccum};
 use super::thread::{EncoderCaps, EncoderOps};
 use super::{EncodeErrorAction, EncodeErrorLadder, EncodedPacket};
+use crate::capture::display::Locks;
 use crate::capture::stage::Motion;
 use crate::capture::{Frame, PixelFormat};
 use crate::media_sink::SinkState;
@@ -880,7 +881,9 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     last_output_cap: Option<Option<(u32, u32)>>,
     resampler: Resampler,
     last_good: Option<Arc<Frame>>,
-    /// #5632 — [`crate::lock_overlay::cover`]'s.
+    /// #5632 — [`crate::lock_overlay::cover`]'s: `last_good`'s number, and whether it is
+    /// covered.
+    locks: Locks,
     covered: bool,
     last_capture_at: Instant,
     pace: crate::capture::pace::PaceGrid,
@@ -955,6 +958,7 @@ where
             last_output_cap: None,
             resampler: Resampler::new(),
             last_good: None,
+            locks: Locks::now(),
             covered: false,
             last_capture_at: now,
             pace: crate::capture::pace::PaceGrid::default(),
@@ -1252,11 +1256,17 @@ where
 
         // 5. The newest frame, or the last one again at the keepalive.
         let take_from = Instant::now();
+        let locks = Locks::now();
         let taken = self.p.source.take(take_from + TAKE_WAIT);
         self.phases.capture_us += us_since(take_from);
         let (frame, real, captured_at, mut motion) = match taken {
             Taken::Frame(frame, captured_at, motion) => {
                 let frame = Arc::new(frame);
+                if locks.differs(std::mem::replace(&mut self.locks, locks))
+                    && self.encoder.is_some()
+                {
+                    self.drop_encoder(); // #5632 — some keep a picture back.
+                }
                 (self.last_good, self.covered) = (Some(frame.clone()), false);
                 self.last_capture_at = Instant::now();
                 self.window.frames_captured += 1;
@@ -1268,7 +1278,12 @@ where
             Taken::Empty => {
                 self.window.frames_empty += 1;
                 let waits = self.p.source.waits_for();
-                crate::lock_overlay::cover(&mut self.last_good, &mut self.covered, waits);
+                crate::lock_overlay::cover(
+                    &mut self.last_good,
+                    &mut self.locks,
+                    &mut self.covered,
+                    waits,
+                );
                 if self.covered && self.encoder.is_some() {
                     self.drop_encoder(); // A fresh one comes with the display.
                 }
@@ -2245,6 +2260,8 @@ mod tests {
         }
     }
 
+    type GoesBy = fn();
+
     #[derive(Clone, Default)]
     struct FakeSource {
         dims: Arc<AtomicU64>,
@@ -2252,6 +2269,8 @@ mod tests {
         holds: Arc<AtomicUsize>,
         /// Nothing new, until it is unset.
         empty: Arc<AtomicBool>,
+        /// What goes by during the next take.
+        meanwhile: Arc<std::sync::Mutex<Option<GoesBy>>>,
         waits: Arc<std::sync::Mutex<Option<crate::capture::WaitFor>>>,
     }
 
@@ -2272,6 +2291,9 @@ mod tests {
     impl FrameSource for FakeSource {
         fn take(&mut self, _: Instant) -> Taken {
             self.takes.fetch_add(1, Ordering::Relaxed);
+            if let Some(goes_by) = self.meanwhile.lock().unwrap().take() {
+                goes_by();
+            }
             if self.empty.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(2));
                 return Taken::Empty;
@@ -3136,6 +3158,66 @@ mod tests {
         assert!(!run.contains(".lock()") && !run.contains("governor"));
     }
 
+    /// Passes for `time`: how many frames were encoded.
+    fn encodes_in(r: &mut Rig, time: Duration) -> usize {
+        let (from, before) = (Instant::now(), r.log.lock().unwrap().encodes.len());
+        while from.elapsed() < time {
+            r.pass();
+            r.events();
+        }
+        r.log.lock().unwrap().encodes.len() - before
+    }
+
+    /// #5632 — the stage is held up while the display goes off, the computer is locked and
+    /// the display comes on again; its capture waits for nothing as it comes back. Its own
+    /// last picture goes out no more, and its encoder is let go, as some keep a picture
+    /// back. Where a frame is there, that one is the first to go out, and no lock frame
+    /// does. Where none is, the lock frame goes out, until the next frame comes. Either
+    /// way one fresh encoder does it.
+    ///
+    /// Red: in `pass`, the number not read before the take, not compared at a frame, or
+    /// not handed to `cover`; in `cover`, the number not asked, or left as it was.
+    #[test]
+    fn a_stage_held_up_through_a_lock_in_the_dark_goes_on_with_a_new_picture() {
+        let lock_frame = |r: &Rig| {
+            let kept = r.stage.last_good.as_ref().expect("a picture");
+            !kept.cpu().is_empty() // The rig's own frames have no pixels.
+        };
+        let opens = |r: &Rig| r.log.lock().unwrap().opens.len();
+        let spell = Duration::from_millis(200);
+        for waits_there in [false, true] {
+            let words = crate::capture::display::words_are_mine();
+            let mut r = Rig::new(true);
+            r.publish(|p| p.stage.keepalive = Duration::from_millis(20));
+            r.open_at(3_000_000);
+            r.source.empty.store(true, Ordering::Relaxed);
+            assert!(encodes_in(&mut r, spell) >= 2, "the keepalives go on");
+            let before = opens(&r);
+
+            words.off_locked_and_on();
+            r.source.empty.store(!waits_there, Ordering::Relaxed);
+            r.pass();
+            assert_eq!(lock_frame(&r), !waits_there);
+            r.source.empty.store(true, Ordering::Relaxed);
+            assert!(encodes_in(&mut r, spell) >= 2);
+            assert_eq!(lock_frame(&r), !waits_there, "until the next frame");
+            assert_eq!(opens(&r), before + 1, "a fresh encoder");
+
+            r.source.empty.store(false, Ordering::Relaxed);
+            r.pass();
+            assert!(!lock_frame(&r));
+            assert_eq!(opens(&r), before + 1, "and not a second one");
+
+            // It goes by while the stage takes a frame: that one counts as its own old one.
+            let goes_by = crate::capture::display::all_of_it_goes_by;
+            *r.source.meanwhile.lock().unwrap() = Some(goes_by as GoesBy);
+            r.pass();
+            r.source.empty.store(true, Ordering::Relaxed);
+            r.pass();
+            assert!(lock_frame(&r));
+        }
+    }
+
     /// #5632 — a wait over a picture (an unlocked computer whose display is off) is
     /// a word beside it, and the stage goes on as with any: with the picture that
     /// opens its encoder, with its keepalives all along, and with a key frame for a
@@ -3149,15 +3231,6 @@ mod tests {
     #[test]
     fn a_wait_over_a_picture_sends_on_and_a_lock_in_the_dark_sends_nothing() {
         use crate::capture::WaitFor;
-        /// Passes for `time`: how many frames were encoded.
-        fn encodes_in(r: &mut Rig, time: Duration) -> usize {
-            let (from, before) = (Instant::now(), r.log.lock().unwrap().encodes.len());
-            while from.elapsed() < time {
-                r.pass();
-                r.events();
-            }
-            r.log.lock().unwrap().encodes.len() - before
-        }
         let waits = |r: &Rig, why| *r.source.waits.lock().unwrap() = why;
         let spell = Duration::from_millis(500);
         let mut r = Rig::new(true);
@@ -3236,6 +3309,12 @@ mod tests {
 
         const KEPT: &str = "keepalives in the wait:";
         let told = crate::capture::waits_are_told();
+        // Nor does a lock in the dark hold back a picture then.
+        {
+            let (locks, words) = (Locks::now(), crate::capture::display::words_are_mine());
+            words.off_locked_and_on();
+            assert_eq!(locks.moved(), told);
+        }
         // The child's switch is off, so it starts none of its own.
         if told {
             let module = module_path!().split_once("::").unwrap().1;

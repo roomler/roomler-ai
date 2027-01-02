@@ -48,6 +48,7 @@ use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 use crate::capture;
+use crate::capture::display::Locks;
 use crate::encode;
 use crate::input;
 use crate::lock_overlay;
@@ -2978,6 +2979,7 @@ async fn media_pump(
             keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let capture_started = std::time::Instant::now();
+        let locks = Locks::now();
         // Bound to a local first so the mutable borrow of `capturer` ends
         // here — the idle arm below reads `capturer.frames_unchanged()`, and
         // a temporary living to the end of the `match` would keep the borrow.
@@ -2988,7 +2990,9 @@ async fn media_pump(
                     capture_time_us.saturating_add(capture_started.elapsed().as_micros() as u64);
                 frames_captured += 1;
                 last_capture_at = std::time::Instant::now();
-                capture_wait.took(capturer.waits_for(), None);
+                if capture_wait.took(locks, capturer.waits_for(), None) {
+                    (encoder, encoder_dims) = (None, None);
+                }
                 empty_guard.on_frame();
                 let arc = std::sync::Arc::new(f);
                 last_good_frame = Some(arc.clone());
@@ -4774,6 +4778,7 @@ async fn media_pump_vp9_444_dc(
         }
         pace_grid.took(paced, std::time::Instant::now());
 
+        let locks = Locks::now();
         // A local first, so `capturer`'s borrow ends before the idle arm asks
         // it what it waits for (FR-93 P3e).
         let capture_started = std::time::Instant::now();
@@ -4788,7 +4793,9 @@ async fn media_pump_vp9_444_dc(
                     w.on_real_frame();
                 }
                 last_capture_at = std::time::Instant::now();
-                capture_wait.took(capturer.waits_for(), Some(&pipeline));
+                if capture_wait.took(locks, capturer.waits_for(), Some(&pipeline)) {
+                    (encoder, encoder_dims) = (None, None);
+                }
                 empty_guard.on_frame();
                 let arc = std::sync::Arc::new(f);
                 last_good_frame = Some(arc.clone());
@@ -6400,7 +6407,9 @@ struct CaptureWait {
     /// #5632 — the pump's capture gave a frame, or waited. One that has just
     /// opened under a shut gate was asked nothing yet, and waits for nothing.
     spoke: bool,
-    /// #5632 — [`lock_overlay::cover`]'s.
+    /// #5632 — [`lock_overlay::cover`]'s: the number of the pump's last picture, and
+    /// whether that is covered.
+    locks: Locks,
     covered: bool,
 }
 
@@ -6480,12 +6489,16 @@ impl CaptureWait {
     /// A frame, for the three pumps and the encode stage's shell: what the
     /// capture waited for is over, and a viewer that joins from now on hears no
     /// stale notice (#3423). #5632 — unless it is a word over the picture, which
-    /// stands until the capture waits for nothing.
+    /// stands until the capture waits for nothing. `locks`: as read before the capture
+    /// was asked. `true`: the computer was locked in the dark since the frame before, and
+    /// the encoder is to be let go, as some keep a picture back.
     fn took(
         &mut self,
+        locks: Locks,
         waits: Option<crate::capture::WaitFor>,
         share: Option<&crate::media_share::Pipeline>,
-    ) {
+    ) -> bool {
+        let moved = locks.differs(std::mem::replace(&mut self.locks, locks));
         (self.spoke, self.free, self.covered) = (true, None, false);
         if !self.says_old(waits, share, std::time::Instant::now()) {
             self.on_frame();
@@ -6496,6 +6509,7 @@ impl CaptureWait {
         if let Some(pipeline) = share {
             pipeline.on_frame(waits);
         }
+        moved
     }
 
     /// #5632 — whether the wait lies over a picture, and then its word: at the
@@ -6557,7 +6571,7 @@ impl CaptureWait {
         kept: &mut Option<std::sync::Arc<crate::capture::Frame>>,
         lets_go: impl FnOnce(),
     ) -> bool {
-        lock_overlay::cover(kept, &mut self.covered, waits);
+        lock_overlay::cover(kept, &mut self.locks, &mut self.covered, waits);
         if self.covered {
             lets_go();
         }
@@ -9136,6 +9150,7 @@ async fn media_pump_ffmpeg_dc(
         // Option<Frame>>`, not Iterator::next — matches the pattern
         // used by `media_pump_vp9_444_dc` at line ~1741.
         let capture_start = std::time::Instant::now();
+        let locks = Locks::now();
         let next = capturer.next_frame().await;
         capture_us += capture_start.elapsed().as_micros() as u64;
         // P7c — set on the real-capture arm; the idle-refine BYTES leg is
@@ -9162,7 +9177,9 @@ async fn media_pump_ffmpeg_dc(
                 crate::session_idle::note_frame(&arc);
                 last_capture_at = std::time::Instant::now();
                 frame_captured_at = Some(last_capture_at);
-                capture_wait.took(capturer.waits_for(), Some(&pipeline));
+                if capture_wait.took(locks, capturer.waits_for(), Some(&pipeline)) {
+                    (encoder, encoder_dims) = (None, None);
+                }
                 empty_guard.on_frame();
                 frames_captured += 1;
                 is_real_frame = true;

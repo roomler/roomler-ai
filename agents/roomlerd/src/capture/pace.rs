@@ -278,7 +278,7 @@ pub async fn dc_let_go(
 /// not wait for it: WGC's looks whether it is to end every 100 ms
 /// (`wgc_backend::worker_main`), and scrap's ends a grab that is under way within
 /// 100 ms (`scrap_backend::capture_one_blocking`). That, and as much again.
-const LET_GO_WITHIN: Duration = Duration::from_millis(200);
+pub(super) const LET_GO_WITHIN: Duration = Duration::from_millis(200);
 
 /// [`dc_let_go`], with the platform passed in.
 pub(crate) async fn let_go_on(
@@ -2897,7 +2897,7 @@ mod tests {
             (&here, "Some(ladder)=>ladder.rest().await,", 1),
             (
                 &stage,
-                "biased;_=stop.cancelled()=>returnNone,_=backoff.rest()=>{}",
+                "biased;_=stop.cancelled()=>returnNone,_=super::pace::dc_let_go(true,old,backoff)=>{}",
                 1,
             ),
         ] {

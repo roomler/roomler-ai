@@ -23,8 +23,11 @@
 //!   Duplication hands one out as the display goes off. With the display on a
 //!   black picture goes out as any.
 //! - **A computer that is locked in the dark gives no picture** until the display is
-//!   on. What its senders keep is the lock frame from then on
-//!   ([`crate::lock_overlay::cover`]).
+//!   on, and the first picture after the "on" is a new one. Every picture carries
+//!   the number of locks in the dark from its capture ([`Locks`]), and one whose
+//!   number has moved goes out no more: not from WGC's slot, not from a capture
+//!   stage's, and not as the picture that a sender keeps, in whose place the lock
+//!   frame comes ([`crate::lock_overlay::cover`]).
 //! - **An open that finds no capture in the dark tries again**
 //!   ([`opens_in_the_dark`]). Where the per-user worker has Desktop Duplication
 //!   alone, a dark display can refuse it until it is on, and a capture that was
@@ -82,6 +85,10 @@ const DRAWN_WITHIN: Duration = Duration::from_millis(500);
 /// And so long after it the sender goes on with its covered picture, where no
 /// frame came.
 const COVERED_AFTER: Duration = Duration::from_secs(1);
+
+/// A lock that is read so soon after the display came on fell into the dark: the
+/// lock is read every 500 ms, and not at all while the computer sleeps.
+const LOCK_READ_WITHIN: Duration = Duration::from_millis(1500);
 
 /// A duplication that opens so soon after the display came on can begin with a black
 /// picture all the same.
@@ -272,8 +279,14 @@ impl<H: Send + 'static, L: Send + 'static> Shared<H, L> {
     }
 
     /// A capture ended. The hold and the watch stay for [`REOPENED_WITHIN`]: a
-    /// reopen finds the display as it was.
-    fn end(shared: &'static Mutex<Self>, now: Instant, runtime: &tokio::runtime::Handle) {
+    /// reopen finds the display as it was. After that nobody reads the lock, and no
+    /// dark counts ([`Locks`]).
+    fn end(
+        shared: &'static Mutex<Self>,
+        words: &'static Words,
+        now: Instant,
+        runtime: &tokio::runtime::Handle,
+    ) {
         let Some(at) = Self::of(shared).keep.end(now) else {
             return;
         };
@@ -282,6 +295,7 @@ impl<H: Send + 'static, L: Send + 'static> Shared<H, L> {
             let mut shared = Self::of(shared);
             if shared.keep.over(at) {
                 shared.lock = None;
+                words.lock_reads(None);
             }
         });
     }
@@ -377,11 +391,50 @@ impl Words {
 
     fn changes(&self, change: impl FnOnce(&mut Now)) {
         let mut now = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = now.dark();
+        let before = *now;
         change(&mut now);
-        if now.dark() == Some(Lock::Shut) && before != Some(Lock::Shut) {
+        let read_late = (before.lock, now.lock) == (Lock::Open, Lock::Shut)
+            && now.lit.is_some_and(|at| at.elapsed() < LOCK_READ_WITHIN);
+        let in_the_dark = now.dark() == Some(Lock::Shut) && before.dark() != now.dark();
+        if in_the_dark || read_late {
             now.shuts = now.shuts.wrapping_add(1);
+            let locks = now.shuts;
+            drop(now);
+            tracing::info!(
+                locks,
+                read_late,
+                "capture: the computer was locked while its display was off; the first picture after it is on is a new one (#5632)"
+            );
         }
+    }
+}
+
+/// The number of locks in the dark ([`Now::shuts`]), as a picture carries it from its
+/// capture. It is read BEFORE the capture is asked, so a lock during the ask counts.
+/// While no session listens to the display it never moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Locks(u32);
+
+impl Default for Locks {
+    fn default() -> Self {
+        Self::now()
+    }
+}
+
+impl Locks {
+    pub(crate) fn now() -> Self {
+        Self(words().now().shuts)
+    }
+
+    /// Whether the computer was locked in the dark since: a picture that carries this
+    /// number goes out no more.
+    pub(crate) fn moved(self) -> bool {
+        self.differs(Self::now())
+    }
+
+    /// Never where nobody is told of a wait: the frames go on as before there.
+    pub(crate) fn differs(self, other: Self) -> bool {
+        self != other && super::waits_are_told()
     }
 }
 
@@ -612,7 +665,11 @@ pub(crate) struct DisplayGate {
     /// When the capture gave this dark's last picture that was seen to have a
     /// colour.
     drew: Option<Instant>,
-    /// Ask the capture once under a lock in the dark, for nobody.
+    /// Ask the capture once under a lock in the dark, for nobody: a duplication that
+    /// died with the lock fails there, so its open waits in the dark and the viewer
+    /// hears of it then, not half a second after the "on". What that ask gives goes to
+    /// nobody. That the first picture after the "on" is a new one is not its doing
+    /// ([`Locks`]).
     holds: bool,
     /// [`Now::shuts`] at the last picture of the session.
     picture: Option<u32>,
@@ -686,7 +743,8 @@ impl DisplayGate {
     }
 
     async fn next(&mut self) -> Result<Option<Frame>> {
-        let dark = self.reads().dark();
+        let before = self.reads();
+        let dark = before.dark();
         if dark == Some(Lock::Shut) {
             if std::mem::take(&mut self.holds) {
                 self.inner.next_frame().await?;
@@ -702,13 +760,14 @@ impl DisplayGate {
         let Some(frame) = self.inner.next_frame().await? else {
             return Ok(None);
         };
-        // Read again: a lock that came meanwhile counts.
+        // Read again: a lock that came meanwhile counts, one that is over too.
         let now = self.reads();
-        let goes_out = match now.dark() {
-            None => true,
-            Some(Lock::Open) => self.shows(&frame, frame.is_on_the_card()),
-            Some(_) => false,
-        };
+        let goes_out = now.shuts == before.shuts
+            && match now.dark() {
+                None => true,
+                Some(Lock::Open) => self.shows(&frame, frame.is_on_the_card()),
+                Some(_) => false,
+            };
         if !goes_out {
             return Ok(None);
         }
@@ -939,7 +998,7 @@ mod win {
 
     impl Drop for Opening {
         fn drop(&mut self) {
-            Shared::end(&SHARED, super::Instant::now(), &self.runtime);
+            Shared::end(&SHARED, &WORDS, super::Instant::now(), &self.runtime);
         }
     }
 
@@ -1127,10 +1186,11 @@ mod win {
 }
 
 #[cfg(test)]
-pub(crate) use tests::words_are_mine;
+pub(crate) use tests::{all_of_it_goes_by, words_are_mine};
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1144,9 +1204,11 @@ mod tests {
         /// What its pixels are made of.
         picture: u8,
         frame: bool,
-        /// A frame on the next ask alone: Desktop Duplication's when something
-        /// changed, or the one that WGC keeps for its next ask.
-        once: bool,
+        /// A frame on the next ask alone, and the number it carries: Desktop
+        /// Duplication's when something changed, or the one that WGC keeps for its next
+        /// ask, and hands out only while that number stands (`SharedSlot::take`).
+        once: Option<Locks>,
+        words: Arc<Words>,
         /// What happens while the next ask runs.
         meanwhile: Option<Box<dyn FnOnce() + Send>>,
         fails: bool,
@@ -1184,7 +1246,8 @@ mod tests {
             if s.fails {
                 anyhow::bail!("the duplication is refused");
             }
-            let once = std::mem::take(&mut s.once);
+            let now = Locks(s.words.now().shuts);
+            let once = s.once.take_if(|locks| *locks == now).is_some();
             Ok((s.frame || once).then(|| picture(s.picture, s.asked)))
         }
         fn monitor_count(&self) -> u8 {
@@ -1195,10 +1258,11 @@ mod tests {
         }
     }
 
-    /// What [`by_now`] and [`is_none`] read on this thread.
+    thread_local!(static MINE: Cell<&'static Words> = Cell::new(Box::leak(Box::new(Words::new()))));
+
+    /// What [`by_now`], [`is_none`] and [`Locks`] read on this thread.
     pub(super) fn words() -> &'static Words {
-        thread_local!(static MINE: &'static Words = Box::leak(Box::new(Words::new())));
-        MINE.with(|words| *words)
+        MINE.get()
     }
 
     /// [`words`], for other modules' cells, until it is dropped.
@@ -1218,6 +1282,29 @@ mod tests {
             words().lock_reads(LOCKED);
             words().say(OFF);
         }
+
+        /// All of it, and nobody asked for a picture meanwhile.
+        pub(crate) fn off_locked_and_on(&self) {
+            all_of_it_goes_by();
+        }
+
+        /// For another thread, which reads these words from then on: a capture stage's,
+        /// by its capture.
+        pub(crate) fn elsewhere(&self) -> Box<dyn Fn() + Send + Sync> {
+            let mine = words();
+            Box::new(move || MINE.set(mine))
+        }
+    }
+
+    /// [`Mine::off_locked_and_on`], for a fake that does it while it is asked.
+    pub(crate) fn all_of_it_goes_by() {
+        off_locked_and_on(words());
+    }
+
+    fn off_locked_and_on(words: &Words) {
+        words.say(OFF);
+        words.lock_reads(LOCKED);
+        words.say(ON);
     }
 
     impl Drop for Mine {
@@ -1253,7 +1340,8 @@ mod tests {
                 asked: 0,
                 picture: 7,
                 frame: true,
-                once: false,
+                once: None,
+                words: words.clone(),
                 meanwhile: None,
                 fails: false,
                 takes: Duration::from_millis(16),
@@ -1281,8 +1369,9 @@ mod tests {
 
         /// It has this picture for the next ask, and for no other.
         fn holds(&self, picture: u8) {
+            let locks = Locks(self.words.now().shuts);
             let mut s = self.screen();
-            (s.picture, s.once) = (picture, true);
+            (s.picture, s.once) = (picture, Some(locks));
         }
 
         /// Ask as a pump does, for `secs` of time: what its frames were made of.
@@ -1465,8 +1554,8 @@ mod tests {
     /// goes on for a second, and then the sender has its own, the lock frame (`peer`'s
     /// and the encode stage's own cells).
     ///
-    /// Red: the capture not asked as the dark is locked (the 8 goes out at "on"),
-    /// the lock not read again after an ask (the 9), the wait ended by the "on".
+    /// Red: the capture not asked as the dark is locked, the lock not read again after
+    /// an ask (the 9), the wait ended by the "on".
     #[tokio::test(start_paused = true)]
     async fn a_computer_locked_in_the_dark_gives_no_picture() {
         for lock in SHUT {
@@ -1505,13 +1594,8 @@ mod tests {
     /// Red: the gate's own readings compared, and not what it missed.
     #[tokio::test(start_paused = true)]
     async fn a_lock_in_the_dark_that_nobody_asked_through_counts() {
-        let all_of_it = |words: &Words| {
-            words.say(OFF);
-            words.lock_reads(LOCKED);
-            words.say(ON);
-        };
         let mut r = Rig::silent(UNLOCKED).await;
-        all_of_it(&r.words);
+        off_locked_and_on(&r.words);
         assert_eq!(r.gate.waits_for(), WAKE, "before it is asked, too");
         assert_eq!(r.shows(0.9, WAKE).await, NONE);
 
@@ -1528,6 +1612,65 @@ mod tests {
         let mut new = Rig::beside(r.words.clone(), None);
         new.screen().frame = false;
         assert_eq!(new.shows(1.0, None).await, NONE);
+    }
+
+    /// Nobody asks for a picture while the computer is locked in the dark, and the
+    /// display comes on again. The first picture after the "on" is a new one: a frame
+    /// whose number has moved goes to nobody, however long the screen stands still then.
+    /// One that came after the lock goes out as the screen is drawn. And what comes after
+    /// the "on" goes out where it is the only one, too: of a still, lit lock screen for
+    /// example.
+    ///
+    /// Red: no rest after the "on". (WGC's slot itself: `wgc_backend`'s own cell.)
+    #[tokio::test(start_paused = true)]
+    async fn the_first_picture_after_the_on_is_a_new_one() {
+        for lock in [UNLOCKED, LOCKED] {
+            let mut r = Rig::silent(lock).await;
+            r.holds(8);
+            off_locked_and_on(&r.words);
+            assert_eq!(r.shows(0.9, WAKE).await, NONE);
+            assert_eq!(r.shows(600.0, None).await, NONE, "{lock:?}");
+            r.holds(10);
+            assert_eq!(r.shows(600.0, None).await, [10], "the only one");
+
+            let mut r = Rig::silent(lock).await;
+            r.holds(8);
+            r.words.say(OFF);
+            r.words.lock_reads(LOCKED);
+            r.holds(9);
+            r.words.say(ON);
+            let (first, after) = r.next_picture().await;
+            assert_eq!(first, 9, "{lock:?}");
+            assert!(after >= Duration::from_millis(500), "{after:?}");
+            assert_eq!(r.shows(600.0, None).await, NONE);
+        }
+    }
+
+    /// The same while the capture is asked: the display goes off, the computer is
+    /// locked, and by the time the frame comes the display is on again, or the computer
+    /// unlocked. That frame goes to nobody, and the next one goes out.
+    ///
+    /// Red: the number not compared after the ask.
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_in_the_dark_that_is_over_as_the_ask_ends_counts() {
+        for lit in [true, false] {
+            let mut r = Rig::new(UNLOCKED, ON);
+            assert!(!r.shows(0.1, None).await.is_empty());
+            let words = r.words.clone();
+            r.screen().picture = 9;
+            r.screen().meanwhile = Some(Box::new(move || {
+                words.say(OFF);
+                words.lock_reads(LOCKED);
+                if lit {
+                    words.say(ON);
+                } else {
+                    words.lock_reads(UNLOCKED);
+                }
+            }));
+            assert!(r.gate.next_frame().await.expect("no error").is_none());
+            r.screen().picture = 10;
+            assert_eq!(r.next_picture().await.0, 10);
+        }
     }
 
     /// After a dark in which the computer was locked the capture is asked once the
@@ -1666,8 +1809,8 @@ mod tests {
 
     /// What goes out of a dark display is decided by one function, and a lock in
     /// the dark is counted once, whichever of the two words comes last.
-    #[test]
-    fn a_lock_in_the_dark_is_counted_once() {
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_in_the_dark_is_counted_once() {
         let words = Words::new();
         let reads = || (words.now().dark(), words.now().shuts);
         assert_eq!(reads(), (None, 0), "nothing was said");
@@ -1683,6 +1826,7 @@ mod tests {
             words.lock_reads(UNLOCKED);
         }
         words.say(ON);
+        pass(LOCK_READ_WITHIN.as_secs_f32()).await;
         words.lock_reads(LOCKED);
         assert_eq!(reads(), (None, 4), "on a lit display it is none");
         words.say(OFF);
@@ -1690,6 +1834,36 @@ mod tests {
         // A dimmed display shows its picture.
         words.say(2);
         assert_eq!(reads(), (None, 5));
+    }
+
+    /// The computer sleeps, or its lock is not read again before the display is on: the
+    /// first reading after the "on" says that it is locked. It was locked in the dark,
+    /// and that counts as if it had been read there. A lock that somebody sets later,
+    /// with the display on, is none, and neither is one of a display that never went off.
+    ///
+    /// Red: such a reading not counted, or each one counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_that_is_read_just_after_the_on_fell_into_the_dark() {
+        for (after, counts) in [(0.0, true), (1.1, true), (5.0, false)] {
+            let mut r = Rig::silent(UNLOCKED).await;
+            r.holds(8);
+            r.words.say(OFF);
+            pass(3600.0).await;
+            r.words.say(ON);
+            pass(after).await;
+            r.words.lock_reads(LOCKED);
+            if counts {
+                assert_eq!(r.shows(0.9, WAKE).await, NONE, "{after}");
+                r.holds(10);
+                assert_eq!(r.shows(1.0, None).await, [10], "{after}");
+            } else {
+                assert_eq!(r.shows(1.0, None).await, [8], "{after}");
+            }
+        }
+        let mut r = Rig::silent(UNLOCKED).await;
+        r.holds(8);
+        r.words.lock_reads(LOCKED);
+        assert_eq!(r.shows(1.0, None).await, [8]);
     }
 
     /// A capture stage whose gate is shut, or whose capture opens again, has its
@@ -2314,7 +2488,7 @@ mod tests {
     /// watch of the lock that counts itself stands for its task.
     struct Process {
         shared: &'static Mutex<Shared<Counted, Counted>>,
-        words: Words,
+        words: &'static Words,
         holds: Arc<Count>,
         watches: Arc<Count>,
     }
@@ -2325,7 +2499,7 @@ mod tests {
         fn with_a_capture() -> Self {
             let process = Self {
                 shared: Box::leak(Box::new(Shared::new())),
-                words: Words::new(),
+                words: Box::leak(Box::new(Words::new())),
                 holds: Arc::default(),
                 watches: Arc::default(),
             };
@@ -2340,13 +2514,13 @@ mod tests {
         fn opens(&self) -> Began {
             let mut shared = Shared::of(self.shared);
             let watch = |_| Counted::take(&self.watches).expect("one");
-            shared.begin(&self.words, watch).0
+            shared.begin(self.words, watch).0
         }
 
         /// `win::Opening`'s drop.
         fn ends(&self) {
             let runtime = tokio::runtime::Handle::current();
-            Shared::end(self.shared, Instant::now(), &runtime);
+            Shared::end(self.shared, self.words, Instant::now(), &runtime);
         }
 
         /// `win::watch_the_lock`, of the run that `began`.
@@ -2389,9 +2563,11 @@ mod tests {
             let reads = || (process.words.now().dark(), process.words.now().shuts);
             for _ in 0..3 {
                 if on_a_thread {
-                    let (shared, runtime) = (process.shared, tokio::runtime::Handle::current());
+                    let (shared, words) = (process.shared, process.words);
+                    let runtime = tokio::runtime::Handle::current();
                     let now = Instant::now(); // The paused clock is this thread's.
-                    let drops = std::thread::spawn(move || Shared::end(shared, now, &runtime));
+                    let ends = move || Shared::end(shared, words, now, &runtime);
+                    let drops = std::thread::spawn(ends);
                     drops.join().expect("no panic");
                 } else {
                     process.ends();
@@ -2414,6 +2590,26 @@ mod tests {
             process.holds_nothing();
             assert_eq!((process.holds.get().1, process.watches.get().1), (1, 1));
         }
+    }
+
+    /// The last session is over, and the computer was locked as the lock was read last.
+    /// The display goes off and on after that, and the number of locks in the dark stays:
+    /// a recording that runs alone goes on as if nobody had listened to the display.
+    ///
+    /// Red: the last reading kept after the run.
+    #[tokio::test(start_paused = true)]
+    async fn with_no_session_no_dark_counts() {
+        let process = Process::with_a_capture();
+        process.words.say(ON);
+        process.ends();
+        pass(15.1).await;
+        process.holds_nothing();
+        let before = process.words.now().shuts;
+        for said in [OFF, ON, OFF, ON] {
+            process.words.say(said);
+            pass(60.0).await;
+        }
+        assert_eq!(process.words.now().shuts, before);
     }
 
     /// Captures that end at 0 and at 10 s, each followed by a reopen: every end has
@@ -2715,7 +2911,7 @@ mod tests {
         let win = &here[win..here.find("\nmod tests {\n").expect("the cells")];
         for once in [
             "= shared.begin(&WORDS, |run| {",
-            "Shared::end(&SHARED, super::Instant::now(), &self.runtime);",
+            "Shared::end(&SHARED, &WORDS, super::Instant::now(), &self.runtime);",
             "runtime: tokio::runtime::Handle::current(),",
         ] {
             assert_eq!(win.matches(once).count(), 1, "{once}");

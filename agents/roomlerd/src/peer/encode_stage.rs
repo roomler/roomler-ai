@@ -42,6 +42,7 @@ use tracing::{info, warn};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::peer_connection::RTCPeerConnection;
 
+use crate::capture::display::Locks;
 use crate::capture::stage::Motion;
 use crate::encode::controller::{GraceEnded, Path, SessionController, SessionFacts, Stepped};
 use crate::encode::governor::{AppliedBitrate, RateGovernor};
@@ -356,7 +357,9 @@ impl ShellState {
         // #5632 — as the old pumps do at each real frame.
         if real {
             let waits = self.capturer.waits_for();
-            self.capture_wait.took(waits, Some(&*self.pipeline));
+            // The stage lets go of its own encoder.
+            self.capture_wait
+                .took(Locks::now(), waits, Some(&*self.pipeline));
         }
         hooks.on_captured(real, motion, damage_pm, self);
     }

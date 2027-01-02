@@ -173,6 +173,7 @@ pub(crate) fn is_live(session: ObjectId, channel: &Arc<Channel>) {
 mod tests {
     use super::*;
     use crate::capture::WaitFor::{self, DisplayOld, DisplayWake};
+    use crate::capture::display::Locks;
     use crate::media_share::{Pipeline, PipelineKey, tests as share, try_join};
     use crate::peer::CaptureWait;
     use std::sync::atomic::AtomicBool;
@@ -256,7 +257,9 @@ mod tests {
         let empty = |pump: &mut CaptureWait, waits: Option<WaitFor>| {
             pump.hold(waits, Some(&pipeline), &mut None, || ())
         };
-        let frame = |pump: &mut CaptureWait, waits| pump.took(waits, Some(&pipeline));
+        let frame = |pump: &mut CaptureWait, waits| {
+            pump.took(Locks::now(), waits, Some(&pipeline));
+        };
 
         // A pump that never waited says nothing.
         let mut pump = opens();
@@ -325,15 +328,15 @@ mod tests {
         let mut own = Page::listens().await;
         let pipeline = Pipeline::register(key, own.session);
         let mut pump = CaptureWait::of(own.session, &own.channel);
-        pump.took(Some(DisplayOld), Some(&pipeline));
+        pump.took(Locks::now(), Some(DisplayOld), Some(&pipeline));
         assert!(!pump.hold(Some(DisplayOld), Some(&pipeline), &mut None, || ()));
         assert_eq!(own.hears().await, ["may be old"]);
 
-        pump.took(Some(DisplayOld), Some(&pipeline));
+        pump.took(Locks::now(), Some(DisplayOld), Some(&pipeline));
         let mut late = Page::listens().await;
         let follows = late.joins(key);
         assert_eq!(late.hears().await, ["may be old"]);
-        pump.took(None, Some(&pipeline));
+        pump.took(Locks::now(), None, Some(&pipeline));
         assert_eq!(late.hears().await, ["live"]);
         let mut later = Page::listens().await;
         let follows_later = later.joins(key);
@@ -347,9 +350,9 @@ mod tests {
         });
         let why = || pipeline.kept_wait().map(|(why, _)| why);
         assert_eq!(why(), Some(DisplayWake));
-        pump.took(Some(DisplayOld), Some(&pipeline));
+        pump.took(Locks::now(), Some(DisplayOld), Some(&pipeline));
         assert_eq!(why(), Some(DisplayOld));
-        pump.took(None, Some(&pipeline));
+        pump.took(Locks::now(), None, Some(&pipeline));
         assert_eq!(why(), None);
         drop((follows, follows_later));
         for page in [own, late, later] {
@@ -448,7 +451,7 @@ mod tests {
             let mut page = Page::listens().await;
             let mut pump = CaptureWait::of(page.session, &page.channel);
             if frame_first {
-                pump.took(Some(DisplayOld), None);
+                pump.took(Locks::now(), Some(DisplayOld), None);
             }
             let from = Instant::now();
             for pass in 0..60 {
@@ -457,7 +460,7 @@ mod tests {
                     "pass {pass}"
                 );
                 if pass % 7 == 0 {
-                    pump.took(Some(DisplayOld), None);
+                    pump.took(Locks::now(), Some(DisplayOld), None);
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if pass == 5 {
@@ -480,18 +483,11 @@ mod tests {
         }
     }
 
-    /// The computer is locked while its display is off. The lock frame takes the place
-    /// of a pump's own last picture, which its keepalives and key frames are made of,
-    /// for its own viewer and for one that joins later. Once, and it stays as the
-    /// display comes on and the capture is silent. The size stays too. Under a word over the picture it is
-    /// left as it is.
-    ///
-    /// Red: `cover` or `lets_go` left out of `hold`, or asked of every wait.
-    #[tokio::test]
-    async fn a_lock_in_the_dark_covers_the_pumps_own_picture() {
+    /// A pump's own last picture, which has a colour.
+    fn picture() -> Arc<crate::capture::Frame> {
         use crate::capture::{Damage, Frame, FrameData, PixelFormat};
         let (width, height) = (320u32, 200u32);
-        let picture = Arc::new(Frame {
+        Arc::new(Frame {
             width,
             height,
             stride: width * 4,
@@ -501,7 +497,57 @@ mod tests {
             monitor: 0,
             damage: Damage::Unknown,
             source: None,
-        });
+        })
+    }
+
+    /// A pump is held up while the display goes off, the computer is locked and the
+    /// display comes on again; its capture waits for nothing as it comes back. Nothing is
+    /// there: the lock frame takes the place of its own picture, and its encoder is let go,
+    /// once. A frame is there: that one goes out, and the encoder is let go for it, as some
+    /// keep a picture back.
+    ///
+    /// Red: the number not asked in `cover`, or left as it was; `took` without its
+    /// answer, or with one for each frame.
+    #[tokio::test]
+    async fn a_pump_held_up_through_a_lock_in_the_dark_goes_on_with_a_new_picture() {
+        let words = crate::capture::display::words_are_mine();
+        let (picture, gone) = (picture(), std::cell::Cell::new(0));
+        let lets_go = || gone.set(gone.get() + 1);
+        let mut kept = Some(picture.clone());
+        let mut pump = CaptureWait::default();
+        assert!(!pump.took(Locks::now(), None, None));
+        assert!(!pump.hold(None, None, &mut kept, lets_go));
+        assert!(Arc::ptr_eq(kept.as_ref().expect("kept"), &picture));
+
+        words.off_locked_and_on();
+        for _ in 0..3 {
+            assert!(!pump.hold(None, None, &mut kept, lets_go));
+        }
+        let covered = kept.clone().expect("its size is asked");
+        assert!(covered.cpu().iter().all(|byte| *byte != 7), "none of it");
+        assert_eq!(gone.get(), 1);
+        assert!(!pump.took(Locks::now(), None, None), "a fresh one is there");
+
+        words.off_locked_and_on();
+        assert!(pump.took(Locks::now(), None, None));
+        assert!(!pump.took(Locks::now(), None, None));
+        kept = Some(picture.clone());
+        assert!(!pump.hold(None, None, &mut kept, lets_go));
+        assert!(Arc::ptr_eq(kept.as_ref().expect("kept"), &picture), "new");
+        assert_eq!(gone.get(), 1);
+    }
+
+    /// The computer is locked while its display is off. The lock frame takes the place
+    /// of a pump's own last picture, which its keepalives and key frames are made of,
+    /// for its own viewer and for one that joins later. Once, and it stays as the
+    /// display comes on and the capture is silent. The size stays too. Under a word over the picture it is
+    /// left as it is.
+    ///
+    /// Red: `cover` or `lets_go` left out of `hold`, or asked of every wait.
+    #[tokio::test]
+    async fn a_lock_in_the_dark_covers_the_pumps_own_picture() {
+        let picture = picture();
+        let (width, height) = (picture.width, picture.height);
         let mut kept = Some(picture.clone());
         let mut pump = CaptureWait::default();
         // How often the encoder was let go.
@@ -524,7 +570,7 @@ mod tests {
         }
         // Another picture, and another lock in the dark.
         kept = Some(picture.clone());
-        pump.took(None, None);
+        pump.took(Locks::now(), None, None);
         gone.set(0);
         pump.hold(Some(DisplayWake), None, &mut kept, || {
             gone.set(gone.get() + 1)
@@ -597,10 +643,11 @@ mod tests {
     }
 
     /// Each of the three pumps hands `hold` the picture that its keepalives are made
-    /// of, and lets go of its encoder under a lock in the dark. Proved on the pumps'
-    /// text, which no cell runs.
+    /// of, and lets go of its encoder under a lock in the dark. It reads the number of
+    /// such locks before it asks its capture, and lets go of the encoder at a frame too,
+    /// where `took` says so. Proved on the pumps' text, which no cell runs.
     ///
-    /// Red: either left out of one of them.
+    /// Red: any of them left out of one of the pumps, or the number read after the ask.
     #[test]
     fn each_pump_covers_its_picture_and_lets_go_of_its_encoder() {
         let squeezed = |text: &str| text.split_whitespace().collect::<String>();
@@ -616,6 +663,21 @@ mod tests {
         assert_eq!(product.matches(&squeezed(arm)).count(), 3, "each both");
         let hands = product.matches("&mutlast_good_frame,lets_go").count();
         assert_eq!(hands, 3, "each the picture of its keepalives");
+        let asks: Vec<&str> = product.split("letlocks=Locks::now();").skip(1).collect();
+        assert_eq!(asks.len(), 3, "each its number");
+        for (pump, share) in asks
+            .iter()
+            .zip(["None", "Some(&pipeline)", "Some(&pipeline)"])
+        {
+            let asked = pump.find("capturer.next_frame().await").expect("asked");
+            let took = squeezed(&format!(
+                "if capture_wait.took(locks, capturer.waits_for(), {share}) {{
+                    (encoder, encoder_dims) = (None, None);
+                }}"
+            ));
+            assert!(asked < pump.find(&took).expect("and its encoder"));
+        }
+        assert_eq!(product.matches("capturer.next_frame().await").count(), 3);
     }
 
     /// A notice that waits for the control channel does not come after the word
