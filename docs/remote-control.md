@@ -247,7 +247,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 "Overlay address" is **exact**: every v4 block in the process's footprint registry (`crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`. A daemon's own overlay records each org's `cidrs` there; a process that runs no overlay holds what one that does hands it: a supervised Mac's GUI worker its daemon's push, a two-row Mac's per-user half its root half's status (both below).
 
-**The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2374`). A later full netmap records a block the org has grown since (`runtime.rs:4459`). That holds for the first runtime, a secondary org's and a rebuilt one.
+**The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2399`). A later full netmap records a block the org has grown since (`runtime.rs:4501`). That holds for the first runtime, a secondary org's and a rebuilt one.
 
 **Each filter reads the footprint as it stands (#3359).** All four judge an address by the footprint at the moment they judge it (`overlay_footprint::is_overlay_addr_now`), unioned with the copy the session carried (`RcOverlay.v4_nets`, taken at `rc:request`): `RcOverlay::blocks` (`agents/roomlerd/src/rc_overlay.rs:426`) through `is_overlay_now` (`rc_overlay.rs:830`). A session requested during the daemon's start, before the first netmap, carries an empty copy and still filters by every block recorded after it. The footprint only grows, so a later read only filters more. `auto` decided "stays off the mesh" filters exactly as `off` does.
 
@@ -277,7 +277,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 | Server | Agent | Result |
 |---|---|---|
-| Older (no field) | New | Absent reads **off** (`crates/remote_control/src/signaling.rs:2635`, `serde(default)`) |
+| Older (no field) | New | Absent reads **off** (`crates/remote_control/src/signaling.rs:2640`, `serde(default)`) |
 | New | Older | The old agent ignores the field and keeps its old behaviour, except the loopback-TURN relay, which the Hub now withholds |
 | New, policy `auto` (FR-128) | Older than `rc-overlay-auto` | The Hub reads `auto` as `off` for it: no `rc_overlay_auto`, and no relay handed out |
 | Cross-pod | | The relay envelope carries `rc_overlay`; absent reads **off** |
@@ -375,8 +375,8 @@ flowchart TD
 | Input | Where it comes from |
 |---|---|
 | that the agent decides at all | the `rc-overlay-auto` verb in `AgentCaps.rpc` (`crates/remote_control/src/models.rs:1241`), advertised while the kill switch is on (`agents/roomlerd/src/encode/caps.rs:5022`). The Hub sends `auto` to no other agent |
-| that the policy is `auto` | `rc:request`'s `rc_overlay_auto`, sent with `rc_overlay: false`, so an agent older than the field reads off (`crates/remote_control/src/signaling.rs:2643`) |
-| the viewer's devices | `RcOverlayAutoWire.viewers` (`crates/remote_control/src/signaling.rs:3990`): the `overlay_ip` of every loopback relay the Hub hands the browser, at most `LOCAL_RELAYS_MAX`, since FR-121 P3b hands over one relay per agent on the viewer's computer. The Hub fills it from the relays in the overlay range (`rc_overlay_auto_wire`, `crates/modules/fleet/src/hub.rs:146`) |
+| that the policy is `auto` | `rc:request`'s `rc_overlay_auto`, sent with `rc_overlay: false`, so an agent older than the field reads off (`crates/remote_control/src/signaling.rs:2648`) |
+| the viewer's devices | `RcOverlayAutoWire.viewers` (`crates/remote_control/src/signaling.rs:3995`): the `overlay_ip` of every loopback relay the Hub hands the browser, at most `LOCAL_RELAYS_MAX`, since FR-121 P3b hands over one relay per agent on the viewer's computer. The Hub fills it from the relays in the overlay range (`rc_overlay_auto_wire`, `crates/modules/fleet/src/hub.rs:146`) |
 | the far TURN | `RcOverlayAutoWire.far_turn`: the last netcheck (`stun_udp`, since P2b alone) of the target and of the browser's best device, read by the server (below). The target folds its own netcheck in at the offer (D8, `own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). `None` = not measured, read as usable |
 | the carriers | `mesh_carriers_of` (`agents/roomlerd/src/rc_overlay.rs:556`), one LocalAPI `peers` call for every viewer device: `Direct` direct, `Relay`/`Tunnel` relayed, anything else unknown. The best of them decides |
 | the rule | `auto_allows` (`rc_overlay.rs:538`) |
@@ -4523,7 +4523,7 @@ A Linux host does not say it yet (§5.1d).
 **A question nothing on the device could show (#3962).** With no panel, no app and no notification
 for it, nobody at the device sees the question. The device says so as soon as it knows
 (`rc:consent.no_surface{session_id}`,
-[`signaling.rs:1220`](../crates/remote_control/src/signaling.rs#L1220)), and the waiting page
+[`signaling.rs:1225`](../crates/remote_control/src/signaling.rs#L1225)), and the waiting page
 adds a line to its wait: the request could not be shown there, and `roomlerd consent --list` still
 approves it. Before, the viewer read it only at the window's end, up to 5 minutes later.
 
@@ -5128,8 +5128,8 @@ profile sees it (`consent_cmd`, [`app.rs:2929`](../agents/roomlerd/src/app.rs#L2
 With the file channel off, no other folder stands in for the daemon's own. Until
 issue #3939 a folder below the system's temporary folder did, or that folder
 itself. The LocalAPI still lists every question and decides it
-([`consent_pending`](../agents/roomlerd/src/localapi_state.rs#L1474) reads the
-broker's books, `:1489`), so the tray, `roomlerd consent --list` and
+([`consent_pending`](../agents/roomlerd/src/localapi_state.rs#L1486) reads the
+broker's books, `:1501`), so the tray, `roomlerd consent --list` and
 `--approve` / `--deny` and a native panel all work, and a question nobody answers
 ends at its window, as before. A question then takes one answer: the first
 decides, and a second is refused. The broker keeps its configured mode either way,
@@ -5297,7 +5297,7 @@ org or a device that sets nothing.
 | | The org's switch (P2a) | The device's floor (P2b) |
 |---|---|---|
 | Stored in | `TenantSettings.rc_session` ([`tenant.rs:116`](../crates/db/src/models/tenant.rs#L116)) | `rc_clipboard`, `rc_files`, `rc_audio` in the device's `config.toml` |
-| Set through | `GET`/`PUT /api/tenant/{tid}/rc-session-policy` ([`session_policy.rs:85`](../crates/modules/remote/src/session_policy.rs#L85), [`:109`](../crates/modules/remote/src/session_policy.rs#L109)); `PUT` needs `MANAGE_TENANT`, is partial, and reads values strictly. The org settings card "Remote session features" | the LocalAPI, from **the person at the console only** ([`localapi/src/lib.rs:3931`](../crates/localapi/src/lib.rs#L3931), the `CONSOLE_PERSON_KEYS` entries since #2871); live, no restart |
+| Set through | `GET`/`PUT /api/tenant/{tid}/rc-session-policy` ([`session_policy.rs:85`](../crates/modules/remote/src/session_policy.rs#L85), [`:109`](../crates/modules/remote/src/session_policy.rs#L109)); `PUT` needs `MANAGE_TENANT`, is partial, and reads values strictly. The org settings card "Remote session features" | the LocalAPI, from **the person at the console only** ([`localapi/src/lib.rs:3939`](../crates/localapi/src/lib.rs#L3939), the `CONSOLE_PERSON_KEYS` entries since #2871); live, no restart |
 | Pushable by a server | — | **never**: absent from `DesiredConfig`, so a compromised server cannot switch back on what the owner switched off |
 | Reaches the session | in `rc:request.session_policy`, only when it restricts anything | advertised in `AgentCaps.session_policy` ([`models.rs:694`](../crates/remote_control/src/models.rs#L694)) and re-announced on the heartbeat when it changes |
 
@@ -6310,7 +6310,7 @@ sequenceDiagram
 | the agent's arm | counts the error, logs the first eight with their stage, path, codec and message (bounded, control characters dropped; the spellings matched by equality, `restart` among the stages since FR-148 P4b-6), and asks for one sample at once; past eight a flood is counted, never logged or sent early. The line reads `control: rc:decode-error — the viewer's decoder failed; stage=<stage>`, with `none` when the message names no stage (its `stage` field reads `other` there): the prefix is as it was, and until FR-148 P4b-6 the tail said the viewer falls back to `<video>`, which its restart in place (§11.11) made false | `"rc:decode-error"`, `peer.rs:12219`; `viewer_decode_error`, `peer.rs:11595`; `decode_error_message`, `:11623` |
 | the count | per session, saturating; `None` until the viewer counts, so absent means **not counted**; carried to a new peer when a re-offer replaces one, as the clipboard tallies are | `SessionCounters::note_decode_error` / `decode_errors` / `carry_decode_errors`, `agents/roomlerd/src/session_telemetry.rs:494` |
 | the early samples | the first `de` and each of the first eight errors send one `rc:session.stats` at once, by the carrier's road (§11.9): a session someone leaves right after a black screen still records its count, and a short clean one its zero | the FR-102 P9d channel, `peer.rs` `attach_control_handler` |
-| the wire | `decode_errors: Option<u32>` on `rc:session.stats`, absent unless counted; an older server ignores it | `crates/remote_control/src/signaling.rs:813` |
+| the wire | `decode_errors: Option<u32>` on `rc:session.stats`, absent unless counted; an older server ignores it | `crates/remote_control/src/signaling.rs:818` |
 | the row | `remote_sessions.stats.decode_errors`, `$set` only from a sample that counted: a sample without it never writes a zero over a stored count | `merge_live_stats`, `crates/services/src/dao/remote_session.rs:187` |
 
 ⚠️ **Absent is not counted, never zero.** An older viewer sends no `de` and no `rc:decode-error`;
@@ -6381,7 +6381,7 @@ with no grep of `agent_logs`.
 | the reading | taken at the pump's 2 s heartbeat: the encoder's name, the capturer's `backend()` (`wgc`, `scrap`, `system-context`, `portal`, `mutter`, `drm`), and the input form's path and reason. Only the FFmpeg DC pump has an input form to name | `media_pump_ffmpeg_dc`, `agents/roomlerd/src/peer.rs:10887` |
 | a failed read | a heartbeat whose `rate_stats` failed reads `InputForm`'s default, CPU with no reason. A real CPU form always names its reason, so this one is dropped and the reading before it stands | `SessionCounters::note_video`, `agents/roomlerd/src/session_telemetry.rs:243` |
 | the early sample | a new reading sends one `rc:session.stats` at once, by the carrier's road (§11.9), so the row has it within a heartbeat and follows a form that moves in the session's first seconds | same |
-| the wire | `video: Option<SessionVideo>` on `rc:session.stats`, absent until the pump's first heartbeat; an older server ignores it | `crates/remote_control/src/signaling.rs:820` |
+| the wire | `video: Option<SessionVideo>` on `rc:session.stats`, absent until the pump's first heartbeat; an older server ignores it | `crates/remote_control/src/signaling.rs:825` |
 | the check | the device is the only writer, so a reading with any field that is not a short lowercase name is dropped whole, and the row keeps its last | `SessionVideo::checked`, `crates/remote_control/src/models.rs:6882` |
 | the row | `remote_sessions.video`, beside `stats`, so `mark_ended`'s whole-`stats` write cannot reset it | `merge_live_stats`, `crates/services/src/dao/remote_session.rs:182` |
 
@@ -8544,7 +8544,7 @@ sequenceDiagram
 **On the wire** the end is `admin_terminated`, a reason every reader knows, with the
 additive `limit` `access_ended` on `rc:terminate` and in the `session_ended` audit row
 (`LIMIT_ACCESS_ENDED`, `crates/modules/fleet/src/hub/access.rs:53`). `limit` is a
-string on the wire (`crates/remote_control/src/signaling.rs:2868`): a device logs it
+string on the wire (`crates/remote_control/src/signaling.rs:2873`): a device logs it
 and passes it on in `rc:ended`, and the viewer names only the limits it knows, so it
 says the reason's own words and does not retry (`friendlyEndReason`,
 `ui/src/composables/useRemoteControl.ts:1050`; `isRetryableTerminateReason`, `:389`).
@@ -8576,7 +8576,7 @@ that nothing reads in production.
 `SSH_DEVICE` and on the device's SSH allow-list, and is decided again at the same
 changes and at each pod's re-check, by the network module's own pass. Its end is a
 server frame, `rc:ssh.revoke {grant_ids}` (`ServerMsg::SshRevoke`,
-`crates/remote_control/src/signaling.rs:3283`), sent only to a connection that
+`crates/remote_control/src/signaling.rs:3288`), sent only to a connection that
 advertises the verb `ssh-revoke` (`RpcCap::SshRevoke`,
 `crates/remote_control/src/models.rs:1352`); a device without it is sent nothing. The
 server matches the verb by equality: `ssh` is its prefix, and says only that the device
@@ -8590,13 +8590,13 @@ membership and roles included when a policy names them. The network module decid
 each flow its pod's gate admitted again through that gate, in the same runs as the SSH
 grants. Its end is a server frame, `rc:tunnel.tcp.end` or `rc:tunnel.udp.end
 {session_id, flow_id}` (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`,
-`crates/remote_control/src/signaling.rs:3837`, `:3846`), sent to the flow's exit, and
+`crates/remote_control/src/signaling.rs:3842`, `:3851`), sent to the flow's exit, and
 to its origin when the origin is a device, only on a connection that advertises the
 verb `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
 `crates/remote_control/src/models.rs:1360`), matched by equality; a device without it
 is sent nothing. The device ends that one flow, with `server_terminated`, and the
 session goes on. After `rc:tunnel.resumed`, an exit with the verb names the flows it
-carries in `rc:tunnel.flows` (`ClientMsg::TunnelFlows`, `signaling.rs:2097`), which the
+carries in `rc:tunnel.flows` (`ClientMsg::TunnelFlows`, `signaling.rs:2102`), which the
 server records for its next decision and admits nothing on. What ends, where, and
 within what time:
 [tunnels.md](tunnels.md#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163).
@@ -9015,7 +9015,7 @@ The remote-desktop peer sets it, and since [#5063](https://github.com/roomler/ro
 - every SCTP packet is whole 4-byte words (`crates/vendored/webrtc-sctp/src/packet.rs:172`), so none is the 1,231 B that a 1,300 B ChannelData datagram would carry;
 - the legacy control's ChannelData was 1,297 B, so the relay does not pad it.
 
-So they were Data indications of 1,188 B packets. On the agent's own relay leg a failed bind or refresh does the same until the next one succeeds: since #4971 the vendored TURN client tries again after 2 s, then after twice as long each time, up to 60 s ([tunnels.md](tunnels.md)); before, it never did, and that peer's datagrams rode Send indications for the rest of the allocation. The viewer's leg is the browser's own TURN client, which that does not touch, so the mid-session cause is still open (#5067). An IPv4 path under 1,257 B still leans on fragmentation, and the legacy CBC suite (`ROOMLERD_DTLS_LEGACY_SUITES=1`) adds 50 to 65 B, not 37. The general cure is path MTU discovery (PLPMTUD), later. Control chunks are not bounded by the size (a SACK's gap blocks), as before. The size also fits the product's own mesh (a 1,280 B TUN, `agents/roomlerd/src/overlay.rs:45`), where a full packet was fragmented before.
+So they were Data indications of 1,188 B packets. On the agent's own relay leg a failed bind or refresh does the same until the next one succeeds: since #4971 the vendored TURN client tries again after 2 s, then after twice as long each time, up to 60 s ([tunnels.md](tunnels.md)); before, it never did, and that peer's datagrams rode Send indications for the rest of the allocation. The viewer's leg is the browser's own TURN client, which that does not touch, so the mid-session cause is still open (#5067). An IPv4 path under 1,257 B still leans on fragmentation, and the legacy CBC suite (`ROOMLERD_DTLS_LEGACY_SUITES=1`) adds 50 to 65 B, not 37. The general cure is path MTU discovery (PLPMTUD), later. Control chunks are not bounded by the size (a SACK's gap blocks), as before. The size also fits the product's own mesh (a 1,280 B TUN, `agents/roomlerd/src/overlay.rs:43`), where a full packet was fragmented before.
 
 **The cells.**
 
@@ -11344,7 +11344,7 @@ So a freeze looks the same on every OS, and a host sleep looks like a
 freeze on Windows only. The wall-vs-monotonic checks (the control WS's
 `RESUME_SKEW_MIN`, `agents/roomlerd/src/signaling.rs:671`, the `/derp`
 WS's, the overlay's `resumed_from_suspend`,
-`crates/tunnel-core/src/overlay/runtime.rs:608`) catch a Linux or macOS
+`crates/tunnel-core/src/overlay/runtime.rs:614`) catch a Linux or macOS
 sleep. They never catch a freeze or a Windows sleep, because there both
 clocks moved. What each watchdog does with the gap:
 
@@ -11442,7 +11442,7 @@ otherwise keep (§11.16). The reconnect is the same either way.
 | control WS, a failed heartbeat send (`agents/roomlerd/src/signaling.rs:3598`) or read (`:4318`) | the larger of two: the keepalive's overdue time, which is the time since its last tick (`skew_mono`) less its 25 s period, and the remembered pause, the lateness of a tick that already ran at the thaw, kept for about 25 s, until a tick comes on time (`RememberedPause`, `:164`, set at `:2959`). Both are read before the send, or on a read error before the closes (`session_ended`, `:126`) | 2 × 25 s, and never under 30 s (`WS_PAUSE_MIN`, `:104`) | the reconnect's `why=heartbeat send: …: this agent did not run for ~N s before it (frozen or suspended)`, or `why=ws read: …` |
 | the reconnect after any of them (`signaling.rs:2055`) | the session's reason, `AgentDidNotRun` (`:88`), which a suspend's A5 cycle carries too | | `signaling: the session ended while this agent did not run; reconnecting`, not `signaling connect failed` |
 | `/derp` RX deadline (`agents/roomlerd/src/derp.rs:496`) | the keepalive's due instant (`:482`) | 2 × 25 s | `… but this agent did not run for ~N s of it (frozen or suspended): the silence is its own, not the relay's; reconnecting` |
-| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:749`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3515`, `tick_late_ms`) and read once a sweep (`establish.rs:781`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
+| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:749`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3562`, `tick_late_ms`) and read once a sweep (`establish.rs:781`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
 | relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:849`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
 
 - ⚠️ The slack is what "about as long" means: how quiet the carrier gets
@@ -11530,7 +11530,7 @@ ruled out by the rule above. The lock behind that borrow is what held it.
   finished, so every field's guard was still held when the next field
   borrowed: ten nested read locks on one lock.
 - The view's one writer is the overlay runtime's `publish_view`
-  (`send_replace`, `crates/tunnel-core/src/overlay/runtime.rs:2122`), on
+  (`send_replace`, `crates/tunnel-core/src/overlay/runtime.rs:2144`), on
   every 5 s sweep and on carrier events. A publish that landed between
   two of `status()`'s borrows left nothing able to move:
 
@@ -11758,9 +11758,9 @@ front stayed taken 0.8 s past the new daemon's one bind attempt, and the
 org had no front until the next restart. Two things now prevent it:
 - mio 1.2.1 creates sockets with `WSA_FLAG_NO_HANDLE_INHERIT`. That is
   locked by `overlay::socket_inherit_tests`
-  (`agents/roomlerd/src/overlay.rs:1504-1559`), which a child process
+  (`agents/roomlerd/src/overlay.rs:1487-1542`), which a child process
   spawned in the test cannot get past.
-- The front waits out a busy port (`agents/roomlerd/src/overlay.rs:970-1029`).
+- The front waits out a busy port (`agents/roomlerd/src/overlay.rs:968-1027`).
 
 **Never leave the service stopped (#2711, Windows perMachine).** The
 watcher is the only actor that outlives the install, so its last act

@@ -6188,6 +6188,7 @@ mod tests {
                 overlay_mode: "off".to_string(),
                 token_expires_at: None,
                 credentials: None,
+                join_refusal: None,
             })
             .collect();
         s

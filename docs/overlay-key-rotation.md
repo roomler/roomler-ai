@@ -145,7 +145,7 @@ a security action and each refusal has a different fix:
 | 5 | queue the same report for the *next* session, then send `rc:agent.key_rotated { rotated, old_pub, new_pub, key_epoch }` on this one; a P3-3 loop notes what it sent, for step 1a; then the arm gives the pump 300 ms | `rotated` | `agents/roomlerd/src/signaling.rs:4948-4977`, `:7950` |
 | 6 | close every peer, tunnel peer and QUIC peer this org loop carries (the `Goodbye` teardown), end the control socket with a close frame and read to the server's answer (#4780, [below](#how-a-rotations-end-reads-on-the-pod-4780)), return `ConnectError::KeyRotated { secret, epoch }` | — | `agents/roomlerd/src/signaling.rs:7954-7969`, `:10385-10391`, `:2290` |
 | 7 | the loop adopts the key + epoch into its one config snapshot and re-enters `connect_once` **immediately** — one device re-joining, not a fleet event, so no stagger | — | `agents/roomlerd/src/signaling.rs:1919-1946` |
-| 8 | `overlay::maybe_start` sees the fingerprint change (it includes the public key), rebuilds the runtime; the join carries the new key and epoch | — | `agents/roomlerd/src/overlay.rs:415` |
+| 8 | `overlay::maybe_start` sees the fingerprint change (it includes the public key), rebuilds the runtime; the join carries the new key and epoch | — | `agents/roomlerd/src/overlay.rs:413` |
 
 ⚠️ **Persist before anything else.** A key that is not written down would be lost at
 the next restart and the device would come back as the identity it just retired —
@@ -177,7 +177,7 @@ read process-wide, with the remote-control sessions raised to what the loop's se
 the GUI worker serves those sessions, and root's registry holds none of them. P3-2's re-key reads the same count
 (`agents/roomlerd/src/credential_rotation.rs:1131`, `:1157`). There is no budget. The wait changes nothing on the
 mesh: with the overlay off, the entry runs no overlay runtime and makes no join
-(`agents/roomlerd/src/overlay.rs:226`). With the overlay on, on the primary, on every other daemon and with
+(`agents/roomlerd/src/overlay.rs:224`). With the overlay on, on the primary, on every other daemon and with
 `ROOMLERD_CREDENTIAL_ROTATION=0`, the order runs at once, as above. The gate is P3-2's `carries_rekey`,
 `cfg!(target_os = "macos") && euid_is_root() && !supervised` (`agents/roomlerd/src/app.rs:5362`), the one-row
 sweep's, and the switch is P3-2's, read once (`:5361`, `:5374-5376`).
@@ -381,7 +381,7 @@ under `enforce`, failing closed like the uniqueness check above it.
 reason is `Unknown` — the fallback shipped in the same commit as `supports_join_refusal`
 (#1081) — so they log the refusal at ERROR with its detail, record it for
 `roomler status`, and neither retry nor tear down
-(`agents/roomlerd/src/overlay.rs:1121`). An agent before 0.4.41 never advertised
+(`agents/roomlerd/src/overlay.rs:1111`). An agent before 0.4.41 never advertised
 `supports_join_refusal`, is sent no frame, and waits on a netmap that does not come; the
 server's log and audit carry the reason.
 
@@ -492,7 +492,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | piece | where |
 |---|---|
 | capability verb `key-rotate` (equality match, `ALL` entry, wire string locked) | `crates/remote_control/src/models.rs:1085`, `:1342`, `:1377`, test `:9470`; advertised by any build with an overlay surface, `agents/roomlerd/src/encode/caps.rs:5084-5088` |
-| wire: `rc:agent.key_rotate` (order), `rc:agent.key_rotated` (report) | `crates/remote_control/src/signaling.rs:2978`, `:1074`; owner `network` (`:2100`, `modular-monolith.md`) |
+| wire: `rc:agent.key_rotate` (order), `rc:agent.key_rotated` (report) | `crates/remote_control/src/signaling.rs:2983`, `:1079`; owner `network` (`:2105`, `modular-monolith.md`) |
 | models: request · outcome · report · identity · audit event · `order_is_satisfied` · `should_redeliver` | `models.rs:3741`, `:3775`, `:3800`, `:3831`, `:6359`, `:11884`, `:11899` |
 | route, `decide()`, the 409 bodies, the audit call site | `crates/modules/network/src/routes/overlay_key.rs` |
 | reconcile-on-connect | `crates/modules/fleet/src/socket.rs:518-534`, `:599-620` |
@@ -509,7 +509,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | kill switch · epoch | `crates/agent-core/src/config.rs:1119-1124`, `:1962-1967`, `:2092-2094`; `config_surface.rs:1299-1306` |
 | UI: action, dialog, chip, store | `ui/src/components/admin/AgentsSection.vue:197`, `:1465-1492`, `:2336-2405`; `ui/src/stores/agents.ts:1407-1421` |
 | P2 models: ledger entry · reason · the switch · `trigger` · `order_in_flight` · their tests | `crates/remote_control/src/models.rs:3859`, `:3877`, `:4609`, `:3842`, `:11919`, `:12201`; the node and network fields `:7884`, `:8131` |
-| P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:504`, `:519`, test `:7732` |
+| P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:504`, `:519`, test `:7737` |
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:430-469`, `:514-547`, `:686`, `:707`, `:756` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:618`, `:676` |
 | P2 DERP | `crates/modules/network/src/derp.rs:505`, `:688-724` |

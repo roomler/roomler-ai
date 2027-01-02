@@ -524,7 +524,9 @@ pub enum OverlayJoinRefusal {
     /// Every host ordinal in the tenant's block is leased. Retrying cannot
     /// help; the block needs to grow or devices need releasing.
     AddressSpaceExhausted,
-    /// The tenant's network row or CIDR could not be resolved.
+    /// The tenant's network row or CIDR could not be resolved. Retryable, and seldom:
+    /// servers up to 0.4.273 send it for a plain fault of the database as well, and a
+    /// device cannot tell that from a row that somebody has to repair (#5582).
     NetworkUnavailable,
     /// A transient persistence failure. Retryable.
     StoreUnavailable,
@@ -560,12 +562,15 @@ impl<'de> Deserialize<'de> for OverlayJoinRefusal {
 impl OverlayJoinRefusal {
     /// Is another join attempt worth making?
     ///
-    /// Only the transient arm. Exhaustion in particular must NOT retry: the
+    /// Only the arms a database that is back can end. Exhaustion in particular must NOT retry: the
     /// daemon would hammer a server that is already telling an operator it is
     /// out of addresses, and the reconnect loop would bury the one log line
     /// that explains the outage.
     pub fn is_retryable(self) -> bool {
-        matches!(self, OverlayJoinRefusal::StoreUnavailable)
+        matches!(
+            self,
+            OverlayJoinRefusal::StoreUnavailable | OverlayJoinRefusal::NetworkUnavailable
+        )
     }
 }
 
@@ -7852,6 +7857,22 @@ mod tests {
             }
             other => panic!("expected OverlayJoinRefused, got {other:?}"),
         }
+    }
+
+    /// #5582 — the reasons that a database which is back can end, on a server up to 0.4.273
+    /// too, are worth another join, and no other is.
+    #[test]
+    fn a_reason_that_passes_with_the_fault_is_retryable() {
+        use OverlayJoinRefusal::*;
+        let all = [
+            AddressSpaceExhausted,
+            NetworkUnavailable,
+            StoreUnavailable,
+            KeyRetired,
+            Unknown,
+        ];
+        let again = all.map(OverlayJoinRefusal::is_retryable);
+        assert_eq!(again, [false, true, true, false, false]);
     }
 
     /// FR-40 P2 — `key_retired` round-trips under its own wire string and is

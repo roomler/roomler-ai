@@ -772,7 +772,7 @@ restart` under exec's own gates.
 writes the file that the daemon holding the control socket loaded at its start
 (`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5483`, in the `run_cmd`
 that registered that file's fallbacks at `:4667`). `roomler config set` writes the
-same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1784`), so the
+same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1796`), so the
 next start reads either the same way:
 
 - that daemon's own sessions and tunnels read the value as `ICE_HOST_IPV6`'s
@@ -1026,25 +1026,25 @@ which the daemon still refuses on the same terms as a local request.
    install does not have). Design A (the operator, 2026-10-25) admits two: the
    listing, and `ConfigSet` of exactly the keys that are the console person's
    own call — the table `localapi::CONSOLE_PERSON_KEYS`
-   (`crates/localapi/src/lib.rs:3820`): where incoming files land, whether a
+   (`crates/localapi/src/lib.rs:3828`): where incoming files land, whether a
    controller may record, keep busy, privacy mode, lock on end, display match,
    the browser check, what a session may use, external access. Where
    recordings are saved stays root's on a root-mode install, pending a check
    of the folder each time a recording starts. **Gate 4 is not among them.**
    `exec_enabled`, `ssh_enabled` and `remote_config_enabled` are served
    read-only there (`ConfigEntry::read_only = "root_only"`, `person_view`,
-   `:4162`), and a `ConfigSet` of them is refused by name with the
-   administrator's command (`not_on_the_person_socket_for_key`, `:4206`): on a
+   `:4170`), and a `ConfigSet` of them is refused by name with the
+   administrator's command (`not_on_the_person_socket_for_key`, `:4214`): on a
    root-mode install gate 4 stays `sudo roomler config set exec_enabled true`,
    on both OSes. The pane shows the root daemon's value of the switch, marked,
    instead of another daemon's — on a two-half Mac the machine-side rows come
    from the root half and the session rows from the worker
    (`config_surface::Owner`, `crates/agent-core/src/config_surface.rs:212`;
-   `merge_two_halves`, `agents/roomler-desktop/src/commands.rs:1020`; the table
+   `merge_two_halves`, `agents/roomler-desktop/src/commands.rs:1034`; the table
    in [desktop-companion.md](desktop-companion.md) §5) — and a daemon older
    than design A, which still refuses the listing, gets the administrator's
    path in place of rows (`root_daemon_only`,
-   `agents/roomler-desktop/src/commands.rs:1441`). Whether the person at the
+   `agents/roomler-desktop/src/commands.rs:1455`). Whether the person at the
    seat may switch gate 4 on a root-mode install — Windows' pipe lets every
    interactive user — is the policy call still open on #2871.
 

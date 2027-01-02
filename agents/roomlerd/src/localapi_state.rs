@@ -1102,7 +1102,21 @@ impl LocalApiState for DaemonState {
         let warm_relay = view.warm_relay.clone();
         let direct_socks = view.direct_socks.clone();
         let derp_inbound_drops = view.derp_inbound_drops;
+        let join_refusal = view.join_refusal.clone();
         drop(view);
+        // #5582 — and of each other enrollment's view, each lock over before the next. A
+        // runtime that has ended asks for nothing any more, and its view stays as it was.
+        let mut org_refusals: Vec<(String, tunnel_core::localapi::JoinRefusalStatus)> = Vec::new();
+        if let Some(views) = &self.org_views {
+            let views = views.lock().unwrap_or_else(|e| e.into_inner());
+            org_refusals.extend(views.iter().filter_map(|(tenant, view)| {
+                let refusal = view.borrow().join_refusal.clone()?;
+                Some((tenant.clone(), refusal))
+            }));
+        }
+        org_refusals.retain(|(tenant, _)| (self.runtime_alive)(tenant));
+        let primary = self.tenant_id.as_deref().unwrap_or("");
+        let join_refusal = join_refusal.filter(|_| (self.runtime_alive)(primary));
         // #3781 — a Windows tray too old to connect to this daemon, read fresh:
         // the service host may have just refreshed it. #3814: before the
         // literal, so no field's lock is held across its file and registry reads.
@@ -1205,18 +1219,9 @@ impl LocalApiState for DaemonState {
             lan_captures: None,
             #[cfg(not(feature = "overlay-l3"))]
             lan_capture_probe: None,
-            // FR-47 — the last join the server refused, if any. Read from the
-            // process-wide slot rather than the overlay view: a refusal means
-            // the runtime never came up, so there is no view to carry it.
-            //
-            // Feature-gated like `lan_captures` above, because `crate::overlay`
-            // itself is: a signalling-only build has no overlay module and can
-            // never be refused a join it does not attempt, so `None` there is
-            // the truth rather than a stub.
-            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-            join_refusal: crate::overlay::last_join_refusal(),
-            #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
-            join_refusal: None,
+            // FR-47, #5582 — the join the server has not taken, if any: the
+            // primary's, and each other enrollment's in its own row.
+            join_refusal: join_refusal.clone(),
             // #3473 — the mesh waits for the daemon before this one.
             mesh_wait: self.mesh_wait(&tunnel_core::leaving::gate()),
             // C4 stage 1 — the warm TURN/UDP allocation's state.
@@ -1268,6 +1273,13 @@ impl LocalApiState for DaemonState {
                                         &o.token.get(),
                                     ),
                                     credentials: o.credentials.word(&o.label, &rekey),
+                                    join_refusal: if o.primary {
+                                        join_refusal.clone()
+                                    } else {
+                                        let of =
+                                            |(tenant, _): &&(String, _)| *tenant == o.tenant_id;
+                                        org_refusals.iter().find(of).map(|(_, r)| r.clone())
+                                    },
                                 })
                                 .collect()
                         })
@@ -3432,6 +3444,7 @@ pub(crate) mod tests {
             derp_inbound_drops: None,
             srflx: None,
             warm_relay: None,
+            join_refusal: None,
             direct_socks: Vec::new(),
         }
     }
@@ -5636,6 +5649,67 @@ pub(crate) mod tests {
             control_lost_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(lost_at_ms)),
             credentials: Default::default(),
         }
+    }
+
+    /// #5582 — a join that the server has not taken is said for the enrollment it was of,
+    /// with the time of the next one, and for no other. It goes with the view: the runtime
+    /// takes it out at its next netmap. One whose runtime has ended asks no more.
+    #[tokio::test]
+    async fn a_join_that_is_not_taken_is_said_for_its_own_org() {
+        let up = Arc::new(AtomicBool::new(true));
+        let refused = |reason: &str| tunnel_core::localapi::JoinRefusalStatus {
+            reason: reason.into(),
+            detail: "the words of the server".into(),
+            at_unix: 1,
+            retryable: true,
+            next_try_unix: Some(2),
+        };
+        let with = |reason: &str| OverlayView {
+            join_refusal: Some(refused(reason)),
+            ..Default::default()
+        };
+        let rows = || {
+            vec![
+                org_row("primary", "t0", true, &up, 0),
+                org_row("contoso", "t1", false, &up, 0),
+                org_row("fabrikam", "t2", false, &up, 0),
+                org_row("over", "t3", false, &up, 0),
+            ]
+        };
+        let (first, _) = watch::channel(with("store_unavailable"));
+        let (taken, _) = watch::channel(OverlayView::default());
+        let (over, _) = watch::channel(with("no_answer"));
+        let views = [("t1", &first), ("t2", &taken), ("t3", &over)];
+        let views = views.map(|(tenant, tx)| (tenant.to_string(), tx.clone()));
+        let st = |primary: OverlayView| {
+            probed_state("refused", &up, primary, Arc::new(|t: &str| t != "t3"))
+                .with_orgs(Arc::new(Mutex::new(rows())))
+                .with_org_views(Arc::new(Mutex::new(views.to_vec())))
+                .status()
+        };
+        let said = |st: &NodeStatus| -> Vec<Option<String>> {
+            let of = |r: &Option<tunnel_core::localapi::JoinRefusalStatus>| {
+                r.as_ref().map(|r| r.reason.clone())
+            };
+            let orgs = st.orgs.iter().map(|o| of(&o.join_refusal));
+            std::iter::once(of(&st.join_refusal)).chain(orgs).collect()
+        };
+        let store = Some("store_unavailable".to_string());
+        // The node's own, the primary's row, and the three others.
+        assert_eq!(
+            said(&st(OverlayView::default())),
+            [None, None, store.clone(), None, None]
+        );
+        let all = st(with("no_answer"));
+        let none = Some("no_answer".to_string());
+        assert_eq!(said(&all), [none.clone(), none, store.clone(), None, None]);
+        assert_eq!(all.orgs[1].join_refusal, Some(refused("store_unavailable")));
+        // The netmap of one organisation clears its own, and no other's.
+        first.send_modify(|v| v.join_refusal = None);
+        assert_eq!(
+            said(&st(with("store_unavailable")))[..3],
+            [store.clone(), store, None]
+        );
     }
 
     /// A view holding one peer, told apart by `node`.

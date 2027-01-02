@@ -488,6 +488,7 @@ mod tests {
             dns: None,
             srflx: None,
             warm_relay: None,
+            join_refusal: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
         };
@@ -527,6 +528,7 @@ mod tests {
             dns: None,
             srflx: None,
             warm_relay: None,
+            join_refusal: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
         };
@@ -566,6 +568,7 @@ mod tests {
             dns: None,
             srflx: None,
             warm_relay: None,
+            join_refusal: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
         };
@@ -609,6 +612,7 @@ mod tests {
             dns: None,
             srflx: None,
             warm_relay: None,
+            join_refusal: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
         };

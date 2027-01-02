@@ -417,12 +417,10 @@
       return 'The Roomler service did not come back. Settings → Service log says why.';
     }
     const st = dv.status || {};
+    // #5582: in the app's words, which also say when Roomler asks again.
+    if (dv.join_trouble) return dv.join_trouble;
     // #3473: it has not asked for one yet.
     if (dv.mesh_wait) return 'The private network is ' + dv.mesh_wait;
-    if (st.join_refusal && (st.join_refusal.detail || st.join_refusal.reason)) {
-      return 'The server did not add this computer to the network: ' +
-        (st.join_refusal.detail || st.join_refusal.reason);
-    }
     if (!st.connected) {
       return 'The service is not connected to the Roomler server yet, so it has no address to join with.';
     }

@@ -247,12 +247,12 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 
 | Rule | Where | Why |
 |---|---|---|
-| The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:3251` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
+| The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:3279` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
 | A retry waits 30 s · 2ⁿ, at most 30 min, minus up to 20 % jitter, and runs only while the offer is withdrawn | `nat_retry_delay` `nat.rs:527` | A host that keeps failing costs one setup per half hour, and a fleet does not retry in step |
 | (Windows) What an earlier router left is still to be undone: the host is not asked, nothing is offered, and the reason says so. As soon as that is done the retry is due, with no backoff. A setup that such an undo comes between says the same (`SetupStep::EarlierRouter`), and `ROOMLERD_ROUTE_OFFER_UNPROBED=1` does not override it | `Unproven::EarlierRouter`, `nat::way_is_clear`, `OfferTracker::way_cleared` | A late removal would take the new WinNAT instance out: [below](#a-start-undoes-an-earlier-router-beside-itself-5310) |
 | (Windows) A probe whose program another program has open was not asked. Nothing is offered then, and the reason says that the device checks again. The first join does not wait for it: the probe is asked again right after the first netmap, and then ever less often until it answers. Its yes runs the setup, and the re-join carries the routes; its no withholds them, as at the start | `Unproven::NotAsked`, `try_again`, `OfferTracker::on_retry` in `nat.rs`, `start::Again` | A question that was not put says nothing about the host |
 | A re-join goes out only when the routes, the failing step or the IPv6 statement change; a new reason text alone never sends one | `OfferTracker::on_setup` `nat.rs:701` | A command's stderr can differ from run to run, and every join rehydrates the node's row |
-| Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:5076`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
+| Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:5125`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
 | `ROOMLERD_ROUTE_OFFER_UNPROBED=1` keeps the offer whatever the setup did: no withdrawal, no retry, the partial setup kept | `OfferTracker::new` | The probe's own kill switch now covers the setup too |
 
 ### The exit states whether it serves IPv6
@@ -266,11 +266,11 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 | A macOS exit | `true` only when an unscoped v6 default exists, the IPv6 forwarding sysctl took, the loaded anchor carries an `inet6` translation, and IPv4 came up | `served_v6` `pf.rs:167` |
 | Any node with `ROOMLERD_EXIT_V6_STATEMENT=0` | absent | |
 
-The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1770`),
+The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1775`),
 is stored on the node's row as sent (`crates/remote_control/src/models.rs:8034`;
 the rehydrate `$unset`s it for a join that states nothing,
 `crates/services/src/dao/overlay_node.rs:440`), and reaches every client in its
-netmap peer (`crates/remote_control/src/signaling.rs:4302`, `to_netmap_peer`
+netmap peer (`crates/remote_control/src/signaling.rs:4307`, `to_netmap_peer`
 `crates/modules/network/src/overlay.rs:2978`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 
@@ -288,7 +288,7 @@ The exit's "no" wins over a missing pin: it is the stable reason, the one an
 operator can act on. A statement that changes under a live client is followed
 at the next reconcile, both ways. The reason reaches `roomler status` through
 `ExitNodeStatus.v6_withheld_reason` (`crates/localapi/src/lib.rs:104`), worded
-by `exit_node_state` (`agents/roomler-cli/src/localclient.rs:3244`); a netstack
+by `exit_node_state` (`agents/roomler-cli/src/localclient.rs:3249`); a netstack
 client states none, since it carries no global IPv6 at all.
 
 ### Deploy order

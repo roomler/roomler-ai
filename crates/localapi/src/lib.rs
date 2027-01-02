@@ -320,10 +320,10 @@ pub struct NodeStatus {
     /// `probe OFF`. `None` from a daemon that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_capture_probe: Option<bool>,
-    /// FR-47 — the last overlay join the server REFUSED, if any. `None` means
-    /// no refusal has been seen this daemon lifetime (or the daemon predates
-    /// the field). See [`JoinRefusalStatus`] for why it is not cleared once a
-    /// later join succeeds.
+    /// FR-47, #5582 — why the server has not taken this node's last overlay join, and
+    /// when the next one goes out. `None`: it took it, or it has not been asked long
+    /// enough to say, or the daemon predates the field. The primary enrollment's;
+    /// another one's is in its [`OrgStatus::join_refusal`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_refusal: Option<JoinRefusalStatus>,
     /// #3473 — what the mesh waits for before it starts. `None` = it does not wait, or
@@ -959,6 +959,10 @@ pub struct OrgStatus {
     /// before the loop's first look. Never read as `current`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<Credentials>,
+    /// #5582 — as [`NodeStatus::join_refusal`], for this enrollment. Absent from an older
+    /// daemon too, which said the newest one of all its enrollments there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_refusal: Option<JoinRefusalStatus>,
 }
 
 /// FR-155 P3 — where one enrollment's credentials stand against the re-key
@@ -3453,6 +3457,10 @@ pub struct OverlayView {
     /// overlay runtime on every view publish when `overlay_warm_relay` is
     /// on. The daemon copies it verbatim into [`NodeStatus::warm_relay`].
     pub warm_relay: Option<WarmRelayStatus>,
+    /// #5582 — a join that the server has not taken, filled by the overlay runtime,
+    /// before the first netmap too, and gone with the next one. The daemon copies it
+    /// verbatim into [`NodeStatus::join_refusal`].
+    pub join_refusal: Option<JoinRefusalStatus>,
     /// PR-B1 — per-bound-direct-socket receive liveness, filled by the overlay
     /// runtime on every view publish (plane stats when the shared carrier
     /// plane is on, per-device demux stats otherwise). The daemon copies it
@@ -7567,7 +7575,7 @@ fn unexpected_response(resp: Response) -> std::io::Error {
     }
 }
 
-/// FR-47 — the last time the server REFUSED this node's overlay join, as
+/// FR-47 — the server has REFUSED this node's overlay join, or has not answered it, as
 /// [`NodeStatus::join_refusal`] reports it.
 ///
 /// The failure this exists for: before the refusal frame, a node that could
@@ -7576,28 +7584,73 @@ fn unexpected_response(resp: Response) -> std::io::Error {
 /// much as on the dashboard. The daemon log carries the reason now; this puts
 /// it where an operator actually looks first.
 ///
-/// ⚠️ Reported even after a LATER join succeeds, with its timestamp, rather
-/// than being cleared: "we were refused twenty minutes ago and are fine now"
-/// is a different and more useful fact than silence, and it is the only trace
-/// left once the log has rotated. `connected` already says whether the node is
-/// up right now, so this cannot be mistaken for the current state.
+/// It is there until the next netmap of the same enrollment (#5582). Before, it stayed for
+/// the daemon's life as the last trace of a refusal that nobody asked again after: the
+/// device was out until somebody acted, so the line was nearly always true. Now the device
+/// asks again by itself, and a line that stayed would name a fault that is over. The
+/// daemon's log keeps it.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct JoinRefusalStatus {
     /// The enumerated reason, as the wire spelled it
     /// (`address_space_exhausted`, `network_unavailable`, `store_unavailable`,
-    /// or `unknown` from a newer server).
+    /// `key_retired`, or `unknown` from a newer server), or
+    /// [`NO_ANSWER`](Self::NO_ANSWER), which no server sends.
     #[serde(default)]
     pub reason: String,
     /// The server's human-readable detail.
     #[serde(default)]
     pub detail: String,
-    /// Unix seconds when the refusal arrived.
+    /// Unix seconds when the refusal arrived, or when the join that has no answer went out.
     #[serde(default)]
     pub at_unix: i64,
     /// Whether another attempt could plausibly succeed. A full block does not
     /// empty on retry; a transient store fault might.
     #[serde(default)]
     pub retryable: bool,
+    /// #5582 — unix seconds at which the join goes out again, if none is taken before.
+    /// `None`: it does not go out by itself, or the connection to the server is gone, or
+    /// the daemon predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_try_unix: Option<i64>,
+}
+
+impl JoinRefusalStatus {
+    /// The [`reason`](Self::reason) of a join that the server has not answered at all.
+    pub const NO_ANSWER: &'static str = "no_answer";
+
+    /// Whether the server said no, or said nothing.
+    pub fn unanswered(&self) -> bool {
+        self.reason == Self::NO_ANSWER
+    }
+
+    /// What comes next, in the words of `roomler status` and of the app.
+    pub fn outlook(&self, now_unix: i64) -> String {
+        match self.next_try_unix {
+            _ if !self.retryable => "retrying will not help; an operator has to act".to_string(),
+            None => "transient — a retry may succeed".to_string(),
+            Some(at) if at > now_unix => {
+                format!("Roomler asks again in {} s", at - now_unix)
+            }
+            Some(_) => "Roomler asks again now".to_string(),
+        }
+    }
+
+    /// The whole of it as the app says it to the person at this computer.
+    pub fn line(&self, now_unix: i64) -> String {
+        let outlook = self.outlook(now_unix);
+        if self.unanswered() {
+            return format!(
+                "The server has not answered this computer's request to join the network \
+                 ({outlook})."
+            );
+        }
+        let why = if self.detail.is_empty() {
+            &self.reason
+        } else {
+            &self.detail
+        };
+        format!("The server did not add this computer to the network: {why} ({outlook}).")
+    }
 }
 
 /// #3473 — the mesh waits for the Roomler process before this one, which Windows has not
@@ -9629,6 +9682,7 @@ mod tests {
             overlay_mode: String::new(),
             token_expires_at: None,
             credentials: None,
+            join_refusal: None,
         };
         assert_eq!(
             serde_json::to_string(&row).unwrap(),
@@ -9674,6 +9728,7 @@ mod tests {
             overlay_mode: "off".into(),
             token_expires_at: None,
             credentials: None,
+            join_refusal: None,
         };
         let text = serde_json::to_string(&row).unwrap();
         assert!(!text.contains("credentials"), "never written: {text}");
@@ -9795,6 +9850,82 @@ mod tests {
         assert!(line(&[1], 300).ends_with(advice));
         assert!(line(&[1], 7199).starts_with("waiting for 119 min: "));
         assert!(line(&[1], 7200).starts_with("waiting for 2 h: "));
+    }
+
+    /// #5582 — the time of the next join is additive both ways: an older daemon sends none,
+    /// and one that has nothing to say of a join sends nothing at all, in a row of an
+    /// organisation either.
+    #[test]
+    fn the_next_join_is_additive_both_ways() {
+        let old = r#"{"node_id":"n","name":"h","version":"v","mode":"service","connected":true,
+            "join_refusal":{"reason":"store_unavailable","detail":"d","at_unix":5,"retryable":true}}"#;
+        let st: NodeStatus = serde_json::from_str(old).unwrap();
+        let refused = st.join_refusal.clone().unwrap();
+        assert_eq!(refused.next_try_unix, None);
+        let text = serde_json::to_string(&st).unwrap();
+        assert!(!text.contains("next_try_unix"), "{text}");
+        let next = JoinRefusalStatus {
+            next_try_unix: Some(17),
+            ..refused
+        };
+        let with = NodeStatus {
+            join_refusal: Some(next.clone()),
+            ..st
+        };
+        let text = serde_json::to_string(&with).unwrap();
+        assert!(text.contains(r#""next_try_unix":17"#), "{text}");
+        assert_eq!(serde_json::from_str::<NodeStatus>(&text).unwrap(), with);
+
+        let row = r#"{"label":"contoso","server_url":"https://contoso.invalid","primary":false,"enabled":true,"connected":true}"#;
+        let row: OrgStatus = serde_json::from_str(row).unwrap();
+        assert_eq!(row.join_refusal, None);
+        assert!(!serde_json::to_string(&row).unwrap().contains("join"));
+        let with = OrgStatus {
+            join_refusal: Some(next),
+            ..row
+        };
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<OrgStatus>(&text).unwrap(), with);
+    }
+
+    /// #5582 — the words a person reads, the same in `roomler status` and in the app.
+    #[test]
+    fn a_join_that_is_not_taken_says_what_comes_next() {
+        let said = |reason: &str, detail: &str, retryable, next_try_unix| JoinRefusalStatus {
+            reason: reason.into(),
+            detail: detail.into(),
+            at_unix: 100,
+            retryable,
+            next_try_unix,
+        };
+        let refused = |next| said("store_unavailable", "the store is away", true, next);
+        assert_eq!(
+            refused(Some(112)).outlook(100),
+            "Roomler asks again in 12 s"
+        );
+        assert_eq!(refused(Some(112)).outlook(112), "Roomler asks again now");
+        // An older daemon, or one whose connection is gone.
+        assert_eq!(
+            refused(None).outlook(100),
+            "transient — a retry may succeed"
+        );
+        let full = said("address_space_exhausted", "", false, None);
+        assert_eq!(
+            full.line(100),
+            "The server did not add this computer to the network: address_space_exhausted \
+             (retrying will not help; an operator has to act)."
+        );
+        assert_eq!(
+            refused(Some(112)).line(100),
+            "The server did not add this computer to the network: the store is away \
+             (Roomler asks again in 12 s)."
+        );
+        let silent = said(JoinRefusalStatus::NO_ANSWER, "no answer", true, Some(170));
+        assert_eq!(
+            silent.line(100),
+            "The server has not answered this computer's request to join the network \
+             (Roomler asks again in 70 s)."
+        );
     }
 
     /// #3781 — `companion_too_old` is additive both ways: absent from an older

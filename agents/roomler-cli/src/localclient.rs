@@ -2749,6 +2749,27 @@ fn mesh_line(s: &NodeStatus) -> Option<String> {
     Some(format!("  mesh        {}", wait.line()))
 }
 
+/// FR-47, #5582 — a join that the server has not taken: what it said, when, and what comes
+/// next. The second line has the server's own words.
+fn join_lines(r: &tunnel_core::localapi::JoinRefusalStatus, now_unix: i64) -> Vec<String> {
+    let ago = now_unix.saturating_sub(r.at_unix).max(0);
+    let when = if ago < 90 {
+        format!("{ago}s ago")
+    } else if ago < 5400 {
+        format!("{}m ago", ago / 60)
+    } else {
+        format!("{}h ago", ago / 3600)
+    };
+    let outlook = r.outlook(now_unix);
+    let first = if r.unanswered() {
+        format!("NO ANSWER {when} ({outlook})")
+    } else {
+        format!("REFUSED {when} — {} ({outlook})", r.reason)
+    };
+    let detail = (!r.detail.is_empty()).then(|| r.detail.clone());
+    std::iter::once(first).chain(detail).collect()
+}
+
 fn print_status(s: &NodeStatus, half: SystemHalf) {
     let mode = mode_label(s.mode, s.privileged);
     println!("{} {}", up_glyph(s.connected), s.name);
@@ -2902,34 +2923,18 @@ fn print_status(s: &NodeStatus, half: SystemHalf) {
             );
         }
     }
-    // FR-47 — the server refused this node's overlay join. Printed even when
-    // the node is connected NOW: "we were refused, and here is why" is the
-    // only trace left once the daemon log has rotated, and `connected` above
-    // already reports the current state so this cannot be read as it.
-    //
-    // Absent field = a daemon predating it, and then nothing is printed —
-    // silence must never be mistaken for "never refused" on an old build.
+    // FR-47, #5582 — the server has not taken this node's overlay join. Absent = it has,
+    // or the daemon predates the field: silence must never be read as "never refused" on
+    // an old build.
     if let Some(r) = &s.join_refusal {
-        let ago = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64 - r.at_unix)
-            .unwrap_or(0)
-            .max(0);
-        let when = if ago < 90 {
-            format!("{ago}s ago")
-        } else if ago < 5400 {
-            format!("{}m ago", ago / 60)
-        } else {
-            format!("{}h ago", ago / 3600)
-        };
-        let hint = if r.retryable {
-            "transient — a retry may succeed"
-        } else {
-            "retrying will not help; an operator has to act"
-        };
-        println!("  join        REFUSED {when} — {} ({hint})", r.reason);
-        if !r.detail.is_empty() {
-            println!("              {}", r.detail);
+        let lines = join_lines(r, unix_now());
+        for (i, line) in lines.iter().enumerate() {
+            let head = if i == 0 {
+                "  join        "
+            } else {
+                "              "
+            };
+            println!("{head}{line}");
         }
     }
     // NAT-traversal — the srflx line exists because an empty srflx tier is the
@@ -3716,6 +3721,12 @@ fn print_orgs(
         if let Some(state) = o.credentials {
             println!("                   credentials {}", credentials_word(state));
         }
+        // #5582 — the primary's has its own lines above.
+        if let Some(r) = o.join_refusal.as_ref().filter(|_| !o.primary) {
+            for line in join_lines(r, unix_now()) {
+                println!("                   {line}");
+            }
+        }
     }
     // The line that closes the gap this FR is about: enabled + connected +
     // no mesh looks exactly like healthy, and the operator has to be told.
@@ -4455,7 +4466,49 @@ mod tests {
             overlay_mode: overlay_mode.into(),
             token_expires_at: None,
             credentials: None,
+            join_refusal: None,
         }
+    }
+
+    /// #5582 — a join that the server has not taken, as `roomler status` says it: what it
+    /// said and when, and when the device asks again.
+    #[test]
+    fn a_join_that_is_not_taken_says_when_it_goes_out_again() {
+        use tunnel_core::localapi::JoinRefusalStatus;
+        let refused = |reason: &str, detail: &str, retryable, next| JoinRefusalStatus {
+            reason: reason.into(),
+            detail: detail.into(),
+            at_unix: 1000,
+            retryable,
+            next_try_unix: next,
+        };
+        let store = refused("store_unavailable", "the store is away", true, Some(1029));
+        assert_eq!(
+            join_lines(&store, 1017),
+            [
+                "REFUSED 17s ago — store_unavailable (Roomler asks again in 12 s)",
+                "the store is away"
+            ]
+        );
+        let none = refused(JoinRefusalStatus::NO_ANSWER, "", true, Some(1090));
+        assert_eq!(
+            join_lines(&none, 1000),
+            ["NO ANSWER 0s ago (Roomler asks again in 90 s)"]
+        );
+        // Nobody asks again, and an older daemon's words are as they were.
+        let full = refused("address_space_exhausted", "", false, None);
+        assert_eq!(
+            join_lines(&full, 1000 + 7200),
+            [
+                "REFUSED 2h ago — address_space_exhausted (retrying will not help; an operator \
+              has to act)"
+            ]
+        );
+        let older = refused("store_unavailable", "", true, None);
+        assert_eq!(
+            join_lines(&older, 1000 + 120),
+            ["REFUSED 2m ago — store_unavailable (transient — a retry may succeed)"]
+        );
     }
 
     /// FR-155 P3-2 — `roomler status` says each enrollment's `credentials` in

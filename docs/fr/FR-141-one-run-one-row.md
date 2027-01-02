@@ -236,7 +236,7 @@ person's half on it and says why.
   says it is one row gets no install and no pairing at all, not a package-only road (which waits for a field need).
   The wizard runs as the person and cannot read root's config, so it asks the root daemon itself over the person
   socket root serves the console user (`/var/run/roomler-person/<uid>.sock`), which admits `status`
-  (`crates/localapi/src/lib.rs:4033-4035`) and passes it through whole (`:4162-4184`). The read is bounded to 3 s and
+  (`crates/localapi/src/lib.rs:4041-4043`) and passes it through whole (`:4170-4192`). The read is bounded to 3 s and
   believed only from a socket root serves; unknown is never one row. The stop is one decision
   (`agents/roomler-setup/src/reinstall_guard.rs`, `stop`) asked on the Welcome page, at pairing start and in the
   install's preflight. It sits behind `wizard_reinstall_guard`, default on, NOT behind P2's switch: the terminal makes
@@ -254,9 +254,9 @@ person's half on it and says why.
     writes it, a finished revert removes it (`:4639-4651`), and with no copy the revert says only "nothing to revert"
     (`:4739-4744`). `/etc/roomler` is 0755, so the person's wizard can `stat` it. `roomlerd uninstall --as-service`
     is not named: it keeps the config. The words are `stop_text`'s (`agents/roomler-setup/src/reinstall_guard.rs`).
-  - **A wizard started as root asks as well.** Root has no person socket (`crates/localapi/src/lib.rs:6202-6206`), so
-    it asks the system socket (`:5209-5211`), the root daemon's own, through the same root-only connect
-    (`:6500-6503`): `status` alone, under the same 3 s bound, believed only through `one_row_from`. A person's road is
+  - **A wizard started as root asks as well.** Root has no person socket (`crates/localapi/src/lib.rs:6210-6214`), so
+    it asks the system socket (`:5217-5219`), the root daemon's own, through the same root-only connect
+    (`:6508-6511`): `status` alone, under the same 3 s bound, believed only through `one_row_from`. A person's road is
     unchanged, and a person with no person socket asks nothing, never the system socket (`socket_to_ask`). The only
     root road on a Mac is a person starting the wizard as root: it never elevates itself there
     (`crates/roomler-setup-core/src/elevation.rs:231-235`), its command line has no headless mode

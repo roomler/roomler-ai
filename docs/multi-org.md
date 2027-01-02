@@ -378,42 +378,37 @@ sequenceDiagram
     N-->>S: Validation, every ordinal up to 1022 is leased
     Note over S: ERROR overlay.join refused, alert = overlay_join_refused
     S-->>D: rc:overlay.join_refused { address_space_exhausted, detail }
-    Note over D: ERROR, kept in a process-global slot, no TUN and no netmap
+    Note over D: ERROR, no TUN and no netmap, and this reason is not asked again
     C->>D: LocalAPI status
     D-->>C: join_refusal { reason, detail, at_unix, retryable = false }
     Note over C: join REFUSED 17s ago, address_space_exhausted
 ```
 
-| `reason` | the server sends it when | `roomler status` says |
+| `reason` | the server sends it when | the device |
 |---|---|---|
-| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`lease.rs:137-139`](../crates/modules/network/src/overlay/lease.rs#L137-L139)) | retrying will not help; an operator has to act |
-| `network_unavailable` | the tenant's network row is there and does not decode, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
-| `store_unavailable` | the database failed at one of the join's steps, or six writes of a fresh node were refused because others had its address or its name (#5580). The words name the step; what the database said is in the server's log only | transient — a retry may succeed |
-| `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
-
-Only `store_unavailable` is retryable ([`signaling.rs:532`](../crates/remote_control/src/signaling.rs#L532)).
-An unknown reason takes the conservative arm. The device does not retry on its own in
-either case: its signalling loop reconnects on its own ladder, and a retry at the
-refusal would race it. So a refused device joins again with its next control connection.
+| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`lease.rs:137-139`](../crates/modules/network/src/overlay/lease.rs#L137-L139)) | does not ask again; an operator has to act |
+| `network_unavailable` | the tenant's network row is there and does not decode, or an allocated ordinal falls outside the network's address space | asks again, and seldom: up to 0.4.273 a plain fault of the database is this reason too |
+| `store_unavailable` | the database failed at one of the join's steps, or six writes of a fresh node were refused because others had its address or its name (#5580). The words name the step; what the database said is in the server's log only | asks again |
+| `key_retired` | the organisation refuses retired keys, and this is one ([overlay-key-rotation.md](overlay-key-rotation.md#retired-keys)) | does not ask again; it is ordered to rotate |
+| `unknown` | a reason this build does not know, from a newer server | does not ask again; an operator has to act |
 
 Three ends send nothing, and are a WARN line in the server's log: a removed device (its
 goodbye says why), an archived org, and a WireGuard key that another live node has, which
 no reason above names.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3621-3627`](../crates/remote_control/src/signaling.rs#L3621-L3627)) goes only to a
+  ([`signaling.rs:3753-3759`](../crates/remote_control/src/signaling.rs#L3753-L3759)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1735`](../crates/remote_control/src/signaling.rs#L1735)). An older node keeps the
+  ([`signaling.rs:1740`](../crates/remote_control/src/signaling.rs#L1740)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
   ([`overlay.rs:316-333`](../crates/modules/network/src/overlay.rs#L316-L333)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
   frame, so it needed no forward-compatible pre-roll.
-- **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and
-  keeps the refusal in a process-global slot
-  ([`overlay.rs:1121-1131`](../agents/roomlerd/src/overlay.rs#L1121-L1131)). No overlay runtime
-  exists to hold it, because the runtime is exactly what never came up.
+- **The device.** The daemon hands it to the organisation's overlay runtime, which waits for
+  a netmap or runs a mesh already. The runtime logs `overlay: the server REFUSED our join`
+  at ERROR and asks again (below).
 - **`roomler status`** prints it
-  ([`localclient.rs:2724-2753`](../agents/roomler-cli/src/localclient.rs#L2724-L2753)):
+  ([`localclient.rs:2754-2771`](../agents/roomler-cli/src/localclient.rs#L2754-L2771)):
 
   ```
     overlay ip  —
@@ -423,15 +418,94 @@ no reason above names.
   ```
 
   `server connected` with no overlay address is the shape that used to read as offline.
-  The line stays for the daemon's lifetime, even after a later join succeeds: "refused
-  twenty minutes ago" is the only trace left once the log rotates, and `server` already
-  says what is true now. A daemon that predates the field sends no `join_refusal`
-  ([`lib.rs:319`](../crates/localapi/src/lib.rs#L319)), and then nothing is printed, never a
+  The line goes with the next netmap of the same organisation, and the daemon's log keeps
+  it. Before #5582 it stayed for the daemon's lifetime: nobody asked again, so it was nearly
+  always still true. A daemon that predates the field sends no `join_refusal`
+  ([`lib.rs:328`](../crates/localapi/src/lib.rs#L328)), and then nothing is printed, never a
   false "clear". `roomler status --json` carries it as
-  `join_refusal { reason, detail, at_unix, retryable }`.
+  `join_refusal { reason, detail, at_unix, retryable, next_try_unix }`, for the primary
+  organisation at the top and for each other one in its row of `orgs`.
 
 Field-verified 2026-10-30 on a throwaway stack: FR-47 AC3, reads in
 [`fr/FR-47-overlay-multi-block-ipam.md`](fr/FR-47-overlay-multi-block-ipam.md) §8.
+
+#### A join that brought no netmap goes out again (#5582)
+
+A server can be unable to take a join for a moment, above all when its database is away. The
+control connection is well all the while, so nobody dials it anew, and a device that asked
+once stayed out of the network for hours or days: online, with remote desktop, without an
+address. And most of these joins end in **silence**, not in a refusal. Up to 0.4.273 the
+server answers nothing when it cannot read the device's row, check its key, find or write
+its node, or list its peers. Nor does any server say anything to a device that was removed,
+in an archived organisation, or with a key that another live device holds.
+
+So the runtime asks again, on the same connection
+([`join_again.rs`](../crates/tunnel-core/src/overlay/runtime/join_again.rs)):
+
+```mermaid
+stateDiagram-v2
+    [*] --> Out: a join is sent
+    Out --> In: a full netmap
+    Out --> Refused: store_unavailable or network_unavailable
+    Out --> Silent: nothing comes
+    Out --> Over: another reason
+    Refused --> Out: the wait is over
+    Silent --> Out: at once
+    In --> Out: a new connection, or another LAN address
+    Over --> Out: a new connection
+```
+
+| After | The join goes out again in |
+|---|---|
+| `store_unavailable` | 5 to 15 s, then 10 to 30, 20 to 60, then 60 to 120 s each time |
+| no answer | 60 to 90 s from the join, then 90 to 180, then 150 to 300 s each time |
+| `network_unavailable` | 150 to 300 s each time |
+
+- **Each wait is a random point of its range.** 500 devices whose joins were refused in the
+  same second come back at no more than about 75 joins in any one second, where their first
+  joins were 500. That is computed, not measured.
+- **The runtime does it, and not the signalling loop.** The runtime sends every join. The
+  refusal, the netmap and a new connection (`OverlayEvent::Reattach`) reach it through one
+  channel in their order, so a retry cannot race a new connection. A new connection starts
+  the count anew, and where there is none the send fails and nothing more is asked for.
+- **One join is open at a time.** The server takes a device's frames one after the other,
+  and a join holds them up for as long as the database driver waits, 30 s. A silent join is
+  given 60 s for that reason.
+- **A join that is taken twice changes nothing.** The second one finds the device's live
+  node and writes it again: the same address, no second lease, no tombstone, and no entry in
+  the ledger of retired keys, since the key is the same. It wipes the public and the relayed
+  addresses on the row, as every re-join on a new connection does. So a device that is in
+  the mesh already sends them again right behind the join (`rejoin_plan`), and its peers see
+  it with its LAN addresses alone in between. A pair that runs keeps its carrier.
+- **A silence can be for good**, and the device goes on asking: a server says nothing more to
+  an organisation that was archived. That costs the server one join and its reads every 150
+  to 300 s for each such device. The log has the first three lines of each reason, then one
+  an hour with the count (`times`), and the others at DEBUG, until a netmap comes.
+- **An answer that comes late can make one more join go out than it takes.** The device had
+  counted that join as not answered and sent another one, and the two cannot be told apart.
+  It does no harm, as the next join finds what the last one did.
+- **A device of the mesh asks again too.** When its join on a new connection is not taken its
+  peers have it as gone, while its own pairs run on.
+- **A silence is said after 15 s**, counted from the join and only while its connection
+  stands. The next join goes out no earlier for it, and nothing is logged then. An answer
+  that comes later takes the line away, or puts a refusal in its place. The timer is there
+  only while a join is out, so it wakes no device that has its netmap.
+- **A longer outage ends by itself.** While the server waits for its database it answers no
+  keepalive either, so a device ends its connection after about 95 s, and its next one
+  brings a join. What this section is about are the outages shorter than that.
+- **The switch.** `ROOMLERD_OVERLAY_JOIN_AGAIN=0`, read when the runtime starts: no join goes
+  out again by itself, as before. The refusal is still shown, and there is no line about a
+  join without an answer.
+
+`roomler status` says when the next join goes out, and the desktop app says it in the same
+words where the address would be:
+
+```
+  overlay ip  —
+  server      connected
+  join        NO ANSWER 17s ago (Roomler asks again in 58 s)
+              the server has not answered this device's request to join the network
+```
 
 #### Growth, and the allocator's two races (FR-47 P5c · FR-68)
 
@@ -546,7 +620,7 @@ its free pool → cycle every agent's WS.
 > compensation stack around it, once its evidence counters (`mux_nat_rewrites`,
 > `restores`, `skip_as_source_flips`) had read zero fleet-wide for 7 days. Every
 > org now gets its own adapter ([Per-org TUN adapters](#per-org-tun-adapters-the-only-path-since-w7c),
-> `agents/roomlerd/src/overlay.rs:337`). This section records how the mux
+> `agents/roomlerd/src/overlay.rs:335`). This section records how the mux
 > worked, for the history it explains.
 
 One `roomler` adapter, N per-org runtimes. Each org's `OverlayRuntime` gets a
@@ -653,7 +727,7 @@ re-binds ONCE, and every org re-establishes on `Ready`.
 ### Per-org TUN adapters (the only path since W7c)
 
 The second half of multi-org v2: with `overlay_multi_org` on, each org gets its
-**own adapter** (`per_org_systun_factory`, `agents/roomlerd/src/overlay.rs:337`).
+**own adapter** (`per_org_systun_factory`, `agents/roomlerd/src/overlay.rs:335`).
 It shipped behind `overlay_tun_per_org`, default ON since rc.339; W7c deleted
 the switch along with the shared adapter it chose between, so neither the key
 nor `ROOMLERD_OVERLAY_TUN_PER_ORG` is read any more:
@@ -1277,7 +1351,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
 | An org removes the device and adds it again while the daemon runs | Its loop ended with the removal, and the join starts it again. Where that join is what turns `overlay_multi_org` on, no loop starts, neither control connection nor mesh, until the daemon restarts; the web app's notice names the restart. Before, it stayed offline there until the daemon restarted | #5343 |
 | Pod roll | Every org's WS reconnects independently and re-lands on the current LB hash; rc/tunnel/media/derp rehome per the S6 cluster layer | P1 + S6 |
 | Half-open WS (middlebox ACKs pings after the upstream leg dies) | Per-connection receive-liveness deadline (rc.293): no inbound frames for 80–90 s ⇒ reconnect | pre-existing, per-org since P1 |
-| A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:970-1029`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
+| A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:968-1027`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
 | Redis down | Presence sweeper aborts rather than mass-emitting from a partial view; per-pod fan-out degrades to pod-local; the UI's slow poll is the belt | P4 |
 | Agent crash mid-renumber | Node rows are written before the network row, so the worst case is nodes already on new addresses with the network still describing the old range — re-running the renumber is idempotent from there | P2b |
 | Renumber loses the block-allocation race | The old block is already quarantined and the network keeps its old CIDR — safe, and the retry allocates above | P2b |
@@ -1333,7 +1407,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   module with it; each organization now gets its own adapter. The CI step
   that ran it ran no test from then until `tun_kernel_tests` came back with
   one about the overlay TUN's descriptor
-  (`agents/roomlerd/src/overlay.rs:1568`, root +
+  (`agents/roomlerd/src/overlay.rs:1551`, root +
   `ROOMLER_TUN_KERNEL_TEST=1`, a named skip everywhere else). The step,
   "Overlay TUN against real kernel networking", now fails unless the test
   ran.
@@ -1384,7 +1458,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   when it has its own port and key (`crates/agent-core/src/config.rs:2246-2248`),
   and `derived_netstack` sends it to its stack rather than to the per-org TUN
   that the device-wide `overlay_multi_org` would pick
-  (`agents/roomlerd/src/overlay.rs:330`). A port that is unset is **picked**:
+  (`agents/roomlerd/src/overlay.rs:328`). A port that is unset is **picked**:
   - at `enroll --overlay`, `org overlay <org> netstack` and a pushed join;
   - at daemon start, for an entry from before the fix.
 

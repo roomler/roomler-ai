@@ -671,6 +671,9 @@ pub struct DeviceView {
     /// #3473 — what the mesh waits for, in `roomler status`'s words
     /// (`MeshWaitStatus::line`). `None` when it does not wait.
     pub mesh_wait: Option<String>,
+    /// #5582 — why this computer is not in the network and when it asks again
+    /// (`JoinRefusalStatus::line`). `None` once the server has taken it.
+    pub join_trouble: Option<String>,
 }
 
 impl DeviceView {
@@ -682,8 +685,18 @@ impl DeviceView {
             peers: Vec::new(),
             dns_health: None,
             mesh_wait: None,
+            join_trouble: None,
         }
     }
+}
+
+/// #5582 — the line for a join that the server has not taken, read at this moment.
+fn join_trouble_line(status: &NodeStatus) -> Option<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    status.join_refusal.as_ref().map(|r| r.line(now))
 }
 
 /// #1363 — the DNS section's line for `status`, read at this moment.
@@ -747,6 +760,7 @@ async fn device_view(connected: std::io::Result<localapi::Client>) -> DeviceView
         reason: None,
         dns_health: dns_health_line(&status),
         mesh_wait: status.mesh_wait.as_ref().map(|w| w.line()),
+        join_trouble: join_trouble_line(&status),
         status: Some(status),
         peers,
     }
@@ -7043,12 +7057,96 @@ mod tests {
         let js = include_str!("front/overview.js");
         assert!(js.contains("paintDns(st.dns, dv.dns_health);"), "{js}");
         // #3473 — as it does for what the mesh waits for, in place of the address.
-        assert!(js.contains("dv.mesh_wait || '(no overlay IP)'"), "{js}");
+        let waits = with_no_address(Some("waiting for 34 s"), None);
+        assert_eq!(in_place_of_the_address(&waits), "waiting for 34 s");
         let welcome = include_str!("front/welcome.js");
         assert!(welcome.contains("'The private network is ' + dv.mesh_wait"));
         for own in ["resolver DOWN", "OS steer failed", "steered but bypassed"] {
             assert!(!js.contains(own), "{own}");
         }
+    }
+
+    /// A device with no address, and what the app knows of the reason.
+    fn with_no_address(mesh_wait: Option<&str>, join_trouble: Option<&str>) -> DeviceView {
+        DeviceView {
+            available: true,
+            mesh_wait: mesh_wait.map(str::to_string),
+            join_trouble: join_trouble.map(str::to_string),
+            ..DeviceView::unavailable("")
+        }
+    }
+
+    /// What the page shows in place of the address. Nothing runs the page here: its whole
+    /// expression is looked for, and read as the page reads it, the first part that is set.
+    fn in_place_of_the_address(view: &DeviceView) -> String {
+        const WHOLE: &str = "dv.join_trouble || dv.mesh_wait || '(no overlay IP)'";
+        let js = include_str!("front/overview.js");
+        assert!(js.contains(&format!(": {WHOLE};")), "{js}");
+        let dv = serde_json::to_value(view).unwrap();
+        let said = |part: &str| match part.strip_prefix("dv.") {
+            Some(field) => dv[field].as_str().map(str::to_string),
+            None => Some(part.trim_matches('\'').to_string()),
+        };
+        WHOLE.split(" || ").find_map(said).unwrap()
+    }
+
+    /// #3473, #5582 — both at once. A process before this one that never goes ends the
+    /// mesh's wait after five minutes and is still there, and only then the join goes out.
+    /// So the join is what stands in the way now, and it is said first. The other text's
+    /// advice, to restart Windows, does not help it.
+    #[test]
+    fn a_join_that_is_not_taken_is_said_ahead_of_what_the_mesh_waits_for() {
+        let status: NodeStatus = serde_json::from_str(
+            r#"{"node_id":"n","name":"n","version":"v","mode":"service","connected":true,
+                "mesh_wait":{"pids":[4711],"secs":420},
+                "join_refusal":{"reason":"store_unavailable","detail":"the store is away",
+                                "at_unix":5,"retryable":true}}"#,
+        )
+        .unwrap();
+        let wait = status.mesh_wait.as_ref().map(|w| w.line()).unwrap();
+        assert!(wait.contains("restart Windows"), "{wait}");
+        let join = join_trouble_line(&status).unwrap();
+        assert!(join.contains("the store is away"), "{join}");
+        let both = with_no_address(Some(&wait), Some(&join));
+        assert_eq!(in_place_of_the_address(&both), join);
+        let neither = with_no_address(None, None);
+        assert_eq!(in_place_of_the_address(&neither), "(no overlay IP)");
+        // The end of the first steps has them in the same order.
+        let welcome = include_str!("front/welcome.js");
+        let at = |line: &str| welcome.find(line).expect("a line of its own");
+        assert!(
+            at("if (dv.join_trouble) return dv.join_trouble;")
+                < at("if (dv.mesh_wait) return 'The private network is ' + dv.mesh_wait;")
+        );
+    }
+
+    /// #5582 — a join that the server has not taken is said in place of the address, and at
+    /// the end of the first steps, with the time of the next one, in the app's own words.
+    #[test]
+    fn a_join_that_is_not_taken_is_said_where_the_address_would_be() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let status: NodeStatus = serde_json::from_str(&format!(
+            r#"{{"node_id":"n","name":"n","version":"v","mode":"service","connected":true,
+                "join_refusal":{{"reason":"no_answer","detail":"","at_unix":{now},
+                                 "retryable":true,"next_try_unix":{}}}}}"#,
+            now + 600
+        ))
+        .unwrap();
+        let line = join_trouble_line(&status).expect("a line");
+        assert!(
+            line.starts_with("The server has not answered this computer's request")
+                && line.contains("Roomler asks again in "),
+            "{line}"
+        );
+        assert_eq!(join_trouble_line(&daemon_status("n", None)), None);
+        let not_taken = with_no_address(None, Some(&line));
+        assert_eq!(in_place_of_the_address(&not_taken), line);
+        let welcome = include_str!("front/welcome.js");
+        assert!(welcome.contains("if (dv.join_trouble) return dv.join_trouble;"));
+        assert!(!welcome.contains("st.join_refusal"), "words of its own");
     }
 
     /// What the service says it does not install now, on a device that runs 0.4.254.
