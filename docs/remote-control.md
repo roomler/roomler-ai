@@ -1173,7 +1173,8 @@ and runs behind a `DisplayGate`:
   older page knows neither `shown` nor `rc:media-live`, and its notice ends with the next
   frame. So the page goes out before the daemon.
 - **A capture that fails in the dark** at every ask is opened again at the pump's own
-  pace, 10 s at the slowest, with one warning each time.
+  pace, 10 s at the slowest, with one warning each time. Windows' "on" ends that wait
+  (`ReopenBackoff::rest`), and the pace begins anew at 0.5 s.
 - **Kill switch:** `ROOMLERD_WIN_DISPLAY_WAKE=0` is all of it off. With
   `ROOMLERD_MEDIA_WAITING=0` no viewer could be told, so the frames go on as before; the
   wake and the hold stay.

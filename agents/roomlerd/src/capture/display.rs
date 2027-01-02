@@ -60,7 +60,7 @@ use tokio::time::Instant;
 
 use super::{
     CaptureArm, CaptureUnavailable, Frame, NO_OUTPUT, OPEN_WAITS, OpenWait, PixelFormat,
-    ScreenCapture, TryAgain, WaitFor, pointer,
+    ReopenBackoff, ScreenCapture, TryAgain, WaitFor, pointer,
 };
 
 /// A capture that opens this soon after the last one ended is a reopen, or a
@@ -553,6 +553,22 @@ fn is_black(frame: &Frame) -> bool {
             let mut pixels = line[..line.len().min(row)].chunks_exact(4);
             pixels.all(|pixel| pixel[..3] == [0; 3])
         })
+}
+
+/// When the display came on last.
+pub(super) fn lit() -> Option<Instant> {
+    words().now().lit
+}
+
+/// A capture failed while [`lit`] read `was`: `wait` until it is opened again, or
+/// until the display comes on, but never less than the ladder's first step, so a
+/// display that flickers opens none faster.
+pub(super) async fn rest(wait: Duration, was: Option<Instant>) {
+    let until = Instant::now() + wait;
+    tokio::time::sleep(wait.min(ReopenBackoff::FLOOR)).await;
+    while lit() == was && Instant::now() < until {
+        tokio::time::sleep(DARK_POLL).await;
+    }
 }
 
 /// Whether a duplication is not to be trusted with a black picture: the display is
@@ -1698,6 +1714,109 @@ mod tests {
         assert_eq!(still(away, shut, true), away);
     }
 
+    // ---- the wait of a capture that failed
+
+    /// The ladder of a pump whose captures fail, at its end: the next wait is 10 s.
+    async fn at_its_end() -> ReopenBackoff {
+        let mut ladder = ReopenBackoff::new();
+        for _ in 0..6 {
+            ladder.rest().await;
+        }
+        ladder
+    }
+
+    /// The next wait of `ladder`, in tenths of a second, while Windows says `words`.
+    async fn rests(ladder: &mut ReopenBackoff, says: &[(f32, u32)]) -> u128 {
+        let from = Instant::now();
+        let talks = async {
+            for (at, word) in says {
+                tokio::time::sleep_until(from + Duration::from_secs_f32(*at)).await;
+                words().say(*word);
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = ladder.rest() => {}
+            _ = talks => {}
+        }
+        from.elapsed().as_millis() / 100
+    }
+
+    /// A capture failed in the dark so often that the next open is 10 s away, and
+    /// the display comes on: it is opened at once, though never within 0.5 s of its
+    /// failure. A dimmed screen after "off" has come on too. Nothing else does that:
+    /// not no word, nor any word that is said of a lit screen.
+    ///
+    /// Red: the wait alone; any other word; any word over a lit screen; no 0.5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_capture_that_failed_is_opened_again_as_the_display_comes_on() {
+        const DIM: u32 = 2;
+        const NO_WORD: u32 = u32::MAX;
+        for (was, says, tenths) in [
+            (OFF, &[][..], 100),
+            (OFF, &[(3.0, ON)], 30),
+            (OFF, &[(0.1, ON)], 5),
+            (OFF, &[(1.0, ON), (1.2, OFF)], 10),
+            (OFF, &[(3.0, DIM)], 30),
+            (OFF, &[(3.0, NO_WORD), (4.0, ON)], 100),
+            (ON, &[(1.0, ON), (2.0, DIM), (3.0, ON)], 100),
+            (ON, &[(2.0, OFF)], 100),
+            (ON, &[(2.0, OFF), (6.0, ON)], 60),
+        ] {
+            let _mine = words_are_mine();
+            words().say(was);
+            let mut ladder = at_its_end().await;
+            assert_eq!(rests(&mut ladder, says).await, tenths, "{was}: {says:?}");
+        }
+    }
+
+    /// A screen that goes from "off" to dimmed has come on: the rule against the
+    /// black first picture holds then as it does after "on".
+    ///
+    /// Red: Windows' "off" and then its "on" alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_dimmed_screen_after_off_has_come_on() {
+        for word in [ON, 2] {
+            let _mine = words_are_mine();
+            words().say(OFF);
+            words().say(word);
+            assert!(off_lately(), "{word}");
+            tokio::time::advance(BLACK_AFTER_ON).await;
+            assert!(!off_lately(), "{word}");
+        }
+    }
+
+    /// The display came on after the capture had failed and before its wait began,
+    /// or at the ask that failed: that counts, and the ladder begins anew.
+    ///
+    /// Red: the display's state alone, or as the wait begins.
+    #[tokio::test(start_paused = true)]
+    async fn a_display_that_came_on_before_the_wait_counts() {
+        let _mine = words_are_mine();
+        words().say(OFF);
+        let mut ladder = at_its_end().await;
+        words().say(ON);
+        assert_eq!(rests(&mut ladder, &[]).await, 5);
+    }
+
+    /// Each time the display comes on counts once: a capture that goes on failing
+    /// on the lit screen is opened ever more seldom again, as before.
+    ///
+    /// Red: the moment it came on, not taken anew at each failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_capture_that_goes_on_failing_climbs_the_ladder_again() {
+        let _mine = words_are_mine();
+        words().say(OFF);
+        let mut ladder = at_its_end().await;
+        for _ in 0..2 {
+            assert_eq!(rests(&mut ladder, &[(3.0, ON)]).await, 30);
+            for tenths in [5, 10, 20, 40, 80, 100, 100] {
+                assert_eq!(rests(&mut ladder, &[]).await, tenths);
+            }
+            words().say(OFF);
+        }
+    }
+
     // ---- an open that finds no capture in the dark
 
     /// The opens of a cell: what each finds, and what they cost.
@@ -1882,7 +2001,8 @@ mod tests {
                 }
             };
             let old = Box::new(Old(lives.clone()));
-            let backoff = Some(Duration::from_millis(500));
+            let mut ladder = ReopenBackoff::new();
+            let backoff = Some(&mut ladder);
             let old = crate::capture::pace::let_go_on(windows, false, old, backoff).await;
             let dark = std::sync::atomic::AtomicBool::new(true);
             let waits = opens_in_the_dark(
@@ -2454,7 +2574,7 @@ mod tests {
         assert!(!keep.begin(t0).fresh, "beside another");
         assert_eq!(keep.end(t0), None);
         assert_eq!(keep.end(t0), Some(t0));
-        let soon = t0 + super::super::ReopenBackoff::CEIL + Duration::from_secs(1);
+        let soon = t0 + ReopenBackoff::CEIL + Duration::from_secs(1);
         assert!(!keep.begin(soon).fresh, "a pump's longest reopen");
         assert_eq!(keep.end(soon), Some(soon));
         assert!(keep.begin(soon + REOPENED_WITHIN).fresh, "a new viewer");
@@ -2463,7 +2583,7 @@ mod tests {
         for round in 0..100 {
             now += Duration::from_secs(1);
             assert_eq!(keep.end(now), Some(now));
-            now += super::super::ReopenBackoff::CEIL + Duration::from_secs(3);
+            now += ReopenBackoff::CEIL + Duration::from_secs(3);
             assert!(!keep.begin(now).fresh, "round {round}");
         }
     }
@@ -2485,7 +2605,7 @@ mod tests {
         for _ in 0..3 {
             now += Duration::from_secs(3600);
             keep.end(now);
-            now += super::super::ReopenBackoff::CEIL;
+            now += ReopenBackoff::CEIL;
             assert!(!keep.begin(now).fresh);
             assert_eq!(keep.had_a_picture(one), Some(2), "as the lock was then");
             assert_eq!(

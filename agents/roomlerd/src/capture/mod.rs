@@ -97,6 +97,16 @@ pub mod refresh;
 /// #5632 — a session's capture on a Windows display that is off.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod display;
+/// Elsewhere nothing here says that a display came on: a plain wait.
+#[cfg(not(any(target_os = "windows", test)))]
+mod display {
+    pub fn lit() -> Option<tokio::time::Instant> {
+        None
+    }
+    pub async fn rest(wait: std::time::Duration, _: Option<tokio::time::Instant>) {
+        tokio::time::sleep(wait).await;
+    }
+}
 
 /// FR-16 L4 — the frame marker (a 12-bit number and a CRC-4 as luma blocks)
 /// the synthetic source and `roomlerd probe-target` paint and the viewer reads.
@@ -3561,10 +3571,13 @@ pub(crate) fn classify_capture_failure(
 /// forever. Grows 500 ms → 1 s → … → 10 s per CONSECUTIVE failure; a
 /// quiet spell (> 30 s since the last error — i.e. capture recovered
 /// and ran) resets to 500 ms so an isolated mode-change hiccup keeps
-/// the old snappy recovery.
+/// the old snappy recovery. #5632 — so does a Windows display that has come on
+/// since the last error: what failed in the dark says nothing of a lit screen.
 pub struct ReopenBackoff {
     cur: std::time::Duration,
     last_error: Option<std::time::Instant>,
+    /// [`display::lit`] at the last error.
+    lit: Option<tokio::time::Instant>,
 }
 
 impl ReopenBackoff {
@@ -3576,7 +3589,18 @@ impl ReopenBackoff {
         Self {
             cur: Self::FLOOR,
             last_error: None,
+            lit: display::lit(),
         }
+    }
+
+    /// Record an error NOW and wait before reopening: the ladder's step, or, once
+    /// its first one is over, until the display comes on.
+    pub async fn rest(&mut self) {
+        let was = std::mem::replace(&mut self.lit, display::lit());
+        if self.lit != was {
+            self.last_error = None;
+        }
+        display::rest(self.delay(), self.lit).await;
     }
 
     /// Record an error NOW and return how long to sleep before reopening.

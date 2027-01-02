@@ -251,8 +251,8 @@ pub(crate) fn reopen_with(
 }
 
 /// #5632 — what a DataChannel pump does before it opens its capture again itself,
-/// in its error arm (`backoff`) and at the FFmpeg pump's transport flip, which has
-/// none: the old capture is let go of (`None`), or held until the new one is open,
+/// in its error arm (`backoff`, its ladder) and at the FFmpeg pump's transport flip,
+/// which has none: the old capture is let go of (`None`), or held until the new one is open,
 /// and then the pump waits.
 ///
 /// - Where the capture waits (`paced`) it goes first: a paced open waits for a
@@ -269,7 +269,7 @@ pub(crate) fn reopen_with(
 pub async fn dc_let_go(
     paced: bool,
     old: Box<dyn super::ScreenCapture>,
-    backoff: Option<Duration>,
+    backoff: Option<&mut super::ReopenBackoff>,
 ) -> Option<Box<dyn super::ScreenCapture>> {
     let_go_on(cfg!(target_os = "windows"), paced, old, backoff).await
 }
@@ -285,11 +285,13 @@ pub(crate) async fn let_go_on(
     windows: bool,
     paced: bool,
     old: Box<dyn super::ScreenCapture>,
-    backoff: Option<Duration>,
+    backoff: Option<&mut super::ReopenBackoff>,
 ) -> Option<Box<dyn super::ScreenCapture>> {
     let held = (!windows && !paced).then_some(old);
-    if let Some(wait) = backoff.or(windows.then_some(LET_GO_WITHIN)) {
-        tokio::time::sleep(wait).await;
+    match backoff {
+        Some(ladder) => ladder.rest().await,
+        None if windows => tokio::time::sleep(LET_GO_WITHIN).await,
+        None => {}
     }
     held
 }
@@ -2427,7 +2429,7 @@ mod tests {
         // FR-167 D32 (#5025): the old capture is held aside, let go of first
         // where the capture waits, and the hold read again before the open.
         // #5632: in one call with the backoff, which the flip does not have.
-        const LET_GO: &str = "let backoff = Some(reopen_backoff.delay()); \
+        const LET_GO: &str = "let backoff = Some(&mut reopen_backoff); \
             let mut old = capture::pace::dc_let_go(pace_capture, capturer, backoff).await;";
         const LET_GO_AT_THE_FLIP: &str =
             "let mut old = capture::pace::dc_let_go(pace_capture, capturer, None).await;";
@@ -2849,30 +2851,58 @@ mod tests {
                 None
             }
         }
-        let backoff = Some(Duration::from_millis(750));
         for (windows, paced, held) in [
             (true, false, false),
             (true, true, false),
             (false, true, false),
             (false, false, true),
         ] {
-            for (given, waits) in [
-                (backoff, Duration::from_millis(750)),
-                (None, Duration::from_millis(if windows { 200 } else { 0 })),
-            ] {
+            for (fails, waits) in [(true, 500), (false, if windows { 200 } else { 0 })] {
+                let mut ladder = crate::capture::ReopenBackoff::new();
                 let (went, from) = (WentAt::default(), tokio::time::Instant::now());
                 let old = Box::new(Old(went.clone()));
+                let given = fails.then_some(&mut ladder);
                 let kept = let_go_on(windows, paced, old, given).await;
-                let case = format!("Windows {windows}, paced {paced}, {given:?}");
+                let case = format!("Windows {windows}, paced {paced}, it fails: {fails}");
                 assert_eq!(kept.is_some(), held, "{case}");
                 assert_eq!(*went.lock().unwrap(), (!held).then_some(from), "{case}");
-                assert_eq!(from.elapsed(), waits, "{case}");
+                assert_eq!(from.elapsed(), Duration::from_millis(waits), "{case}");
             }
         }
         let (went, from) = (WentAt::default(), tokio::time::Instant::now());
         let here = dc_let_go(false, Box::new(Old(went)), None).await.is_some();
         assert_eq!(here, !cfg!(target_os = "windows"));
         assert_eq!(!from.elapsed().is_zero(), cfg!(target_os = "windows"));
+    }
+
+    /// #5632 — who opens a failed capture again, the track pump, the two DataChannel
+    /// pumps and the capture stage, waits by [`super::super::ReopenBackoff::rest`],
+    /// which a display that comes on ends. The stage ends at its stop first,
+    /// whatever the display does.
+    ///
+    /// Red: a plain sleep in one of them, or the stage's stop behind the wait.
+    #[test]
+    fn who_opens_a_failed_capture_again_waits_by_the_one_rest() {
+        let squeezed = |src: &str| {
+            let product = src.split("\nmod tests {").next().expect("the product");
+            product.split_whitespace().collect::<String>()
+        };
+        let pumps = squeezed(include_str!("../peer.rs"));
+        let stage = squeezed(include_str!("stage.rs"));
+        let here = squeezed(include_str!("pace.rs"));
+        for (src, rest, times) in [
+            (&pumps, "drop(capturer);reopen_backoff.rest().await;", 1),
+            (&pumps, "letbackoff=Some(&mutreopen_backoff);", 2),
+            (&pumps, "reopen_backoff", 3 + 3),
+            (&here, "Some(ladder)=>ladder.rest().await,", 1),
+            (
+                &stage,
+                "biased;_=stop.cancelled()=>returnNone,_=backoff.rest()=>{}",
+                1,
+            ),
+        ] {
+            assert_eq!(src.matches(rest).count(), times, "{rest}");
+        }
     }
 
     /// #5632 — [`LET_GO_WITHIN`] is longer than either thread needs, as their own

@@ -1774,7 +1774,7 @@ impl Run {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => return None,
-                _ = tokio::time::sleep(backoff.delay()) => {}
+                _ = backoff.rest() => {}
             }
         }
         let waits = Arc::new(tokio::sync::Notify::new());
@@ -3410,6 +3410,36 @@ mod tests {
         assert_eq!(stage.take_rungs(), 1);
         assert_eq!(seen.live.load(Ordering::SeqCst), 0, "and nothing is held");
         drop((capture, stage));
+    }
+
+    /// #5632 — every capture fails, so the stage rests for 2 s before the fourth
+    /// one. The pump lets go of it meanwhile: the stage's thread ends at once, and
+    /// opens none.
+    ///
+    /// Red: the stop heard only after the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stage_that_rests_after_a_failure_ends_at_its_stop() {
+        let seen = Arc::new(Seen::default());
+        let fails = |seen: &Arc<Seen>| -> Box<dyn ScreenCapture> {
+            Fake::new("fake", &[], Ask::Fail, seen)
+        };
+        let (capture, stage) = start(
+            fails(&seen),
+            60,
+            "test03s",
+            opener(&seen, fails),
+            ladder(&seen),
+        );
+        let opens = || lock(&seen.live_at_open).len();
+        assert!(
+            until(ms(10_000), || opens() == 2
+                && seen.live.load(Ordering::SeqCst) == 0)
+            .await
+        );
+        drop((capture, stage));
+        // The opener is the thread's, and holds the other reference.
+        assert!(until(ms(1_000), || Arc::strong_count(&seen) == 1).await);
+        assert_eq!(opens(), 2);
     }
 
     /// FR-93 P6c — the person at the screen stopped the share: the pump's own

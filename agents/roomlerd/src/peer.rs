@@ -3098,7 +3098,7 @@ async fn media_pump(
                 // open waits for a seat, but it would be waiting on the seat
                 // this very pump holds.
                 drop(capturer);
-                tokio::time::sleep(reopen_backoff.delay()).await;
+                reopen_backoff.rest().await;
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
@@ -4886,7 +4886,7 @@ async fn media_pump_vp9_444_dc(
                 // FR-135 R4a — let go first, as `media_pump` does: a paced open
                 // waits for a seat, and it would be waiting on the one this
                 // pump holds. #5632 — on Windows always. Then the backoff.
-                let backoff = Some(reopen_backoff.delay());
+                let backoff = Some(&mut reopen_backoff);
                 let mut old = capture::pace::dc_let_go(pace_capture, capturer, backoff).await;
                 // FR-167 D32 (#5025) — the new capture's claims are read anew,
                 // so the hold is too, right before its open; a capture that
@@ -9429,7 +9429,7 @@ async fn media_pump_ffmpeg_dc(
                 // waits for a seat, and it would be waiting on the one this
                 // pump holds. Inside the timer, where the assignment below
                 // dropped it. #5632 — on Windows always. Then the backoff.
-                let backoff = Some(reopen_backoff.delay());
+                let backoff = Some(&mut reopen_backoff);
                 let mut old = capture::pace::dc_let_go(pace_capture, capturer, backoff).await;
                 // FR-167 D32 (#5025) — the new capture's claims are read anew,
                 // so the hold is too, right before its open; a capture that
