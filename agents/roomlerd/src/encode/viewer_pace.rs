@@ -95,7 +95,8 @@ fn lowest(full: u32, floor: u32) -> u32 {
 /// - A wait counts seconds of motion, so a limit would outlive any still screen. After
 ///   [`OLD`] reports of one the cap tries the full rate, once. If that holds, there is
 ///   no limit. If it fails, all that was known of the limit stands as it was, and a try
-///   that was under way starts anew.
+///   that was under way starts anew. A trial that fails as a movement opens may have met
+///   no more than a slow start: it gets one more, with the next still screen.
 #[derive(Debug)]
 pub struct Pace {
     /// The capture's rate, which is no cap.
@@ -124,6 +125,8 @@ pub struct Pace {
     /// Reports that are still to take the full rate before an old limit is forgotten; 0
     /// while none is on trial.
     trial: u32,
+    /// A second trial is owed for a slow start, or under way.
+    again: bool,
 }
 
 impl Pace {
@@ -141,6 +144,7 @@ impl Pace {
             openings: 0,
             settling: false,
             trial: 0,
+            again: false,
         }
     }
 
@@ -186,8 +190,10 @@ impl Pace {
         }
         let half = (self.rest / 2).max(self.min);
         let opens = std::mem::take(&mut self.opens);
-        if std::mem::take(&mut self.trial) > 0 {
-            // The old limit is still there.
+        let trial = std::mem::take(&mut self.trial) > 0;
+        self.again = trial && opens && !self.again;
+        if trial {
+            // The old limit is still there, or this was a slow start.
         } else if self.cap > self.rest {
             // The try failed. The way back to the rest is no news of the rest.
             self.wait = (self.wait * 2).min(LONGEST_WAIT);
@@ -226,8 +232,11 @@ impl Pace {
             return;
         }
         if !took {
-            if self.still == OLD && self.rest < self.full {
-                if self.cap > self.rest {
+            let old = self.still == OLD;
+            let again = self.again && self.trial == 0 && still;
+            if (old || again) && self.rest < self.full {
+                self.again = again;
+                if self.cap > self.rest && self.trial == 0 {
                     // A try was under way: it starts anew if the trial fails.
                     self.held = self.wait;
                 }
@@ -237,6 +246,8 @@ impl Pace {
             return;
         }
         if self.trial > 0 {
+            // A spell after this one opens no movement.
+            self.opens = false;
             self.trial -= 1;
             if self.trial > 0 {
                 return;
