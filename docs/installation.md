@@ -827,7 +827,7 @@ as found (#3609, #3666, [below](#windows)), read through one function
 (`crates/agent-core/src/machine_tree.rs:2022`). While only the copy is there, the repair leaves the tree as it found it unless the
 copy, the machine folder and its keys were the machine's as found, inherited entries counted (`machine_tree.rs:1072`). The service host
 asks that function after the machine config and the SYSTEM profile's own config, the order of the worker's ladder
-(`agents/roomlerd/src/win_service/supervisor.rs:990`), so a SYSTEM-profile config that opens runs, and nothing is restored. For a copy
+(`agents/roomlerd/src/win_service/supervisor.rs:1026`), so a SYSTEM-profile config that opens runs, and nothing is restored. For a copy
 that passes, it starts the SYSTEM worker, whose start restores the file as above: written from the bytes the check judged, and put in
 place only where no `config.toml` is. For a copy that fails a check, does not load or holds no enrollment, it keeps running the
 signed-in person's own enrollment as that person, and says why once: *"config: the machine config is missing, and its copy is not
@@ -891,7 +891,7 @@ keeps what it read from one, asks again until it has an answer (`config::is_in_u
 Before FR-66, two callers that expect to find nothing went through `load` and
 printed the destructive remedy about perfectly healthy hosts: the Windows
 supervisor's `netd_enabled()` flag probe
-(`agents/roomlerd/src/win_service/supervisor.rs:1615`), on **every service
+(`agents/roomlerd/src/win_service/supervisor.rs:1651`), on **every service
 start** of every user-context install; and enrollment itself, reusing an
 existing `machine_id` — during the very operation that enrolls the machine.
 The noise also buried the genuine case, which prints the identical line.
@@ -1027,7 +1027,7 @@ serving its zip. One wizard, four roles:
 |---|---|---|
 | **Daemon — system** | perMachine MSI + SystemContext enabled | SCM service `Roomler` (LocalSystem) — controls lock screen, UAC, pre-logon |
 | **Daemon — per user** | perUser MSI | the account's own Scheduled Task, `Roomler-<SID>` ([one per account](#two-accounts-on-one-machine-a-task-each-3801)), at logon (limited), with no window: [what the task runs](#what-the-per-user-scheduled-task-runs-3292) |
-| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2184` idles without a user token). A server reached only over RDP wants **Daemon — system** |
+| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:862` spawns in the console session, `:2204` idles without a user token). A server reached only over RDP wants **Daemon — system** |
 | **Tunnel client** | CLI archive + PATH entry | on demand |
 
 Details worth knowing:
@@ -2198,7 +2198,7 @@ apart (`lifecycle.rs:85`, pinned by the test
 
 | Bound | Value | What it covers |
 |---|---|---|
-| `HOST_STOP_BOUND` | 21 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:728`: a 0.5 s poll tick, the 3.5 s that a pass asks for files another program has open, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:708`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:35`) |
+| `HOST_STOP_BOUND` | 21 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:764`: a 0.5 s poll tick, the 3.5 s that a pass asks for files another program has open, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:744`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:35`) |
 | `STOP_WAIT_BOUND` | 42 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:281`), and only then deletes |
 | `GONE_WAIT_BOUND` | 10 s | after the delete, for the SCM to answer 1060. A handle held elsewhere (services.msc on the service's properties) outlasts it, and the retire says so |
 | `MARKED_WAIT_BOUND` | 52 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |
@@ -2441,7 +2441,7 @@ Both the 3010 and the question stay only where a file waits for the restart
 
 **The worker, netd and the tray.** Our own stop ends all of the service: the host asks its worker to
 leave, waits up to 8 s and then ends it, ends netd, and exits, and the step waits for that exit
-before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1674`,
+before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1961`,
 `lifecycle.rs:281`). Measured with SystemContext on, a worker as SYSTEM in the console session,
 netd and the companion's tray, all running: two upgrades, a reinstall and an uninstall ended 0, the
 worker left by itself in about 0.4 s, the whole stop took under a second, and the tray lived. Ten
@@ -2973,8 +2973,8 @@ actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps
 
 | Action | Runs | Does |
 |---|---|---|
-| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:855`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:865`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:912`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
+| `SpareInstalledFiles` (`msi.rs:923`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -3252,8 +3252,8 @@ device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:893`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
-| `SpareInstalledFilesOnRollback` (`msi.rs:881`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:951`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
+| `SpareInstalledFilesOnRollback` (`msi.rs:939`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
 sequenceDiagram
@@ -3366,7 +3366,7 @@ delete and the old file's rename behind it, so the boot has a file to put there 
 [run 51338235213](https://github.com/roomler/roomler-ai/actions/runs/51338235213)).
 
 **After a run over the installed product (#5133).** `DropFinishedReplacements` is a commit action
-(4011, `agents/roomler-msi-ca/src/msi.rs:904`) for `REINSTALL`, a repair and the same MSI again,
+(4011, `agents/roomler-msi-ca/src/msi.rs:962`) for `REINSTALL`, a repair and the same MSI again,
 where `DropOlderReplacements` does not run. It does not ask how the run went but what the file at the
 path is (`pending_ops.rs:462`, `finished`): only where that is the waiting copy, byte for byte, or the
 copy is gone, does the pair go, and the boot deletes the copy. After the same MSI again, which
@@ -3850,7 +3850,7 @@ folder they name from the system, never from the environment they were started w
 | The folder variables of a process on the service account | Set first thing in `main`, before the process has a second thread: the machine's (`ProgramData`, `ProgramFiles` and the rest) from the kernel and the machine's registry, and `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` of the service account's own profile. A process on any other account keeps the environment the system gave it. | `crates/agent-core/src/appdirs.rs:535`, `agents/roomlerd/src/app.rs:1697` |
 | The machine's data and program folders | `machine_program_data`, `machine_program_files`: the machine's registry, on the kernel's system drive. The machine tree, the SystemContext attempt record, the per-Machine install folder, the peer-presence marker and the cleanup step's service-log sweep are rooted there. | `crates/agent-core/src/appdirs.rs:517`, `crates/agent-core/src/appdirs.rs:528` |
 | The service account's profile | `system_profile`: the machine's profile list entry for `S-1-5-18` (`profile_of_account`), else `config\systemprofile` in the system directory. | `crates/agent-core/src/appdirs.rs:579`, `crates/agent-core/src/appdirs.rs:538` |
-| The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1191`, `agents/roomlerd/src/win_service/supervisor.rs:1017` |
+| The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1191`, `agents/roomlerd/src/win_service/supervisor.rs:1053` |
 | The one-time folder move | Only for the account that owns the folders (`may_migrate`): never in an installer step, and only over folders in the profile the system names for the account the process runs as (its profile list entry, found by its SID; on Unix its home in the account database, `own_home`), by no link below it (`kept_in_place`). On Linux the move of root's config into `/etc/roomler` keeps the same rule. A folder left in place says why in the daemon's log, and the read-both resolution keeps working. The Windows machine folder is never moved (FR-145 P3b): a device installed before rc.194 may keep the older machine folder (its path is under **How the folder move runs** in [this section](#where-a-step-on-the-service-account-finds-its-folders-3702)), and the agent uses whichever one is present, the newer `%ProgramData%\roomler\roomler` when it is there (`resolve_machine_global`). | `crates/agent-core/src/appdirs.rs:1150`, `crates/agent-core/src/appdirs.rs:1159`, `crates/agent-core/src/appdirs.rs:1052`, `crates/agent-core/src/appdirs.rs:1345`, `crates/agent-core/src/appdirs.rs:963`, `crates/agent-core/src/appdirs.rs:833` |
 | The one-time sweep of the vacated install folder | Reached by handle from the folder it lives below (FR-145): the machine's `Program Files` for a per-Machine install; for a per-User one, the profile the system records for the step's own account, found by its SID, then `AppData\Local\Programs`. Each folder on the way is opened below the one above it, never through a link. The product files are deleted below the held folder, and the folder itself, when empty, through the held folder above it. A folder that is a link, or sits below one, is left as it is, with a line that names it. | `agents/roomlerd/src/install_cleanup.rs:310`, `agents/roomlerd/src/install_cleanup.rs:351` |
 | The service logs of the cleanup step (`cleanup-legacy-install --target-flavour perUser`, run by hand) | Both segments' `service-logs` (the `roomler` app segment's and the retired one's, below `ProgramData\roomler`), FR-145: `ProgramData` held by handle, `roomler\<segment>` walked below it, never through a link, and `service-logs` removed bottom-up by handle through that walk (`HeldPath::remove_tree`). A link on the way or in the tree is never followed and never deleted: that tree stays, with a line that names the link, and the other segment's is still handled. | `agents/roomlerd/src/install_cleanup.rs:1136`, `agents/roomlerd/src/install_cleanup.rs:1167` |

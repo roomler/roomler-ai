@@ -68,6 +68,13 @@
 //! What is not known in time is not taken, and the question goes to the next
 //! surface.
 //!
+//! A server of this daemon's own account runs on while its person is not at the
+//! screen: behind the login screen, or behind another person's desktop. A panel
+//! there is up and nobody sees it, so where logind says that no session of the
+//! account on that display is in front, the question goes to the next surface
+//! too (#5299, [`Server::is_in_front`]). Where logind does not say, the panel is
+//! shown as before.
+//!
 //! `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch, the behaviour
 //! before #2029: the panel connects when the daemon starts and holds that
 //! connection for as long as it runs ([`AtStart`]).
@@ -259,6 +266,8 @@ enum NotOurs {
     /// Root runs it, and this daemon's account, or for a root daemon anyone, has
     /// no active X11 session on its display.
     NoSession,
+    /// It is this daemon's account's, whose session on it is behind another one.
+    Behind,
     /// Whom it runs as is not known, and why.
     NotKnown(String),
 }
@@ -326,7 +335,34 @@ impl Server {
             ))),
         }
     }
+
+    /// #5299 — whether a question on `display`, a server that
+    /// [`Server::is_ours`], is in front of its person: not where logind names
+    /// sessions of this account on it, `wayland` ones or X11 ones, and none of
+    /// them is active. A root daemon's server is one with an active session
+    /// already. Not known within [`FRONT_WITHIN`], or by `by`, it is taken to be.
+    fn is_in_front(&self, display: &str, wayland: bool, by: Instant) -> Result<(), NotOurs> {
+        if self.is_roots() {
+            return Ok(());
+        }
+        let by = by.min(Instant::now() + FRONT_WITHIN);
+        match self.logind.is_behind(self.own, display, wayland, by) {
+            Ok(true) => Err(NotOurs::Behind),
+            Ok(false) => Ok(()),
+            Err(why) => {
+                tracing::debug!(
+                    %why,
+                    "x11 consent panel: whether its session is in front is not known"
+                );
+                Ok(())
+            }
+        }
+    }
 }
+
+/// How long a question waits to hear whether its session is in front. The panel
+/// still comes up when that is not known, so it leaves the connect its time.
+const FRONT_WITHIN: Duration = Duration::from_millis(500);
 
 /// The account that the server of `connection` ran as when it began to listen,
 /// from the kernel (`SO_PEERCRED`).
@@ -375,12 +411,20 @@ impl Display {
 
     /// Connect to the session's own X server, over the local socket of the
     /// display (the module docs' "Whose X server"). One warning where there is
-    /// a server and it is known to run as another account.
-    fn connect(&self) -> Result<(RustConnection, usize), String> {
+    /// a server and it is known to run as another account. For `a_question` its
+    /// session is in front, too: the kill switch's connect at the daemon's start
+    /// is for whenever one comes.
+    fn connect(&self, a_question: bool) -> Result<(RustConnection, usize), String> {
         let name = self.name().ok_or("this process has no DISPLAY")?;
         // One time for both of its sockets.
         let by = Instant::now() + WITHIN;
-        let is_ours = |connection: &UnixStream| self.server.is_ours(connection, &name, by);
+        let is_ours = |connection: &UnixStream| {
+            self.server.is_ours(connection, &name, by)?;
+            if a_question {
+                self.server.is_in_front(&name, self.on_wayland(), by)?;
+            }
+            Ok(())
+        };
         crate::capture::x_connect_local(&name, is_ours).map_err(|none| match none {
             NoXServer::NotTaken(NotOurs::NotKnown(why)) => why,
             NoXServer::NotTaken(NotOurs::NoSession) => {
@@ -394,6 +438,11 @@ impl Display {
                      session{whose} on it"
                 )
             }
+            NoXServer::NotTaken(NotOurs::Behind) => {
+                "this account's session on this X display is not at the screen: the login screen \
+                 or another session is in front of it"
+                    .into()
+            }
             NoXServer::NotTaken(NotOurs::Another(uid)) => {
                 let why = format!("the server of this X display runs as uid {uid}");
                 tracing::warn!(
@@ -405,6 +454,14 @@ impl Display {
             }
             NoXServer::Failed(why) => format!("connecting to the X display failed: {why}"),
         })
+    }
+
+    /// Whether this environment is a Wayland session's.
+    fn on_wayland(&self) -> bool {
+        crate::xwayland::wayland_session(
+            (self.var)("XDG_SESSION_TYPE").as_deref(),
+            (self.var)("WAYLAND_DISPLAY").as_deref(),
+        )
     }
 }
 
@@ -419,7 +476,7 @@ impl Surface for Display {
             display.as_deref(),
             crate::xwayland::xwayland_serves,
         )?;
-        self.connect()
+        self.connect(true)
     }
 
     fn show(&self, (conn, screen_num): &Self::Screen, question: &Question) -> Result<(), String> {
@@ -558,7 +615,7 @@ impl AtStart {
         // Probe by CONNECTING. `DISPLAY` being set proves nothing (a stale
         // value in a service environment is common) and its absence is the
         // normal state for the root daemon, where falling back is right.
-        let (conn, screen_num) = display.connect().map_err(|why| anyhow!(why))?;
+        let (conn, screen_num) = display.connect(false).map_err(|why| anyhow!(why))?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -959,8 +1016,8 @@ fn paint<C: Connection>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Display, Inner, NotOurs, Server, Surface as _, WITHIN, display_is_our_own_virtual_desktop,
-        server_uid,
+        Display, FRONT_WITHIN, Inner, NotOurs, Server, Surface as _, WITHIN,
+        display_is_our_own_virtual_desktop, server_uid,
     };
     use crate::indicator::NotShown;
     use crate::indicator::x11_server::Outside;
@@ -1321,6 +1378,14 @@ mod tests {
             uid: |_| Ok(0),
             logind,
             ..another_number()
+        }
+    }
+
+    /// A person's daemon on a server of their own account, with this logind.
+    fn own_server(logind: Logind) -> Server {
+        Server {
+            uid: |_| Ok(1000),
+            ..roots(logind)
         }
     }
 
@@ -1711,6 +1776,105 @@ mod tests {
             Err(NotOurs::NotKnown(why)) if why.contains("loginctl is not installed") => {}
             other => panic!("root's: {other:?}"),
         }
+    }
+
+    /// #5299 — a server of this daemon's own account whose person is not at the
+    /// screen: the login screen, or another person's desktop, is in front of it.
+    /// Its question goes to the next surface at once, the log says why, and it is
+    /// no warning.
+    ///
+    /// Red before #5299: the panel went up on it, and nobody saw it. (Here the
+    /// server never answers, so the question waited for it.)
+    #[test]
+    fn a_question_behind_another_session_gets_no_panel() {
+        let socket = Socket::new(Behind::Nobody);
+        let on = format!(":{}", socket.number);
+        for (state, on) in [("online", &*on), ("online", ""), ("closing", &*on)] {
+            let display = || Display {
+                server: own_server(Logind::with(&[(1000, "x11", state, on)]).0),
+                ..socket.display("x11")
+            };
+            let asked = Instant::now();
+            let (opened, log) = opened(display());
+            let why = opened.map(|_| ()).unwrap_err();
+            assert!(why.contains("is not at the screen"), "{state}: {why}");
+            assert_eq!(log.matches("WARN").count(), 0, "{state}: {log}");
+            let panel = started(display(), true).expect("the panel starts");
+            assert_eq!(ask(&panel, question("a")), Err(NotShown::NoPanel));
+            assert!(asked.elapsed() < WITHIN, "{state}: it waited for it");
+        }
+        assert!(soon(|| socket.count().1 == 0), "a connection stands");
+        assert_eq!(socket.heard.load(SeqCst), 0, "a connection was used");
+    }
+
+    /// #5299 — against a real X server: a person's own daemon shows its panel
+    /// where their session is in front, and where logind does not say, as before.
+    /// Behind another session it shows none.
+    #[test]
+    fn the_real_panel_is_shown_where_its_session_is_in_front_or_not_known() {
+        if !on_the_x11_lane() {
+            return;
+        }
+        let admitted = Admitted::new();
+        let of = |state: &str, number: u32| {
+            Logind::with(&[(1000, "x11", state, format!(":{number}").as_str())]).0
+        };
+        type Knows<'a> = &'a dyn Fn(u32) -> Logind;
+        let rows: [(&str, Knows<'_>, Result<(), NotShown>); 4] = [
+            ("in front", &|number| of("active", number), Ok(())),
+            (
+                "behind",
+                &|number| of("online", number),
+                Err(NotShown::NoPanel),
+            ),
+            ("no session", &|_| Logind::with(&[]).0, Ok(())),
+            ("no logind", &|_| Logind::none(), Ok(())),
+        ];
+        for (what, logind, answer) in rows {
+            let socket = Socket::new(Behind::TheLane);
+            let display = Display {
+                server: own_server(logind(socket.number)),
+                ..socket.display("x11")
+            };
+            let panel = started(display, true).expect("the panel starts");
+            let up = answer.is_ok();
+            assert_eq!(ask(&panel, question("a")), answer, "{what}");
+            assert_eq!(admitted.0.sees_the_panel(), up, "{what}");
+            panel.dismiss("a");
+            assert!(soon(|| !admitted.0.sees_the_panel()), "{what}");
+        }
+        println!("x11-real: a panel behind another session was not shown");
+    }
+
+    /// #5299 — on Wayland it is the account's Wayland session that is asked
+    /// about, and a root daemon's server has an active session already. A logind
+    /// that hangs costs a question [`FRONT_WITHIN`], and it is shown as before.
+    #[test]
+    fn a_session_is_in_front_unless_logind_says_that_it_is_not() {
+        let in_front = |server: Server, wayland: bool| {
+            server.is_in_front(":0", wayland, Instant::now() + WITHIN)
+        };
+        let with = |kind: &str, state: &str| Logind::with(&[(1000, kind, state, "")]).0;
+        for (state, said) in [("active", Ok(())), ("online", Err(NotOurs::Behind))] {
+            assert_eq!(in_front(own_server(with("wayland", state)), true), said);
+            assert_eq!(in_front(own_server(with("wayland", state)), false), Ok(()));
+        }
+        let roots = Server {
+            own: 0,
+            ..own_server(with("x11", "online"))
+        };
+        assert_eq!(in_front(roots, false), Ok(()), "a root daemon");
+        let hangs = Logind::that(|_| {
+            std::thread::sleep(Duration::from_secs(60));
+            anyhow::bail!("nobody waits for it")
+        });
+        let asked = Instant::now();
+        assert_eq!(in_front(own_server(hangs), false), Ok(()));
+        let took = asked.elapsed();
+        assert!(took >= FRONT_WITHIN - Duration::from_millis(20), "{took:?}");
+        assert!(took < FRONT_WITHIN + Duration::from_millis(400), "{took:?}");
+        let panels = crate::indicator::x11_ask::UP_WITHIN;
+        assert!(FRONT_WITHIN * 4 <= panels, "the connect keeps its time");
     }
 
     /// #2029 — root's server is the session's own where logind names an active
