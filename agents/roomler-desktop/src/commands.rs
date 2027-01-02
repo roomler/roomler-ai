@@ -7182,6 +7182,12 @@ mod tests {
         holding("0.4.255", localapi::UpdateHold::HELD_BACK, "", why)
     }
 
+    /// 0.4.256 is being installed there, and nothing else until that is over (#5379).
+    fn installs_now() -> localapi::UpdateHoldsInfo {
+        let why = "0.4.256 is being installed on this device, since 2027-01-15T08:00:00Z";
+        holding("0.4.256", localapi::UpdateHold::INSTALLING, "", why)
+    }
+
     /// What `self-update --check-only` prints for a newer release.
     fn finds(latest: &str) -> Result<String, String> {
         Ok(format!(
@@ -7337,6 +7343,12 @@ mod tests {
         for holds in [waits_over(H::HELD), holds_back()] {
             assert_eq!(left_alone("0.4.256", Some(&holds)), None);
         }
+        for offer in ["0.4.255", "0.4.256", "0.4.257"] {
+            let answer = left_alone(offer, Some(&installs_now())).expect("at work");
+            assert!(!answer.restart && answer.offer.is_none());
+            let why = "0.4.256 is being installed";
+            assert!(answer.text.starts_with(why), "{}", answer.text);
+        }
         assert_eq!(left_alone("0.4.255", Some(&waits_over(H::FREE))), None);
     }
 
@@ -7376,6 +7388,7 @@ mod tests {
             (Some(holds(waits_over(H::HELD))), 0),
             (Some(holds(waits_over(H::UNKNOWN))), 0),
             (Some(holds(holds_back())), 0),
+            (Some(holds(installs_now())), 0),
             (Some(holds(waits_over(H::FREE))), 1),
             (Some(holds(localapi::UpdateHoldsInfo::default())), 1),
             (Some(unknown), 1),

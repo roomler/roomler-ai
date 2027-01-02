@@ -1017,7 +1017,7 @@ person's account mode, and a lost network path outside the system unit.
 | Typed at the prompt of `ssh node` | The install | The session | The device on the new version |
 |---|---|---|---|
 | `sudo apt install ./<deb>` | finishes, exit code 0, about 3 s | lives: a command typed a minute later answered | not by itself: three minutes after the session it still ran the old program. `roomler restart` had the new one up in 6 s |
-| `roomlerd self-update` | finishes before the restart, about 4 s | ends at the restart the command asks for. It says so first: "That ends the sessions it serves" (`agents/roomlerd/src/app.rs:7387-7390`) | 5 s after that line |
+| `roomlerd self-update` | finishes before the restart, about 4 s | ends at the restart the command asks for. It says so first: "That ends the sessions it serves" (`agents/roomlerd/src/app.rs:7393-7396`) | 5 s after that line |
 
 The package's scripts never stop or restart the daemon
 (`agents/roomlerd/packaging/linux/debian/postinst:18-22`), so an `apt install` leaves the

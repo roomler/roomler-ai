@@ -1279,7 +1279,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 | `test_pending_queue_a_pop_split_around_a_drop_frees_at_most_its_chunk` (`:820`) | the race that is left: a `pop` on another thread, held between what it pays and the room it gives back while a drop records its debt and reads the room, leaves at most its own chunk free while the rest is owed; a large message that begins on it and is cut adds one rest, within (1 + races) times the largest message; every later `pop` pays first; the queue drains whole, in order, to rest | uses the fix's accessors |
 
 **CI** runs these in the check "Vendored webrtc-sctp tests", the `webrtc-sctp` entry
-(`.github/workflows/ci.yml:3511`) of the `vendored-tests` job (`:3441`), one of the
+(`.github/workflows/ci.yml:3528`) of the `vendored-tests` job (`:3458`), one of the
 checks the `rust` aggregator needs. The fork is not a workspace member, so no other
 `cargo test` builds it. The entry seeds the fork's standalone build with the workspace's
 `Cargo.lock`, so the tests run against the tokio the agent ships, and skips the two
@@ -4197,8 +4197,8 @@ to a running `roomlerd` without any token:
 | `ConfigGet` · `ConfigSet` | The config surface, grouped (FR-84 D2) |
 | `RestartDaemon` | "Apply now" — restart only under a proven supervisor (FR-84 D3) |
 | `EncoderCaps` · `Devices` · `Mesh` | What the companion's Overview and Devices pages show (FR-84 D4, D5) |
-| `UpdateHolds` | The releases this daemon does not install now, each with its reason: one that is installed while its `roomlerd.exe` waits, and one held back because it failed here (#5132, #5125). `closed` says that the daemon cannot read the machine's record of the second kind. Asked by the companion and `self-update` on Windows before an install. Not on the person socket ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) |
-| `LiveWork` · `AskForUpdate` | A Mac's update gate (FR-151). `{"t":"live_work"}` answers `{"t":"live_work","d":{…}}`: what an install that restarts this daemon would cut (`rc_sessions`, `ssh_connections`, `exec_runs`, `work` for transfers and recordings, `tunnel_flows` since FR-156 P1, absent from an older daemon's answer and read as none, `net_transition`) and `ask_age_secs`, the age of the newest update ask it recorded. The root update helper reads it from both halves before it installs. `{"t":"ask_for_update"}` records the person's own ask ("Apply update", a `roomlerd self-update` run as the person) and answers `{"t":"update_ask_recorded"}`; a daemon that runs as root refuses it. Neither is served on the person socket (`crates/localapi/src/lib.rs:2042`, `:2050`; `person_may`, `:4041`; [installation.md](installation.md#macos-the-root-update-helpers-gate-fr-151)) |
+| `UpdateHolds` | The releases this daemon does not install now, each with its reason: one that is installed while its `roomlerd.exe` waits, and one held back because it failed here (#5132, #5125). While an install of this daemon's own is at work on Windows, that one, and it holds every release (#5379). `closed` says that the daemon cannot read the machine's record of the second kind. Asked by the companion and `self-update` on Windows before an install. Not on the person socket ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) |
+| `LiveWork` · `AskForUpdate` | A Mac's update gate (FR-151). `{"t":"live_work"}` answers `{"t":"live_work","d":{…}}`: what an install that restarts this daemon would cut (`rc_sessions`, `ssh_connections`, `exec_runs`, `work` for transfers and recordings, `tunnel_flows` since FR-156 P1, absent from an older daemon's answer and read as none, `net_transition`) and `ask_age_secs`, the age of the newest update ask it recorded. The root update helper reads it from both halves before it installs. `{"t":"ask_for_update"}` records the person's own ask ("Apply update", a `roomlerd self-update` run as the person) and answers `{"t":"update_ask_recorded"}`; a daemon that runs as root refuses it. Neither is served on the person socket (`crates/localapi/src/lib.rs:2047`, `:2055`; `person_may`, `:4058`; [installation.md](installation.md#macos-the-root-update-helpers-gate-fr-151)) |
 
 ⚠️ **On Windows the pipe keeps a pool of listening instances** (`localapi_pipe_pool`,
 default 4; `1` is the pre-FR-84 single instance). With one instance, a client that
@@ -4284,8 +4284,8 @@ has the builder and its refusals.
   download connects within 30 s, as the setup wizard's download does, so a
   handshake that never finishes ends in half a minute, not ten.
 - **The self-update keeps the daemon's own wholes**: 30 s for its update check
-  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:1078`) and 600 s for its
-  download (`download_asset`, `:1573`). The largest tunnel artifact, the macOS
+  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:1080`) and 600 s for its
+  download (`download_asset`, `:1575`). The largest tunnel artifact, the macOS
   tarball (13.0 MiB at tunnel-v0.4.215), arrives within 600 s at an average of
   23 KB/s.
 - **The roster's is the shortest**, because a connection waits on it: a SOCKS

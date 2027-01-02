@@ -48,7 +48,10 @@ pub struct Busy {
     pub net_transition: bool,
     /// This daemon spawned an installer in the last 10 min: the in-process
     /// path restarts the daemon itself, and a restart now would kill the
-    /// installer it is waiting on.
+    /// installer it is waiting on. On Windows also an install of ours that is
+    /// at work for longer (#5379, `post_install::our_install`): another one
+    /// would end at once, and its watcher would write over the first one's
+    /// record.
     pub install_in_flight: bool,
 }
 
@@ -137,7 +140,8 @@ pub fn now(rc_sessions: &crate::rc_sessions::RcSessionRegistry) -> Busy {
         exec_runs: exec_runs(),
         work: crate::updater::active_work(),
         net_transition: crate::updater::net_transition_recent(),
-        install_in_flight: crate::updater::update_in_flight(),
+        install_in_flight: crate::updater::update_in_flight()
+            || crate::post_install::our_install().is_some(),
     }
 }
 
@@ -268,6 +272,36 @@ mod tests {
         };
         assert!(run.cuttable() && !run.unforceable());
         assert_eq!(run.to_string(), "1 exec run(s)");
+    }
+
+    /// #5379 — an install of ours that is at work past the marker's ten minutes is in
+    /// flight all the same: the timer waits for it and is back soon, and a push waits
+    /// with a word that says what for. Nothing of it is work that a restart cuts.
+    #[test]
+    fn an_install_of_ours_at_work_is_in_flight() {
+        use crate::post_install::{AtWorkHere, OurInstall};
+        use crate::updater::{PushStep, push_step};
+        let none = crate::rc_sessions::RcSessionRegistry::new();
+        let _at_work = AtWorkHere::on(Some(OurInstall::default()));
+        let busy = now(&none);
+        assert!(busy.install_in_flight && busy.unforceable(), "{busy}");
+        let busy = Busy {
+            install_in_flight: busy.install_in_flight,
+            ..Busy::IDLE
+        };
+        assert!(!busy.cuttable());
+        let (decision, again) = periodic_gate(&busy, 0);
+        assert_eq!(decision, DeferDecision::DeferOnce);
+        assert!(again < TRANSFER_DEFER_RECHECK, "{again:?}");
+        // Past its deadline too.
+        assert_eq!(
+            push_step(&busy, true, false),
+            PushStep::Wait { bounded: false }
+        );
+        assert_eq!(
+            busy.words(),
+            ["an install of this daemon's own is in flight"]
+        );
     }
 
     /// FR-156 B1 — a tunnel flow that moved bytes in the window is work a

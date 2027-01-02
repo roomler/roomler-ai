@@ -1,0 +1,30 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- #5379: stands for the long steps of our own package: a program that it has just
+     installed, as LocalSystem, whose exit Windows Installer does not go by
+     (Return='ignore'; wix-perMachine/main.wxs, RegisterService and the others). One
+     library step comes before it, so that the helper that ran it can stand beside it,
+     and one after it. Each waits as long as a file says; a repair runs them again. -->
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Product Id='5E2F8A31-6B4D-4C19-8D7A-3F4E0B7A5379' Name='Stuck install test, program' Language='1033'
+           Version='1.0.0' Manufacturer='Roomler test' UpgradeCode='8C4B1D57-2E6F-4A3B-9F1D-6A5E0B7A5379'>
+    <Package InstallerVersion='500' Compressed='yes' InstallScope='perMachine' />
+    <Media Id='1' Cabinet='a.cab' EmbedCab='yes' />
+    <Binary Id='Step' SourceFile='step.dll' />
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='ProgramFiles64Folder'><Directory Id='DIR' Name='RoomlerTestProgram'>
+        <Component Id='C' Guid='4B9E6D02-5C7A-4E18-A3F6-7B6F0B7A5379' Win64='yes'>
+          <File Id='P' Name='program.exe' Source='program.exe' KeyPath='yes' />
+        </Component>
+      </Directory></Directory>
+    </Directory>
+    <Feature Id='F' Level='1'><ComponentRef Id='C' /></Feature>
+    <CustomAction Id='BeforeStep' BinaryKey='Step' DllEntry='BeforeWait' Execute='deferred' Impersonate='no' Return='check' />
+    <CustomAction Id='ProgramStep' FileKey='P' ExeCommand='' Execute='deferred' Impersonate='no' Return='ignore' />
+    <CustomAction Id='AfterStep' BinaryKey='Step' DllEntry='AfterWait' Execute='deferred' Impersonate='no' Return='check' />
+    <InstallExecuteSequence>
+      <Custom Action='BeforeStep' After='InstallFiles'>NOT Installed OR REINSTALL</Custom>
+      <Custom Action='ProgramStep' After='BeforeStep'>NOT Installed OR REINSTALL</Custom>
+      <Custom Action='AfterStep' After='ProgramStep'>NOT Installed OR REINSTALL</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

@@ -5,7 +5,8 @@
 //!
 //! There are two: one that is installed while its `roomlerd.exe` waits
 //! ([`crate::held_files`]), and one that failed here and is left alone
-//! ([`crate::held_release`]). On a per-Machine Windows install the desktop app and a
+//! ([`crate::held_release`]). And while an install of ours is at work it installs
+//! nothing else ([`installing`], #5379). On a per-Machine Windows install the desktop app and a
 //! plain `self-update` run as the signed-in person. Windows refuses them the look at
 //! the file, and the folder with the service's record. Both then read as "an update is
 //! available", and the install a click started took the device offline for nothing. So
@@ -47,7 +48,9 @@ pub(crate) async fn here() -> Option<UpdateHoldsInfo> {
         let itself = crate::updater::updates_itself();
         let waiting = crate::held_files::waiting_here();
         let running = env!("CARGO_PKG_VERSION");
-        Some(holds(running, itself, waiting, store.records(), closed))
+        let mut said = holds(running, itself, waiting, store.records(), closed);
+        said.holds.extend(installing());
+        Some(said)
     };
     #[cfg(test)]
     let look = tests::on_this_threads_device(look);
@@ -119,6 +122,17 @@ fn holds(
     }
 }
 
+/// #5379 — the install of ours that is at work now, as a hold: until it is over nothing
+/// else is installed. `None` where none is.
+pub(crate) fn installing() -> Option<UpdateHold> {
+    crate::post_install::our_install().map(|ours| UpdateHold {
+        why: ours.sentence(),
+        version: ours.version,
+        state: UpdateHold::INSTALLING.into(),
+        ..Default::default()
+    })
+}
+
 /// What the running daemon says, asked once by a process that cannot tell itself: a
 /// person's, without administrator rights, on a per-Machine install. `None` for every
 /// other process, and where no daemon answers in time or it is older than the question.
@@ -177,6 +191,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::held_files::{DeviceForTest, Hold};
     use crate::held_release::Cause;
+    use crate::post_install::{AtWorkHere, OurInstall};
     use tunnel_core::localapi::{
         ClientPeer, FlowInfo, LocalApiState, NodeStatus, PeerInfo, Scope, serve_connection_scoped,
     };
@@ -186,9 +201,11 @@ pub(crate) mod tests {
         look: impl FnOnce() -> T + Send + 'static,
     ) -> impl FnOnce() -> T + Send + 'static {
         let (device, store) = (DeviceForTest::here(), Store::for_test());
+        let at_work = AtWorkHere::seen();
         move || {
             DeviceForTest::set(device);
             Store::set_for_test(store);
+            let _at_work = AtWorkHere::on(at_work);
             look()
         }
     }
@@ -408,6 +425,40 @@ pub(crate) mod tests {
             let info = holds(running, true, None, records, false);
             assert_eq!(info.holds, [], "{running}");
         }
+    }
+
+    /// #5379 — while an install of ours is at work it holds every release, in a sentence
+    /// of its own, beside what is held for good.
+    #[tokio::test]
+    async fn an_install_at_work_holds_every_release() {
+        struct NoStore;
+        impl Drop for NoStore {
+            fn drop(&mut self) {
+                Store::set_for_test(None);
+            }
+        }
+        let dir = tempfile::tempdir().expect("a folder");
+        let store = Store::at(dir.path());
+        failed_twice(&store, &["99.0.2"]);
+        let _no_store = NoStore;
+        Store::set_for_test(Some(store));
+        let said = here().await.expect("an answer");
+        assert_eq!((said.installing(), said.of("99.0.3")), (None, None));
+
+        let at_work = OurInstall {
+            version: "99.0.1".into(),
+            began_unix: 1_800_000_000,
+        };
+        let _at_work = AtWorkHere::on(Some(at_work.clone()));
+        let said = here().await.expect("an answer");
+        let hold = said.installing().expect("at work");
+        assert_eq!(hold.version, "99.0.1");
+        assert_eq!(hold.why, at_work.sentence());
+        assert!(!hold.waits_for_restart());
+        for release in ["99.0.1", "99.0.2", "99.0.3"] {
+            assert_eq!(said.of(release), Some(hold), "{release}");
+        }
+        assert_eq!(said.holds.len(), 2, "{said:?}");
     }
 
     /// One release is never both: a record that is over with the release that waits is

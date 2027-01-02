@@ -5297,7 +5297,7 @@ org or a device that sets nothing.
 | | The org's switch (P2a) | The device's floor (P2b) |
 |---|---|---|
 | Stored in | `TenantSettings.rc_session` ([`tenant.rs:116`](../crates/db/src/models/tenant.rs#L116)) | `rc_clipboard`, `rc_files`, `rc_audio` in the device's `config.toml` |
-| Set through | `GET`/`PUT /api/tenant/{tid}/rc-session-policy` ([`session_policy.rs:85`](../crates/modules/remote/src/session_policy.rs#L85), [`:109`](../crates/modules/remote/src/session_policy.rs#L109)); `PUT` needs `MANAGE_TENANT`, is partial, and reads values strictly. The org settings card "Remote session features" | the LocalAPI, from **the person at the console only** ([`localapi/src/lib.rs:3939`](../crates/localapi/src/lib.rs#L3939), the `CONSOLE_PERSON_KEYS` entries since #2871); live, no restart |
+| Set through | `GET`/`PUT /api/tenant/{tid}/rc-session-policy` ([`session_policy.rs:85`](../crates/modules/remote/src/session_policy.rs#L85), [`:109`](../crates/modules/remote/src/session_policy.rs#L109)); `PUT` needs `MANAGE_TENANT`, is partial, and reads values strictly. The org settings card "Remote session features" | the LocalAPI, from **the person at the console only** ([`localapi/src/lib.rs:3956`](../crates/localapi/src/lib.rs#L3956), the `CONSOLE_PERSON_KEYS` entries since #2871); live, no restart |
 | Pushable by a server | — | **never**: absent from `DesiredConfig`, so a compromised server cannot switch back on what the owner switched off |
 | Reaches the session | in `rc:request.session_policy`, only when it restricts anything | advertised in `AgentCaps.session_policy` ([`models.rs:694`](../crates/remote_control/src/models.rs#L694)) and re-announced on the heartbeat when it changes |
 
@@ -7797,7 +7797,7 @@ session not yet live, and an external one, end as before FR-138.
 | What ends it | What the device does | Proven by |
 |---|---|---|
 | a stop or a restart | the `Shutdown` arm closes every peer | `arm_shutdown_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2414`); `a_terminal_exit_closes_kept_sessions_too` (`:2989`) |
-| an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:12708`) |
+| an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:12771`) |
 | sleep, a resume from suspend | the `Sleep` and `ResumeFromSuspend` arms close every peer. A pause of at least 120 s, measured at the RX deadline, is read as a resume (M2) | `arm_sleep_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2415`); `arm_resume_from_suspend_closes_every_peer` (`:2416`); `the_rx_deadline_reads_a_long_pause_as_a_resume_from_suspend` (`:3236`) |
 | `rc:goodbye`, a key rotation | the `Goodbye` and `KeyRotated` arms close every peer | `arm_goodbye_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2429`); `arm_key_rotated_closes_every_peer` (`:2430`) |
 | a token refused at the next dial | every peer closes, kept ones included | `a_refused_token_closes_every_peer_kept_ones_included` (`agents/roomlerd/src/session_table.rs:2977`); `a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_session_ends` (`crates/tests/src/rc_resume_claim_tests.rs:1180`) |
@@ -11662,8 +11662,8 @@ reports and which process reads it where, see
 | `SucceededVerified` | The new binary answers the expected version: by the watcher's probe, or, when the watcher left no verdict, by the next daemon being that version | 0 or 3010, or none when nobody read it |
 | `SucceededUnverified` | The installer went through and the probe did not confirm the version. The note says what it saw | 0 or 3010 |
 | `InstallerFailed` | The installer exited with anything else, or it was gone before its exit could be read and the expected version is not on disk | the code, or none |
-| `Timeout` | The installer did not exit within the budget, on Windows after a kill and a retry | none |
-| `WatcherStopped` | Nothing wrote a verdict in the watcher's whole life, 25 min, and this daemon is not the expected version | none |
+| `Timeout` | The installer did not exit within the budget; on Windows the second try did not either, or there could be none | none |
+| `WatcherStopped` | Nothing wrote a verdict in the watcher's whole life, 25 min and on Windows 2 h, and this daemon is not the expected version | none |
 
 ⚠️ **A process gone before the wait has no exit code.** A refused MSI is
 over in under a second and the watcher starts after it, so `OpenProcess`
@@ -11725,7 +11725,7 @@ console with such a process is stand-in D. With the launcher's daemon
 (`roomlerdw.exe`) the record reached `SucceededVerified`, with no event 10002.
 Since #4302 a watcher the updater stages in its own staging folder is stand-in C:
 everything the copy loads sits beside it, and `CREATE_NO_WINDOW` alone gives it a
-console of its own (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs:3285`).
+console of its own (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs:3306`).
 Read on per-Machine hops ([the cells](https://github.com/gjovanov/roomler-ai/issues/4302#issuecomment-7099732479)):
 from the released 0.4.233 the installer's second Restart Manager session named the
 staged watcher (event 10002, application type console) and ended it before its verdict;
@@ -11734,17 +11734,28 @@ wrote its verdict and ran its service check ([update-outcome.md](update-outcome.
 
 **Each attempt keeps its own MSI log (#2107).** The verbose `/l*v` log
 exists to name the action a wedged run stopped in, and the watcher's
-wedge recovery retries the same staged installer. `/l*v` truncates, so
+second try runs the same staged installer. `/l*v` truncates, so
 the retry used to erase the one record of where the first attempt
 wedged.
 
 | Log | Written by | Lives |
 |---|---|---|
-| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2251`) | next to the MSI, until the startup sweep removes the staging dir, 1 h or more later |
+| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2251`) | next to the MSI, until the startup sweep removes the staging dir, 3 h or more later |
 | `<msi>.2.log`, `<msi>.3.log` | each later attempt on the same path | the same |
-| `<log_dir>/msi-wedged.log` | the watcher, copied before its retry (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1138`) | until the next wedge moves it to `msi-wedged.prev.log` |
+| `<log_dir>/msi-wedged.log` | the watcher, a copy of the first attempt's (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1138`) | until the next wedge moves it to `msi-wedged.prev.log` |
 
 The record's `note` in `last-install.json` names the kept copy.
+
+**An installer that does not come to its end (#5379, #5196, Windows).** The
+watcher used to end every `msiexec.exe` on the computer after 10 min, also
+another program's. Now it waits up to 45 min while the `Roomler` service
+runs, and then ends only what belongs to our install, one process after the
+other: our client, the program or library step that hangs, and last the process of
+Windows Installer's service. What is at work is not ended, for up to 15 min more. Then it
+runs the package once more, and never ends that second try. In a per-user install
+without administrator rights it can end our client alone. The steps, what the record says and the way back
+(`ROOMLERD_WATCHER_ONLY_OURS=0`) are in
+[update-outcome.md](update-outcome.md#on-windows-an-install-that-does-not-come-to-its-end-5379-5196).
 
 **It must inherit no socket (#2836, Windows).** std's `Command` spawns
 with `bInheritHandles = TRUE`, so the watcher gets a copy of every
@@ -11769,7 +11780,9 @@ settles the `Roomler` SCM service (`post_install.rs`,
 QUERY_STATUS, waits out a STOP_PENDING / START_PENDING it did not
 cause, starts the service whenever it reads STOPPED (at most 3 starts),
 and believes RUNNING only once it has held for 15 s, all inside a 2 min
-budget. On a per-Machine hop the installer's Restart Manager session
+budget. While an install runs on the computer it starts nothing, for 3 min
+at most beside that budget (#5196). That is for each settle, and there are
+two where the watcher also registers the service or puts its mode back. On a per-Machine hop the installer's Restart Manager session
 could end the watcher before it got here, until #4302
 ([update-outcome.md](update-outcome.md) §3).
 
@@ -11986,12 +11999,12 @@ when digest is absent (pre-2024 releases or proxy that doesn't
 yet forward the field).
 
 **`updater::pin_version(tag)`**
-([`agents/roomlerd/src/updater.rs:1984`](../agents/roomlerd/src/updater.rs#L1984)) fetches one
+([`agents/roomlerd/src/updater.rs:1988`](../agents/roomlerd/src/updater.rs#L1988)) fetches one
 release by its tag, for the rollback and for an operator's pinned update (`rc:agent.update`). It
 looks the release up in the update feed on roomler.ai first (`/api/agent/latest-release`, or
 `ROOMLERD_UPDATE_URL`), the list the update check reads. Only when the feed cannot name the tag
 does it ask GitHub's by-tag endpoint, `https://api.github.com/repos/.../releases/tags/<tag>`, and
-it logs that fallback (#3818, `release_sources`, `:1828`). A tag can be missing from the feed
+it logs that fallback (#3818, `release_sources`, `:1832`). A tag can be missing from the feed
 because the feed lists only GitHub's newest page of releases (48 agent releases on 2026-11-13), or
 the feed can be down. A pinned lookup runs on one device, once per crash loop or once per pin, so
 there reaching the release counts for more than a single origin. Before #3818 it asked GitHub
@@ -12008,7 +12021,7 @@ again. That flag reads "handled" on Windows, where nothing is attempted.
 It is cleared by `record_clean_run_at`, so one sentinel per clean-run
 cycle. The rest depends on whether the installer here can go back at
 all (`updater::ROLLBACK_CAN_DOWNGRADE`,
-[`agents/roomlerd/src/updater.rs:1964`](../agents/roomlerd/src/updater.rs#L1964), #3289):
+[`agents/roomlerd/src/updater.rs:1968`](../agents/roomlerd/src/updater.rs#L1968), #3289):
 
 | Platform | What it does | Read |
 |---|---|---|
@@ -12330,7 +12343,9 @@ The fix is a per-worker **named stop event**
   — true only for `(true, true, false)` — where `update_in_flight()` reads the
   `update-attempt` marker `spawn_installer_with_watch` touches (rollbacks
   included) against `UPDATE_STOP_WINDOW` (10 min; the MSI's stop can lag the
-  spawn by minutes under EDR). A suppressed unenroll is logged by name. The gate
+  spawn by minutes under EDR). Past those 10 min the record of that install says it
+  (#5196, `post_install::an_install_may_stop_us`), for an installer that is slow or runs a
+  second time. A suppressed unenroll is logged by name. The gate
   is platform-neutral; Linux never needed it only because `dpkg -i` does not
   restart `roomlerd`.
 - **A per-user install has no host to signal it.** Since FR-97 P4d, the
@@ -12510,7 +12525,7 @@ sequenceDiagram
   the `Stop` arm (`supervisor.rs:2091`) before it gives up: if that pass ended an
   orphan, the supervisor respawns instead of stopping.
 - **How the orphan ends.** `TerminateProcess` through the handle it was read
-  with, waited on for up to 5 s (`terminate_and_wait`, `orphan.rs:353`).
+  with, waited on for up to 5 s (`terminate_and_wait`, `orphan.rs:358`).
   - Never its stop event: that is the OS-stop path, and an ephemeral device
     self-unenrolls on it.
   - One handle per process for the read and the kill, so a recycled pid is never

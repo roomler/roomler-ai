@@ -41,8 +41,8 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, GetLastError, INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_INVALID_PARAMETER, GetLastError, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -311,6 +311,11 @@ fn image_of(h: &OwnedHandle) -> Option<String> {
 /// only QUERY_LIMITED_INFORMATION). One call with the largest buffer the text
 /// can need, so there is no size probe.
 fn cmdline_of(h: &OwnedHandle) -> Option<String> {
+    command_line_of(h.raw())
+}
+
+/// [`cmdline_of`] through a live handle with at least that right.
+pub(crate) fn command_line_of(h: HANDLE) -> Option<String> {
     // u64 storage: the buffer starts with a UNICODE_STRING, which holds a pointer.
     let mut buf = vec![0u64; CMDLINE_BUF_BYTES.div_ceil(8)];
     let bytes = buf.len() * 8;
@@ -319,7 +324,7 @@ fn cmdline_of(h: &OwnedHandle) -> Option<String> {
     // buffer of `bytes` bytes.
     let status = unsafe {
         NtQueryInformationProcess(
-            h.raw(),
+            h,
             ProcessCommandLineInformation,
             buf.as_mut_ptr().cast(),
             bytes as u32,

@@ -1,0 +1,25 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- #5379: stands for our own package, in the test on GitHub's Windows runner
+     (src/post_install/stuck_install/on_windows_tests.rs, `on_the_real_installer`).
+     Its one library step waits or works as long as a file says; a repair runs it
+     again. -->
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Product Id='7B0C6A56-5D0F-4A7A-9C0C-2F5C0B7A5379' Name='Stuck install test, ours' Language='1033'
+           Version='1.0.0' Manufacturer='Roomler test' UpgradeCode='0E6B7A0E-0B7B-4F5E-8C7E-1F5C0B7A5379'>
+    <Package InstallerVersion='500' Compressed='yes' InstallScope='perMachine' />
+    <Media Id='1' Cabinet='a.cab' EmbedCab='yes' />
+    <Binary Id='Step' SourceFile='step.dll' />
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='ProgramFiles64Folder'><Directory Id='DIR' Name='RoomlerTestOurs'>
+        <Component Id='C' Guid='2C7A9F60-3E0B-4B1F-8C1D-5B3C0B7A5379' Win64='yes'>
+          <File Id='T' Name='ours.txt' Source='file.txt' KeyPath='yes' />
+        </Component>
+      </Directory></Directory>
+    </Directory>
+    <Feature Id='F' Level='1'><ComponentRef Id='C' /></Feature>
+    <CustomAction Id='OurStep' BinaryKey='Step' DllEntry='OurWait' Execute='deferred' Impersonate='no' Return='check' />
+    <InstallExecuteSequence>
+      <Custom Action='OurStep' After='InstallFiles'>NOT Installed OR REINSTALL</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

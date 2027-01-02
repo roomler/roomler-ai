@@ -2810,7 +2810,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
   `localapi_state.rs:615`, from `agents/roomlerd/src/app.rs:5744`); the
   constructor without one is test-only.
-- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1188`) is
+- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1193`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
   (`agents/roomlerd/src/signaling.rs:1152`); the server's last frame came at most

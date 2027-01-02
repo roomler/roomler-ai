@@ -150,13 +150,16 @@ exec roomlerd run
   (`updater::should_self_unenroll`, platform-neutral): an installer spawned
   within the last `UPDATE_STOP_WINDOW` (10 min — the `update-attempt` marker that
   `spawn_installer_with_watch` touches, rollbacks included) keeps the device
-  enrolled and logs why. An operator stop inside that window leaves the row to
+  enrolled and logs why. On Windows the record of that install does the same past the
+  10 min, for an installer that is slow or runs a second time: for 2 h from its start, and past them
+  while Windows Installer runs an install (#5196,
+  `post_install::an_install_may_stop_us`). An operator stop inside that window leaves the row to
   the reaper — which is what every Windows-service stop did before #1683.
 - **A perMachine MSI the updater did not launch still unenrolls**
   ([#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). Run by hand
   (`msiexec`), by `install.ps1`, by the setup wizard or by an RMM push, it writes
   no marker: the updater writes one right before it spawns the installer
-  ([`updater.rs:2164`](../agents/roomlerd/src/updater.rs#L2164)). Every run that
+  ([`updater.rs:2168`](../agents/roomlerd/src/updater.rs#L2168)). Every run that
   is not a full removal restarts the service through the SCM
   (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
   [`wix-perMachine/main.wxs:980-988`](../agents/roomlerd/wix-perMachine/main.wxs#L980-L988)),
@@ -228,10 +231,10 @@ flowchart LR
   row ([above](#the-ci--container-recipe),
   [#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). The
   auto-updater's own exit is the internal arm, which never unenrolls
-  ([`updater.rs:3679`](../agents/roomlerd/src/updater.rs#L3679)). A stop its
+  ([`updater.rs:3700`](../agents/roomlerd/src/updater.rs#L3700)). A stop its
   installer issues after that takes the OS-initiated arm, and the
   `update-attempt` marker written before the spawn is what keeps the row
-  ([`updater.rs:2164`](../agents/roomlerd/src/updater.rs#L2164)).
+  ([`updater.rs:2168`](../agents/roomlerd/src/updater.rs#L2168)).
 - **`service uninstall` does not stop the daemon, on purpose.** On a major
   upgrade, Windows Installer runs the old product's uninstall, which ran
   `service uninstall` from the outgoing binary (`UnregisterAutostart` in
@@ -331,7 +334,7 @@ and `ephemeral` (`updater::RunRow`, taken at
 `agents/roomlerd/src/app.rs:5268`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:604-610`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
-own row (`updater::stop_removal`, `:7827-7856`, at
+own row (`updater::stop_removal`, `:7848-7877`, at
 `agents/roomlerd/src/app.rs:6448-6476`):
 
 | The file at the stop | The stop removes |

@@ -757,7 +757,7 @@ impl LastRunEnd {
 /// | `SucceededVerified` | the installer exited 0 and the new binary's `--version` answered `expected_version` |
 /// | `SucceededUnverified` | the installer exited 0 but the version probe did not confirm it; `note` says what it saw |
 /// | `InstallerFailed` | the installer exited non-zero (`installer_exit_code`) |
-/// | `Timeout` | the installer did not exit within the watcher's budget (on Windows, not after the kill-and-retry either) |
+/// | `Timeout` | the installer did not exit within the watcher's budget; on Windows its second try did not either, or could not be made, and `note` says which |
 /// | `WatcherStopped` | nothing wrote a verdict in the watcher's whole life, and the daemon that settled the record is not the version it was for (#3302) |
 /// | `Unreadable` | a file is there and does not parse; `note` carries the error |
 ///
@@ -840,10 +840,15 @@ impl LastInstallStatus {
     pub const UNREADABLE: &'static str = "Unreadable";
 
     /// An `InProgress` record older than this never got its verdict. The
-    /// watcher has 10 min on the installer (twice on a Windows wedge retry)
-    /// and writes its verdict then, before it settles the Windows service. No
-    /// watcher still writes one for a record this old.
-    pub const STALE_AFTER_SECS: u64 = 25 * 60;
+    /// watcher has 10 min on the installer, and writes its verdict then. On
+    /// Windows it waits up to 55 min while the device is online, can end what
+    /// hangs and runs the package again (#5196), and settles the service after
+    /// its verdict. No watcher still writes one for a record this old.
+    pub const STALE_AFTER_SECS: u64 = if cfg!(target_os = "windows") {
+        2 * 60 * 60
+    } else {
+        25 * 60
+    };
 
     /// A record with no verdict yet — fresh or stale alike.
     pub fn in_progress(&self) -> bool {
@@ -2137,8 +2142,9 @@ pub enum Request {
     AskForUpdate,
     /// #5132 — the releases this daemon does not install now, and why: one that is
     /// installed while its `roomlerd.exe` waits, and one that is held back because it
-    /// failed here (#5125). A person's process on a per-Machine Windows install can
-    /// find out neither by itself: it may not ask for the file, and not read the
+    /// failed here (#5125). While one of its installs is at work, that one holds every
+    /// release (#5379). A person's process on a per-Machine Windows install can
+    /// find out none of it by itself: it may not ask for the file, and not read the
     /// service's record. The desktop app and `roomlerd self-update` ask before they
     /// offer or start an install. READ-ONLY and cheap: the record, a few registry reads,
     /// and one look at the file where a release waits. All of it is the disk's, so the
@@ -2183,7 +2189,8 @@ pub struct UpdateHold {
     #[serde(default)]
     pub version: String,
     /// [`Self::WAITS_FOR_RESTART`] or [`Self::HELD_BACK`], in the words that answer an
-    /// update push. A state its reader does not know still means: not now.
+    /// update push, or [`Self::INSTALLING`]. A state its reader does not know still
+    /// means: not now.
     #[serde(default)]
     pub state: String,
     /// For [`Self::WAITS_FOR_RESTART`]: whether another program has the old file open,
@@ -2201,6 +2208,9 @@ impl UpdateHold {
     pub const WAITS_FOR_RESTART: &'static str = "waits_for_restart";
     /// It failed on this device, which leaves it alone.
     pub const HELD_BACK: &'static str = "held_back";
+    /// #5379 — its install is at work on this device now, and nothing else is installed
+    /// until that is over, of whatever release.
+    pub const INSTALLING: &'static str = "installing";
     /// Another program has the old file open.
     pub const HELD: &'static str = "held";
     /// Nobody has: an install of this release puts the new one in.
@@ -2223,10 +2233,17 @@ impl UpdateHoldsInfo {
 
     /// What this daemon says of `version` where it does not install it now.
     pub fn of(&self, version: &str) -> Option<&UpdateHold> {
-        self.holds.iter().find(|hold| {
+        let of_it = |hold: &&UpdateHold| {
             let finishes = hold.state == UpdateHold::WAITS_FOR_RESTART && !hold.waits_for_restart();
             hold.version == version && !finishes
-        })
+        };
+        self.installing().or_else(|| self.holds.iter().find(of_it))
+    }
+
+    /// #5379 — the install that is at work now: it holds every release.
+    pub fn installing(&self) -> Option<&UpdateHold> {
+        let at_work = |hold: &&UpdateHold| hold.state == UpdateHold::INSTALLING;
+        self.holds.iter().find(at_work)
     }
 
     /// The installed release that waits for a restart of Windows.
@@ -11583,6 +11600,21 @@ mod tests {
             serde_json::from_str(r#"{"holds":[{"version":"0.4.256","state":"x","by":1}]}"#)
                 .unwrap();
         assert!(later.of("0.4.256").is_some() && later.waiting().is_none());
+        // #5379 — an install that is at work holds every release, a file that was let go
+        // too. A reader from before it knows that release, by the rule above.
+        let mut at_work = with(UpdateHold::FREE);
+        let being_installed = UpdateHold {
+            version: "0.4.257".into(),
+            state: UpdateHold::INSTALLING.into(),
+            why: "0.4.257 is being installed".into(),
+            ..Default::default()
+        };
+        at_work.holds.push(being_installed.clone());
+        for version in ["0.4.255", "0.4.256", "0.4.257", "0.4.258"] {
+            assert_eq!(at_work.of(version), Some(&being_installed), "{version}");
+        }
+        assert_eq!(at_work.waiting(), None);
+        assert_eq!(free.installing(), None);
         // Nothing held: said short, and an empty answer reads as that.
         assert_eq!(
             serde_json::to_string(&Response::UpdateHolds(UpdateHoldsInfo {
