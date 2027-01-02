@@ -3126,15 +3126,20 @@ mod tests {
     /// session anew every ~10 s. On the real capture stage, in a child of this
     /// test program for each way of the switch.
     ///
+    /// No clock decides it: the stage passes only once the wait stands in the
+    /// capture's facts, so a thread that stalls between the frame and the wait
+    /// makes no keepalive.
+    ///
     /// Red: in `capture::stage::Facts::moved`, the switch not asked (`0`
     /// sends nothing), or every wait left out (`1` sends keepalives).
     #[test]
     fn a_wait_that_nobody_is_told_of_keeps_the_keepalives() {
-        /// One frame, and then a display that is off.
-        struct Dark(Option<Frame>, bool);
+        /// One frame, and then a display that is off. It counts its asks.
+        struct Dark(Option<Frame>, bool, Arc<AtomicU64>);
         #[async_trait::async_trait]
         impl crate::capture::ScreenCapture for Dark {
             async fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
+                self.2.fetch_add(1, Ordering::Release);
                 tokio::time::sleep(Duration::from_millis(2)).await;
                 let frame = self.0.take();
                 self.1 = frame.is_none();
@@ -3181,8 +3186,9 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _in = rt.enter();
+        let asks = Arc::new(AtomicU64::new(0));
         let (_pump, capture) = crate::capture::stage::start(
-            Box::new(Dark(Some(frame_of(FHD.0, FHD.1)), false)),
+            Box::new(Dark(Some(frame_of(FHD.0, FHD.1)), false, Arc::clone(&asks))),
             30,
             "waits",
             Box::new(|_| {
@@ -3219,8 +3225,17 @@ mod tests {
             stall_watch: (false, Duration::from_secs(1)),
             capture_backend: "fake",
         });
-        let until = Instant::now() + Duration::from_millis(1500);
-        while Instant::now() < until {
+        // The third ask: what the second one waits for is published.
+        let from = Instant::now();
+        while asks.load(Ordering::Acquire) < 3 {
+            assert!(from.elapsed() < Duration::from_secs(60), "no third ask");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Where none may come, five keepalives' time; else until the first.
+        let told = crate::capture::waits_are_told();
+        let within = Duration::from_millis(if told { 1500 } else { 60_000 });
+        let from = Instant::now();
+        while from.elapsed() < within && stage.window.frames_keepalive == 0 {
             assert!(matches!(stage.pass(), Pass::Next));
         }
         assert_eq!(stage.window.frames_captured, 1, "the one frame");
