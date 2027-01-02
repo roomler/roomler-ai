@@ -9,12 +9,15 @@
 //!
 //! Lifecycle:
 //!
-//! 1. Server emits `ServerMsg::TunnelSdpOffer { session_id, sdp }`.
-//!    Agent's signaling loop calls
-//!    [`AgentTunnelPeer::accept_offer`] which constructs the peer,
-//!    installs the ICE-candidate forwarder, sets remote-describe,
-//!    generates the answer and ships it as `ClientMsg::TunnelSdpAnswer`,
-//!    ahead of every candidate of its own (#5224).
+//! 1. Server emits `ServerMsg::TunnelSdpOffer { session_id, sdp,
+//!    ice_servers }`. Agent's signaling loop calls
+//!    [`AgentTunnelPeer::accept_offer`] which constructs the peer
+//!    ([`peer_with`]), installs the ICE-candidate forwarder, sets
+//!    remote-describe, generates the answer and ships it as
+//!    `ClientMsg::TunnelSdpAnswer`, ahead of every candidate of its own
+//!    (#5224). The candidates follow as they are found: the exit's own
+//!    addresses at once, and where the offer brought ICE servers, its public
+//!    address and a relay's behind them (#5578).
 //! 2. Server trickles ICE via `ServerMsg::TunnelIce`. Agent calls
 //!    [`AgentTunnelPeer::add_remote_ice`] for each.
 //! 3. The DC pool opens (both ends pre-negotiated identical stream
@@ -74,8 +77,9 @@ pub struct AgentTunnelPeer {
 
 impl AgentTunnelPeer {
     /// Build the peer + accept the SDP offer + generate an SDP answer
-    /// in one step. `ice_servers` is forwarded verbatim from the
-    /// server's `TunnelOpened` (the server collects them centrally).
+    /// in one step. `ice_servers` is what the server sent with the offer
+    /// (#5578): none from an older server, for a repeated offer, or where no
+    /// tunnel policy admits the opener toward this device.
     /// `outbound_tx` is the agent's WS outbound channel — the peer
     /// uses it to trickle local ICE candidates back to the server.
     /// `reap_tx` is the org loop's [`super::reap`] channel — where the
@@ -91,18 +95,10 @@ impl AgentTunnelPeer {
         reap_tx: ReapSender,
         gather: Gather,
     ) -> Result<(Self, String), PeerError> {
-        let rtc_ice_servers: Vec<RTCIceServer> = ice_servers
-            .into_iter()
-            .map(|s| RTCIceServer {
-                urls: s.urls,
-                username: s.username.unwrap_or_default(),
-                credential: s.credential.unwrap_or_default(),
-            })
-            .collect();
         // #4500, #4631 — where the loop says, and loopback in this crate's
         // tests whatever it says.
-        let peer =
-            Arc::new(TunnelPeer::new_with(rtc_ice_servers, crate::test_net::gather(gather)).await?);
+        let gather = crate::test_net::gather(gather);
+        let peer = Arc::new(peer_with(session_id, ice_servers, gather).await?);
 
         // Trickle local candidates → outbound channel as
         // `rc:tunnel.ice`. Drop is fine on a closed channel — means
@@ -377,6 +373,33 @@ impl AgentTunnelPeer {
     }
 }
 
+/// #5578 — the exit's peer, which gathers with `ice_servers`. The library
+/// refuses the whole peer for one entry it cannot read (a URL, a relay with no
+/// name), so a refused list is left out: the exit then offers the addresses of
+/// its own interfaces, as it does when the server sent no list.
+async fn peer_with(
+    session_id: ObjectId,
+    ice_servers: Vec<IceServer>,
+    gather: Gather,
+) -> Result<TunnelPeer, PeerError> {
+    let listed = ice_servers.len();
+    let ice_servers = ice_servers
+        .into_iter()
+        .map(|s| RTCIceServer {
+            urls: s.urls,
+            username: s.username.unwrap_or_default(),
+            credential: s.credential.unwrap_or_default(),
+        })
+        .collect();
+    match TunnelPeer::new_with(ice_servers, gather).await {
+        Err(e) if listed > 0 => {
+            warn!(%session_id, listed, %e, "tunnel: the session's ICE servers were refused; the exit offers its own addresses alone");
+            TunnelPeer::new_with(Vec::new(), gather).await
+        }
+        built => built,
+    }
+}
+
 /// #4891 — the wait behind [`AgentTunnelPeer::wait_pool_ready`], generic over
 /// the check of the pool (`is_open`) so a test can open the pool exactly
 /// between the check and the wait. `true` at once when `is_open` says so;
@@ -412,6 +435,9 @@ where
     // `close` clears them, and a closed pool is not ready.
     is_open().await
 }
+
+#[cfg(test)]
+mod ice_tests;
 
 /// #4891 — `wait_ready`'s order, in virtual time, where a wake-up the wait
 /// misses shows as its whole timeout passing at once. `Pool` stands in for the
