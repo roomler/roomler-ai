@@ -551,6 +551,205 @@ async fn the_member_cap_gates_the_admin_add_path() {
     );
 }
 
+/// An open invite of `t`: its code. `max_uses` as given, `None` for no limit.
+async fn open_invite(app: &TestApp, t: &SeededTenant, max_uses: Option<u32>) -> String {
+    let r = app
+        .auth_post(
+            &format!("/api/tenant/{}/invite", t.tenant_id),
+            &t.admin.access_token,
+        )
+        .json(&serde_json::json!({ "max_uses": max_uses }))
+        .send()
+        .await
+        .expect("create invite failed");
+    assert_eq!(r.status(), 201, "the invite");
+    let invite: Value = r.json().await.unwrap();
+    invite["code"].as_str().expect("code").to_string()
+}
+
+async fn invite_row(app: &TestApp, code: &str) -> bson::Document {
+    app.db
+        .collection::<bson::Document>("invites")
+        .find_one(doc! { "code": code })
+        .await
+        .unwrap()
+        .expect("the invite row")
+}
+
+/// Its stored number of uses, whichever integer type holds it.
+async fn uses(app: &TestApp, code: &str) -> i64 {
+    match invite_row(app, code).await.get("use_count") {
+        Some(Bson::Int32(n)) => i64::from(*n),
+        Some(Bson::Int64(n)) => *n,
+        other => panic!("use_count: {other:?}"),
+    }
+}
+
+async fn members(app: &TestApp, tenant_id: &str) -> u64 {
+    app.db
+        .collection::<bson::Document>("tenant_members")
+        .count_documents(doc! { "tenant_id": ObjectId::parse_str(tenant_id).unwrap() })
+        .await
+        .unwrap()
+}
+
+async fn sign_up_with(app: &TestApp, name: &str, code: &str) -> reqwest::Response {
+    app.client
+        .post(app.url("/api/auth/register"))
+        .json(&serde_json::json!({
+            "email": format!("{name}@outside.test"),
+            "username": name,
+            "display_name": name,
+            "password": "Person123!",
+            "invite_code": code,
+        }))
+        .send()
+        .await
+        .expect("register failed")
+}
+
+/// Both ways to redeem an invite stop at the cap: accepting it, and signing up
+/// with its code. Neither spends the invite.
+#[tokio::test]
+async fn the_member_cap_gates_both_ways_to_redeem_an_invite() {
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("planinv").await;
+    set_plan(&app, &t.tenant_id, "free", "enforce").await;
+    let code = open_invite(&app, &t, None).await;
+
+    // Control: one seat is free, and a sign-up with the code takes it.
+    fill_members(&app, &t.tenant_id, 9).await;
+    let r = sign_up_with(&app, "planinv_tenth", &code).await;
+    assert_eq!(r.status(), 201);
+    let body: Value = r.json().await.unwrap();
+    assert!(body.get("invite_refused").is_none(), "let in: {body}");
+    assert_eq!(members(&app, &t.tenant_id).await, 10);
+    assert_eq!(uses(&app, &code).await, 1);
+
+    let r = sign_up_with(&app, "planinv_eleventh", &code).await;
+    assert_eq!(r.status(), 201, "the account itself is created");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        members(&app, &t.tenant_id).await,
+        10,
+        "a sign-up must not take an 11th seat"
+    );
+    assert_eq!(body["invite_refused"], true, "and is told so: {body}");
+
+    let outsider = app
+        .register_user(
+            "outsider@planinv.test",
+            "planinv_outsider",
+            "Outsider",
+            "Outsider123!",
+            None,
+            None,
+        )
+        .await;
+    let r = app
+        .auth_post(
+            &format!("/api/invite/{code}/accept"),
+            &outsider.access_token,
+        )
+        .send()
+        .await
+        .expect("accept failed");
+    assert_eq!(r.status(), 403, "the accept route refuses the 11th seat");
+    assert_eq!(members(&app, &t.tenant_id).await, 10);
+    assert_eq!(uses(&app, &code).await, 1, "a refusal spends nothing");
+}
+
+/// An invite for one person lets in one person, however many redeem it at the
+/// same moment and by whichever way.
+#[tokio::test]
+async fn an_invite_for_one_lets_in_one_of_many_at_once() {
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("planrace").await;
+    set_plan(&app, &t.tenant_id, "business", "enforce").await;
+    let before = members(&app, &t.tenant_id).await;
+    let code = open_invite(&app, &t, Some(1)).await;
+
+    let mut people = Vec::new();
+    for i in 0..8 {
+        people.push(
+            app.register_user(
+                &format!("racer{i}@planrace.test"),
+                &format!("planrace_{i}"),
+                "Racer",
+                "Racer123!",
+                None,
+                None,
+            )
+            .await,
+        );
+    }
+    let path = format!("/api/invite/{code}/accept");
+    let accepts = people
+        .iter()
+        .map(|p| app.auth_post(&path, &p.access_token).send());
+    let names: Vec<String> = (0..4).map(|i| format!("planrace_new_{i}")).collect();
+    let sign_ups = names.iter().map(|n| sign_up_with(&app, n, &code));
+    let (accepted, signed_up) = futures::join!(
+        futures::future::join_all(accepts),
+        futures::future::join_all(sign_ups)
+    );
+
+    assert_eq!(
+        members(&app, &t.tenant_id).await,
+        before + 1,
+        "one use, one new member"
+    );
+    let mut let_in = 0;
+    for r in accepted {
+        let_in += usize::from(r.expect("accept failed").status().is_success());
+    }
+    for r in signed_up {
+        assert_eq!(r.status(), 201, "every account is created");
+        let body: Value = r.json().await.unwrap();
+        let_in += usize::from(body.get("invite_refused").is_none());
+    }
+    assert_eq!(let_in, 1, "and one answer says so");
+    assert_eq!(uses(&app, &code).await, 1);
+}
+
+/// A use given back makes the invite it exhausted usable again, and never
+/// brings back one that was revoked.
+#[tokio::test]
+async fn a_use_given_back_reopens_the_invite_it_exhausted() {
+    use roomler_ai_services::dao::invite::InviteDao;
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("planback").await;
+    let dao = InviteDao::new(&app.db);
+
+    let code = open_invite(&app, &t, Some(1)).await;
+    let id = invite_row(&app, &code).await.get_object_id("_id").unwrap();
+    dao.increment_use_count(id).await.expect("the one use");
+    assert_eq!(
+        invite_row(&app, &code).await.get_str("status"),
+        Ok("exhausted")
+    );
+    dao.increment_use_count(id).await.expect_err("no second");
+    dao.release_use(id).await.expect("given back");
+    assert_eq!(
+        invite_row(&app, &code).await.get_str("status"),
+        Ok("active")
+    );
+    assert_eq!(uses(&app, &code).await, 0);
+    dao.increment_use_count(id).await.expect("usable again");
+
+    let code = open_invite(&app, &t, Some(2)).await;
+    let id = invite_row(&app, &code).await.get_object_id("_id").unwrap();
+    dao.increment_use_count(id).await.expect("a use");
+    dao.revoke(id, ObjectId::parse_str(&t.tenant_id).unwrap())
+        .await
+        .expect("revoked");
+    dao.release_use(id).await.expect("given back");
+    assert_eq!(
+        invite_row(&app, &code).await.get_str("status"),
+        Ok("revoked")
+    );
+}
+
 // ── Self-hosting: no plans sold, no limits held ─────────────────────
 
 /// FR-115 — a server without the hosted `saas` module sells no plans, so no

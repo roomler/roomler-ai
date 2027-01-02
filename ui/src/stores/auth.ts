@@ -117,6 +117,8 @@ export const useAuthStore = defineStore('auth', () => {
         access_token?: string
         user?: User
         invite_tenant?: { tenant_id: string; tenant_name: string; tenant_slug: string }
+        /** The account exists, but the invite it came with was refused. */
+        invite_refused?: boolean
         /** The no-session path's "check your email" (production). */
         message?: string
       }>('/auth/register', body)
