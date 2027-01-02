@@ -1,0 +1,32 @@
+# Throwaway: the cells for a direct path that goes dark right behind its handshake, first on
+# master's code (red), then with the mend (green), then the mend without each of its conditions.
+# No secret, no cache, no artifact. Not for master.
+name: lab pair goes dark
+on:
+  push:
+    branches: ["lab/pair-goes-dark"]
+permissions:
+  contents: read
+concurrency:
+  group: lab-pair-goes-dark
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_MIN_STACK: "8388608"
+jobs:
+  cells:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with: { components: "rustfmt, clippy" }
+      - name: red, green, and each condition
+        run: python3 -I lab/pair-goes-dark/run.py
+      - name: the mend's format and clippy
+        if: ${{ !cancelled() }}
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets --locked -- -D warnings

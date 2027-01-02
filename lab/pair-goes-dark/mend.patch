@@ -1,0 +1,93 @@
+diff --git a/crates/tunnel-core/src/overlay/runtime/establish.rs b/crates/tunnel-core/src/overlay/runtime/establish.rs
+index eb1b0c24e2..4e56c37937 100644
+--- a/crates/tunnel-core/src/overlay/runtime/establish.rs
++++ b/crates/tunnel-core/src/overlay/runtime/establish.rs
+@@ -801,7 +801,22 @@ impl OverlayRuntime {
+                 self.book_lost_data(&nid, &e, now)
+             } else {
+                 self.shadow(|s| s.mon.on_death(&nid, tier, reason, mbb, now));
+-                "own-penalty"
++                // A path that went dark right behind its handshake is remembered too. What the
++                // give-up itself costs stays as it is: nothing where the question went
++                // unanswered, else 60 s.
++                let unanswered = tier.is_direct() && reason == DeathReason::RekeyUnanswered;
++                let stale = tier.is_direct() && reason == DeathReason::RxStale;
++                let from_major = e.poke.is_some_and(|p| p.from_major);
++                if self.data_proof
++                    && (one_way || stale || (unanswered && !from_major))
++                    && super::follow::went_dark_at_once(&e)
++                {
++                    self.remember_address(&nid, &e, now)
++                } else if unanswered {
++                    "nothing"
++                } else {
++                    "own-penalty"
++                }
+             };
+             self.shadow(|s| {
+                 // Stage 2 — a RekeyUnanswered death deliberately books NO
+@@ -857,7 +872,7 @@ impl OverlayRuntime {
+                     // direct re-upgrade of the same pair).
+                     warn!(
+                         peer = %nid, tier = tier_name,
+-                        from_major = e.poke.is_some_and(|p| p.from_major),
++                        from_major = e.poke.is_some_and(|p| p.from_major), booked,
+                         "overlay: established direct carrier failed active revalidation (forced rekey unanswered — path filtered / VPN / NAT rebind?) — rebuilding via relay"
+                     );
+                 } else if reason == DeathReason::RxStale {
+@@ -885,7 +900,7 @@ impl OverlayRuntime {
+                             paused.as_secs()
+                         ),
+                         None => warn!(
+-                            peer = %nid, tier = tier_name,
++                            peer = %nid, tier = tier_name, booked,
+                             "overlay: established direct carrier went silent (no keepalive within the rx-stale deadline — peer roamed / NAT rebind / path died) — rebuilding via relay"
+                         ),
+                     }
+diff --git a/crates/tunnel-core/src/overlay/runtime/follow.rs b/crates/tunnel-core/src/overlay/runtime/follow.rs
+index 7c9178b028..485bbb8205 100644
+--- a/crates/tunnel-core/src/overlay/runtime/follow.rs
++++ b/crates/tunnel-core/src/overlay/runtime/follow.rs
+@@ -151,6 +151,21 @@ pub(super) fn only_handshakes_pass(wg: &WgDevice, e: &Installed) -> bool {
+         && !wg.peer_brought_data(&e.pubkey)
+ }
+ 
++/// A direct carrier that brought nothing later than this after it went in never carried the
++/// pair: two sweeps, so that what came with the latch itself has been looked at.
++const DARK_AT_ONCE: Duration = Duration::from_secs(2 * FALLBACK_TICK.as_secs());
++
++/// This end gives the direct carrier `e` up, because nothing comes back on it. Did the path
++/// go dark right behind its handshake ([`DARK_AT_ONCE`])?
++///
++/// A carrier that worked and then died says nothing of the next dial, which is the repair. This
++/// one never worked, and its latch took the strikes of the dial before away. So without a
++/// memory of the address each dial is the first one: dark for 45 to 55 s in every two minutes
++/// or so, and for about 20 s in every 80 to 110 s where the pair is in use.
++pub(super) fn went_dark_at_once(e: &Installed) -> bool {
++    e.last_rx_at.saturating_duration_since(e.since) <= DARK_AT_ONCE
++}
++
+ /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
+ /// The entry's `since` is when the follow began.
+ #[derive(Clone)]
+@@ -298,8 +313,19 @@ impl OverlayRuntime {
+         now: Instant,
+     ) -> &'static str {
+         let mbb = crate::overlay::direct::make_before_break_enabled();
++        self.shadow(|s| s.mon.on_death(nid, e.tier, DeathReason::OneWay, mbb, now));
++        self.remember_address(nid, e, now)
++    }
++
++    /// The address that the direct carrier `e` went to lost what was sent on it. Returns
++    /// whether it is held for that now, for the log line.
++    pub(super) fn remember_address(
++        &self,
++        nid: &ObjectId,
++        e: &Installed,
++        now: Instant,
++    ) -> &'static str {
+         let held = self.shadow(|s| {
+-            s.mon.on_death(nid, e.tier, DeathReason::OneWay, mbb, now);
+             e.carrier_dst
+                 .is_some_and(|dst| s.mon.on_lost_data(nid, e.tier, dst.ip(), e.initiated, now))
+         });
