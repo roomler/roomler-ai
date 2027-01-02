@@ -41,8 +41,8 @@ use crate::capture::ScreenCapture;
 use crate::encode::controller::{OpenerGrace, RateLaw, SessionController, Stepped};
 use crate::encode::plan::{Plan, PlanCell, PlanKnobs};
 use crate::encode::stage::{
-    DcSinkPort, DropWhy, EVENT_DEPTH, EncodeStage, Encoded, FrameSource, GateSkip, Parts,
-    StageWindow, Taken, WINDOW_EVERY,
+    DcSinkPort, DropWhy, EVENT_DEPTH, EncodeStage, Encoded, GateSkip, Parts, StageWindow,
+    WINDOW_EVERY,
 };
 use crate::encode::stage_vp9::{VpxOpener, VpxSession, VpxTelemetry};
 use crate::media_sink::DcSink;
@@ -344,70 +344,7 @@ pub(super) fn capture_stage(
 /// `gate`'s ask would be a second one, and it needs a last reading the pass
 /// does not own. `lock_overlay::warm` reads its bench switch before the
 /// stage's thread starts, so its first read and its line stay off the pass.
-struct LockOverlay<F> {
-    inner: F,
-    holds: Arc<AtomicBool>,
-    /// The capture the overlay stands in for, while the overlay is what this
-    /// source last handed: an unlock onto a still screen re-feeds it. `None`
-    /// once a capture is handed as it is. Moved here, never copied.
-    beneath: Option<Arc<crate::capture::Frame>>,
-}
-
-impl<F: FrameSource> FrameSource for LockOverlay<F> {
-    fn take(&mut self, deadline: Instant) -> Taken {
-        match self.inner.take(deadline) {
-            Taken::Frame(frame, at, motion) => {
-                let holds = self.holds.load(Relaxed);
-                let frame = Arc::new(frame);
-                self.beneath = holds.then(|| Arc::clone(&frame));
-                // CPY-16 (#5011): the one overlay gate. `over` hands back the
-                // same `Arc` when the lock does not hold and a fresh one when
-                // it does, this source's only reference either way, so the
-                // unwrap never copies.
-                let frame = crate::lock_overlay::over(frame, holds);
-                let frame = Arc::try_unwrap(frame).unwrap_or_else(|a| (*a).clone());
-                Taken::Frame(frame, at, motion)
-            }
-            other => other,
-        }
-    }
-    /// The lock decides the keepalive too. `kept` is the overlay while
-    /// `beneath` holds the capture under it, else the capture itself.
-    fn keepalive(&mut self, kept: Arc<crate::capture::Frame>) -> Arc<crate::capture::Frame> {
-        let holds = self.holds.load(Relaxed);
-        match (holds, self.beneath.take()) {
-            // Locked, the overlay already up: the same overlay again.
-            (true, Some(beneath)) => {
-                self.beneath = Some(beneath);
-                kept
-            }
-            // A lock with no new frame: the overlay, at the kept frame's dims.
-            (true, None) => {
-                let overlay = crate::lock_overlay::over(Arc::clone(&kept), true);
-                self.beneath = Some(kept);
-                overlay
-            }
-            // An unlock onto a still screen: the capture under the overlay.
-            (false, Some(beneath)) => beneath,
-            (false, None) => kept,
-        }
-    }
-    fn set_output_cap(&mut self, cap: Option<(u32, u32)>) {
-        self.inner.set_output_cap(cap);
-    }
-    fn waiting(&self) -> bool {
-        self.inner.waiting()
-    }
-    fn hold(&self) {
-        self.inner.hold();
-    }
-    fn pace(&self, paced: Option<u32>) {
-        self.inner.pace(paced);
-    }
-    fn due(&self, due: Option<Instant>) {
-        self.inner.due(due);
-    }
-}
+use super::encode_stage::LockOverlay;
 
 /// The telemetry's totals at the last heartbeat: the line carries deltas.
 #[derive(Debug, Default)]
@@ -1091,6 +1028,7 @@ mod two_clocks;
 mod tests {
     use super::*;
     use crate::capture::{Frame, FrameData};
+    use crate::encode::stage::{FrameSource, Taken};
 
     /// A source that hands one frame, then nothing.
     struct One(Option<Frame>);
@@ -2027,6 +1965,7 @@ mod tests {
             &rest[..rest.find("\n}\n").expect("the block's end")]
         }
         let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
+        let shell = include_str!("encode_stage.rs").replace("\r\n", "\n");
         let backend = include_str!("../encode/stage_vp9.rs").replace("\r\n", "\n");
         // #5009 review m1 (CPY-16): `LockOverlay` runs `lock_overlay::over`
         // and `produce_with` on the pass. The padlock's painter is pixels;
@@ -2037,7 +1976,7 @@ mod tests {
         // Built, so this cell's own text does not match them.
         let blocks = [
             (
-                &here,
+                &shell,
                 ["impl<F: FrameSource> FrameSource for ", "LockOverlay<F> {"].concat(),
             ),
             (
