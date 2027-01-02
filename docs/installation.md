@@ -2372,7 +2372,7 @@ flowchart LR
 
 | What | How |
 |---|---|
-| Who makes it | `service install --as-service`, so `RegisterService` in every install, update and repair, and the same command by hand |
+| Who makes it | `service install --as-service`, so `RegisterService` in every install, update and repair, and the same command by hand. Once written, the task is looked at again: one that is not the system's, or that cannot be read, is deleted, the step's log says so, and the next update tries again |
 | Who removes it | `service uninstall --as-service`, so `UnregisterService` in an uninstall, before the service goes |
 | What it hears | in the System log, event 7000 of the Service Control Manager with our display name and error 1053. Nothing else |
 | What it runs | `C:\Windows\System32\sc.exe start Roomler`, as SYSTEM, on battery too. No program or script of ours |

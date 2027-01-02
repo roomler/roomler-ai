@@ -142,6 +142,11 @@ trait Tasks {
 /// The old one is read first, so that one that is off stays off. One that cannot be
 /// read is left as it is. Another account's is deleted first: written over, it would
 /// keep that account's rights to it.
+///
+/// Then the task is looked at again, after a write that failed too: a `schtasks` that
+/// was ended may have written it. One that is the system's stays, on or off as it is
+/// by then. Any other, and one that cannot be read, is deleted. The answer is then an
+/// error that says what stood there and whether it is gone; the next update tries again.
 fn make_in(tasks: &mut impl Tasks, sc: &Path) -> Result<bool> {
     let on = match tasks.find().context("reading the task that is there")? {
         Found::Nothing => true,
@@ -153,8 +158,23 @@ fn make_in(tasks: &mut impl Tasks, sc: &Path) -> Result<bool> {
             true
         }
     };
-    tasks.make(&definition(sc, on))?;
-    Ok(on)
+    let written = tasks.make(&definition(sc, on));
+    let stands = match tasks.find() {
+        Ok(Found::Ours { on }) => return written.map(|()| on),
+        Ok(Found::Nothing) => {
+            return written.and_then(|()| bail!("no task stands there after it was written"));
+        }
+        Ok(Found::Anothers) => "another account's task".to_string(),
+        Err(e) => format!("a task that cannot be read ({e:#})"),
+    };
+    let said = match tasks.delete() {
+        Ok(()) => format!("{stands} stood there after the write, and is deleted"),
+        Err(e) => format!("{stands} stands there after the write, and could not be deleted: {e:#}"),
+    };
+    match written {
+        Ok(()) => bail!(said),
+        Err(e) => Err(e.context(said)),
+    }
 }
 
 /// Delete the task. Answers whether there was one.
@@ -198,7 +218,8 @@ impl Live {
 
 impl Tasks for Live {
     fn find(&self) -> Result<Found> {
-        let xml = match no_wait::read(&self.file, Deadline::for_a_start()) {
+        let until = Deadline::after(crate::post_install::HELD_WAIT);
+        let xml = match no_wait::read(&self.file, until) {
             Ok(bytes) => console_text(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Nothing),
             Err(e) => return Err(e).context("the task's file"),
@@ -292,6 +313,9 @@ mod tests {
     /// A task library of one name that says what was asked of it.
     struct StandIn {
         found: Result<Found, &'static str>,
+        /// What stands there after the write, where it is not the task as written.
+        after: Option<Result<Found, &'static str>>,
+        makes: bool,
         deletes: bool,
         did: Vec<String>,
     }
@@ -300,6 +324,8 @@ mod tests {
         fn with(found: Result<Found, &'static str>) -> Self {
             Self {
                 found,
+                after: None,
+                makes: true,
                 deletes: true,
                 did: Vec::new(),
             }
@@ -313,6 +339,9 @@ mod tests {
         fn make(&mut self, xml: &str) -> Result<()> {
             let on = element(xml.split_once("<Settings>").unwrap().1, "Enabled").to_string();
             self.did.push(format!("make {on}"));
+            let as_written = Found::Ours { on: on == "true" };
+            self.found = self.after.unwrap_or(Ok(as_written));
+            ensure!(self.makes, "ended");
             Ok(())
         }
         fn delete(&mut self) -> Result<()> {
@@ -414,6 +443,120 @@ mod tests {
         tasks.deletes = false;
         assert!(make_in(&mut tasks, &sc()).is_err());
         assert_eq!(tasks.did, ["delete"], "nothing is written over it");
+    }
+
+    /// What [`make_in`] answers and does where `after` stands there once the task is
+    /// written, over `found`.
+    fn written_over(
+        found: Found,
+        after: Result<Found, &'static str>,
+    ) -> (Result<bool, String>, Vec<String>) {
+        let mut tasks = StandIn::with(Ok(found));
+        tasks.after = Some(after);
+        let answer = make_in(&mut tasks, &sc()).map_err(|e| format!("{e:#}"));
+        (answer, tasks.did)
+    }
+
+    /// The system's task stays, and the answer is what stands there, not what was
+    /// written: an administrator can have switched it meanwhile.
+    #[test]
+    fn the_systems_task_stays_as_it_is_after_the_write() {
+        for (found, after, did) in [
+            (true, true, "make true"),
+            (true, false, "make true"),
+            (false, false, "make false"),
+            (false, true, "make false"),
+        ] {
+            let answer = written_over(Found::Ours { on: found }, Ok(Found::Ours { on: after }));
+            assert_eq!(
+                answer,
+                (Ok(after), vec![did.to_string()]),
+                "{found} {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_accounts_task_after_the_write_is_deleted_and_said() {
+        for (found, did) in [
+            (Found::Nothing, vec!["make true", "delete"]),
+            (Found::Ours { on: false }, vec!["make false", "delete"]),
+            (Found::Anothers, vec!["delete", "make true", "delete"]),
+        ] {
+            let (answer, done) = written_over(found, Ok(Found::Anothers));
+            let said = answer.unwrap_err();
+            assert!(said.contains("another account's task stood"), "{said}");
+            assert!(said.contains("is deleted"), "{said}");
+            assert_eq!(done, did, "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_that_cannot_be_read_after_the_write_is_deleted_and_said() {
+        let (answer, done) = written_over(Found::Nothing, Err("held"));
+        let said = answer.unwrap_err();
+        assert!(said.contains("cannot be read (held)"), "{said}");
+        assert!(said.contains("is deleted"), "{said}");
+        assert_eq!(done, ["make true", "delete"]);
+    }
+
+    #[test]
+    fn no_task_after_the_write_is_said() {
+        let (answer, done) = written_over(Found::Nothing, Ok(Found::Nothing));
+        let said = answer.unwrap_err();
+        assert!(said.contains("no task stands there"), "{said}");
+        assert_eq!(done, ["make true"], "there is nothing to delete");
+    }
+
+    /// The log says that the task is still there, and why.
+    #[test]
+    fn a_task_that_is_not_deleted_after_the_write_is_said_to_stand() {
+        for after in [Ok(Found::Anothers), Err("held")] {
+            let mut tasks = StandIn::with(Ok(Found::Nothing));
+            (tasks.after, tasks.deletes) = (Some(after), false);
+            let said = format!("{:#}", make_in(&mut tasks, &sc()).unwrap_err());
+            assert!(said.contains("could not be deleted: refused"), "{said}");
+            assert_eq!(tasks.did, ["make true", "delete"], "{after:?}");
+        }
+    }
+
+    /// A `schtasks` that was ended may have written the task all the same.
+    #[test]
+    fn the_task_is_looked_at_after_a_write_that_failed_too() {
+        for (after, did) in [
+            (Ok(Found::Nothing), vec!["make true"]),
+            (Ok(Found::Ours { on: true }), vec!["make true"]),
+            (Ok(Found::Anothers), vec!["make true", "delete"]),
+            (Err("held"), vec!["make true", "delete"]),
+        ] {
+            let mut tasks = StandIn::with(Ok(Found::Nothing));
+            (tasks.after, tasks.makes) = (Some(after), false);
+            let said = format!("{:#}", make_in(&mut tasks, &sc()).unwrap_err());
+            assert!(said.ends_with("ended"), "why the write failed: {said}");
+            assert_eq!(tasks.did, did, "{after:?}");
+        }
+    }
+
+    /// Another program may have the task's file open for a moment.
+    #[test]
+    fn a_task_that_is_held_for_a_second_is_read() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("task");
+        std::fs::write(&file, definition(&sc(), true)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(held);
+        });
+        let xml = dir.path().join("xml");
+        let found = Live { file, xml }.find();
+        holder.join().unwrap();
+        assert!(!matches!(found, Ok(Found::Nothing) | Err(_)), "{found:?}");
     }
 
     #[test]
