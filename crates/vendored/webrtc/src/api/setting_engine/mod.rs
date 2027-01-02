@@ -4,7 +4,7 @@ mod setting_engine_test;
 use std::sync::Arc;
 
 use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
-use ice::agent::agent_config::{CarrierRank, InterfaceFilterFn, IpFilterFn, ServerSocketBind};
+use ice::agent::agent_config::{CarrierRank, InterfaceFilterFn, IpFilterFn, ServerSocketBind, ServerWaits};
 use ice::agent::relay_report::RelayReport;
 use ice::mdns::MulticastDnsMode;
 use ice::network_type::NetworkType;
@@ -53,6 +53,9 @@ pub struct Candidates {
     /// server-reflexive and relay gathers. `Unspecified`, the default, binds
     /// as upstream does.
     pub server_socket_bind: ServerSocketBind,
+    /// Roomler patch (#5578): how long the ICE agent waits for a path before it
+    /// asks its servers. `None`, the default: not at all, as upstream.
+    pub server_waits: Option<ServerWaits>,
     /// Roomler patch (#2781): where the ICE agent's relay gather notes what
     /// each TURN URL came to. `None`, the default: nobody reads it.
     pub relay_report: Option<Arc<RelayReport>>,
@@ -256,6 +259,13 @@ impl SettingEngine {
     /// `Loopback`; nothing else does.
     pub fn set_ice_server_socket_bind(&mut self, bind: ServerSocketBind) {
         self.candidates.server_socket_bind = bind;
+    }
+
+    /// Roomler patch (#5578): has the ICE agent ask its servers only after
+    /// `waits`, and only where no check of its own was answered by then
+    /// (`ice::agent::agent_config::ServerWaits`).
+    pub fn set_ice_server_waits(&mut self, waits: Option<ServerWaits>) {
+        self.candidates.server_waits = waits;
     }
 
     /// Roomler patch (#2781): hands the ICE agent the report its relay gather

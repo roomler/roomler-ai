@@ -392,10 +392,10 @@ async fn peer_with(
             credential: s.credential.unwrap_or_default(),
         })
         .collect();
-    match TunnelPeer::new_with(ice_servers, gather).await {
+    match TunnelPeer::new_exit(ice_servers, gather).await {
         Err(e) if listed > 0 => {
             warn!(%session_id, listed, %e, "tunnel: the session's ICE servers were refused; the exit offers its own addresses alone");
-            TunnelPeer::new_with(Vec::new(), gather).await
+            TunnelPeer::new_exit(Vec::new(), gather).await
         }
         built => built,
     }

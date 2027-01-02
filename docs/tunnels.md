@@ -232,8 +232,8 @@ first `rc:tunnel.sdp.offer`. The exit of a `quic-v1` session gets the client's l
 | The exit offers the client | Before #5578 | Since |
 |---|---|---|
 | its own addresses, the LAN's and the mesh's | yes | yes |
-| its public address, as the STUN server and the relay see it | no | yes |
-| an address at the relay | no | yes, where the relay answers over TLS |
+| its public address, as the STUN server and the relay see it | no | where no path works after 1 s |
+| an address at the relay | no | where none works after 2 s and the relay answers over TLS |
 
 With its own addresses alone, two devices behind two routers met over the mesh and nowhere else: with one of
 them off the mesh, or the mesh's path lost, no `webrtc-dc-v1` forward came up.
@@ -250,7 +250,7 @@ sequenceDiagram
     Note over S: the first offer, and a tunnel policy admits the opener toward this exit
     S->>X: rc:tunnel.sdp.offer {ice_servers}
     X->>S: rc:tunnel.sdp.answer
-    X->>S: rc:tunnel.ice, its own addresses at once, the others as the servers answer
+    X->>S: rc:tunnel.ice, its own addresses at once, the others where no path works
     S->>C: rc:tunnel.ice
 ```
 
@@ -262,6 +262,21 @@ sequenceDiagram
 - **Once a session.** The first offer takes the list, and a repeated one carries none (`ExitIce`,
   `crates/modules/network/src/tunnel/exit_ice.rs`).
 - **The exit waits for no server.** Its answer and its own addresses leave at once.
+- **The exit asks its servers only where no path works without them.** It asks for its public address after 1 s
+  and for a place at the relay after 2 s (`EXIT_SERVER_WAITS`, `crates/tunnel-core/src/transport/webrtc_dc.rs:63`),
+  and for neither once the client has answered one of its checks (`needs_a_server` in
+  `crates/vendored/webrtc-ice/src/agent/agent_internal.rs`). So a session that comes up over the mesh, the LAN, the
+  exit's own address or the client's place opens as it did before #5578, and costs the exit no place. An answer
+  from a STUN server is no path: an exit that hears nothing else goes on to ask the relay. Where the path dies
+  afterwards, the session ends as before, and the forward opens a new one, whose exit starts over. The client
+  and every other peer ask at once, as before.
+
+  | In a lab, from the exit's answer to the first check of its own that the client answered | Near | 150 ms further |
+  |---|---|---|
+  | over the mesh | 0.04 s | 0.26 s |
+  | over the place at the relay of a client without UDP | 0.10 s | 0.77 s |
+
+  In each of the four the check is answered before the exit has asked anything.
 - **The exit asks the relay for its public address over UDP, and for a place over TLS alone.** The server makes
   six URLs of one relay. `asked_by_the_exit` (`agents/roomlerd/src/tunnel/peer.rs`) makes a `stun:` URL of each
   `turn:` URL over UDP, at the same host and port, and keeps `turns:` over TCP. The ICE library has no road for
@@ -283,15 +298,15 @@ sequenceDiagram
   `agents/roomlerd/src/tunnel/peer.rs`).
 - **The client chooses as before**, by the waits of the next section. The mesh's address ranks above the relay's
   and below the public one, and the relay is taken where nothing else has worked for 2 s.
-- **A session holds places at the relay at both of its ends**, for as long as it lives and also where the relay
-  carries nothing: at most six, where only the client's four were held before. The list names one relay in six
-  ways (`expand_turn_url`, `crates/remote_control/src/turn_url.rs:130`), and the ICE library takes four of them,
-  two over UDP and two over TLS (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:999` and `:1022`). The
-  client takes all four and the exit the two over TLS. Each counts only where the relay answers that way: the
-  relay of [`docker-compose.selfhost.yml`](self-hosting.md#relay-ports) answers over UDP at one port, so the
-  client holds one place there and the exit none. A session makes one offer and
-  never restarts ICE, so no second set stands beside the first; a forward that comes up again is a new session
-  with an account of its own.
+- **A session holds at most six places at the relay**, where only the client's four were held before. Each is
+  held for as long as the session lives, the client's also where the relay carries nothing. The list names one
+  relay in six ways (`expand_turn_url`, `crates/remote_control/src/turn_url.rs:130`), and the ICE library takes
+  four of them, two over UDP and two over TLS (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:999` and
+  `:1022`). The client takes all four and the exit, where it asks, the two over TLS. Each counts only where the
+  relay answers that way: the relay of [`docker-compose.selfhost.yml`](self-hosting.md#relay-ports) answers over
+  UDP at one port, so the client holds one place there and the exit none. A session makes one offer and never
+  restarts ICE, so no second set stands beside the first; a forward that comes up again is a new session with
+  an account of its own.
 - **The exit gives its places back when it closes the session's peer.** Where the relay does not hear it, a
   place stays held until its lifetime ends, by default 10 minutes after its last refresh.
 - **Each end has an account of its own**, equally short-lived, and both are charged to the org. The client's
@@ -303,7 +318,7 @@ sequenceDiagram
 
 | Test | Holds |
 |---|---|
-| `tunnel::peer::ice_tests` in roomlerd | against a STUN and TURN server on loopback: what the exit offers, what it asks of the relay and how, that it waits for no server, the refused list, a session over the exit's relay alone, one without a list on the exit's own addresses, the places a session holds, no port and no place left after a close, also one in the middle of the gathering, and no line at any level with the relay account's password |
+| `tunnel::peer::ice_tests` in roomlerd | against a STUN and TURN server on loopback: what the exit offers, what it asks of the relay and how, that it waits for no server, the refused list, a session over the exit's relay alone, one over its public address alone, one without a list on its own addresses, that it asks no server where a path works, also where that is the client's place, and when it asks each where none does, that a remote-desktop peer asks at once, the places a session holds, no port and no place left after a close, also one before the exit asks and one while it does, and no line at any level with the relay account's password |
 | `tunnel::exit_ice::tests` in the network module | once a session, the policies one by one, and a read that fails or never answers |
 | `tunnel_exit_ice_tests` in `crates/tests` | the same over real sockets: the exit gets its opener's servers, and an account of its own with its own password, charged to the org |
 | `a_far_ends_relay_never_goes_ahead_of_the_mesh_and_its_public_address_does` in the vendored webrtc-ice | the order of the paths, whichever answers first |

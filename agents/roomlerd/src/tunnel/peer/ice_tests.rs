@@ -4,8 +4,10 @@
 //! them for, what it offers, that its answer waits for none of them, that a
 //! session comes up by the exit's relay alone, that an exit without a list comes
 //! up as before, that a list the library refuses costs the list and not the
-//! session, how many places one session can hold, that a close leaves no port and
-//! no place at the relay, and that the relay account's password stands in no line.
+//! session, how many places one session can hold, that the exit asks no server
+//! where a path works without one, and when it asks them where none does, that a
+//! close leaves no port and no place at the relay, and that the relay account's
+//! password stands in no line.
 //!
 //! The server of every cell is one in-process STUN and TURN server on loopback,
 //! which answers over UDP and over TLS at one port and counts what it gives out.
@@ -27,7 +29,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::{TlsAcceptor, rustls};
 use tunnel_core::transport::lossy_link::{Link, Lose, address};
-use tunnel_core::transport::webrtc_dc::TunnelPeer as CoreTunnelPeer;
+use tunnel_core::transport::webrtc_dc::{EXIT_SERVER_WAITS, TunnelPeer as CoreTunnelPeer};
 use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
 use webrtc::turn;
 use webrtc::util::Conn;
@@ -114,7 +116,82 @@ impl turn::relay::RelayAddressGenerator for Places {
         let conn = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let at = conn.local_addr()?;
         self.given.fetch_add(1, Ordering::SeqCst);
-        Ok((Arc::new(conn), at))
+        Ok((Arc::new(Socket::new(conn)), at))
+    }
+}
+
+/// An address that a place at the relay alone reaches: what is at a port of it is
+/// at that port of loopback. A socket on loopback cannot send there.
+const BEYOND: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+
+/// A socket of the relay's. It counts the STUN questions that come in, and keeps
+/// the ports it sent to at [`BEYOND`].
+struct Socket {
+    conn: UdpSocket,
+    asked: Arc<AtomicU32>,
+    beyond: StdMutex<Vec<u16>>,
+}
+
+impl Socket {
+    fn new(conn: UdpSocket) -> Self {
+        Self {
+            conn,
+            asked: Arc::default(),
+            beyond: StdMutex::default(),
+        }
+    }
+}
+
+type Done<T> = Result<T, webrtc::util::Error>;
+
+#[async_trait::async_trait]
+impl Conn for Socket {
+    async fn connect(&self, addr: SocketAddr) -> Done<()> {
+        Ok(self.conn.connect(addr).await?)
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Done<usize> {
+        Ok(self.conn.recv(buf).await?)
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Done<(usize, SocketAddr)> {
+        let (n, mut from) = self.conn.recv_from(buf).await?;
+        // A binding request, which asks for the address it comes from.
+        if buf[..n].starts_with(&[0, 1]) {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.beyond.lock().unwrap().contains(&from.port()) {
+            from.set_ip(BEYOND.into());
+        }
+        Ok((n, from))
+    }
+
+    async fn send(&self, buf: &[u8]) -> Done<usize> {
+        Ok(self.conn.send(buf).await?)
+    }
+
+    async fn send_to(&self, buf: &[u8], mut to: SocketAddr) -> Done<usize> {
+        if to.ip() == BEYOND {
+            self.beyond.lock().unwrap().push(to.port());
+            to.set_ip(Ipv4Addr::LOCALHOST.into());
+        }
+        Ok(self.conn.send_to(buf, to).await?)
+    }
+
+    fn local_addr(&self) -> Done<SocketAddr> {
+        Ok(self.conn.local_addr()?)
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    async fn close(&self) -> Done<()> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
     }
 }
 
@@ -123,6 +200,8 @@ struct Relay {
     server: turn::server::Server,
     at: SocketAddr,
     given: Arc<AtomicU32>,
+    /// How often it was asked for a public address.
+    asked: Arc<AtomicU32>,
     /// The streams over TLS that are open now.
     streams: Arc<AtomicU32>,
     door: tokio::task::JoinHandle<()>,
@@ -217,6 +296,8 @@ impl Relay {
         let streams = Arc::new(AtomicU32::new(0));
         let door = tokio::spawn(door(tcp, certificate(), Arc::clone(&streams)));
         let given = Arc::new(AtomicU32::new(0));
+        let conn = Socket::new(conn);
+        let asked = Arc::clone(&conn.asked);
         let server = turn::server::Server::new(turn::server::config::ServerConfig {
             realm: "roomler.test".to_owned(),
             auth_handler: Arc::new(Auth),
@@ -236,6 +317,7 @@ impl Relay {
             server,
             at,
             given,
+            asked,
             streams,
             door,
         }
@@ -248,6 +330,13 @@ impl Relay {
             .await
             .expect("the relay answers")
             .len()
+    }
+
+    /// Asserts that nobody asked it for anything.
+    fn was_not_asked(&self) {
+        assert_eq!(self.asked.load(Ordering::SeqCst), 0, "public addresses");
+        assert_eq!(self.streams.load(Ordering::SeqCst), 0, "streams over TLS");
+        assert_eq!(self.given.load(Ordering::SeqCst), 0, "places given");
     }
 
     /// Whether the relay holds no place, asked for up to 5 s.
@@ -314,30 +403,57 @@ async fn exit_between(
     clients: Vec<IceServer>,
     ice_servers: Vec<IceServer>,
 ) -> Result<Exit, PeerError> {
-    let session_id = ObjectId::new();
-    let clients = clients
-        .into_iter()
-        .map(|s| RTCIceServer {
-            urls: s.urls,
-            username: s.username.unwrap_or_default(),
-            credential: s.credential.unwrap_or_default(),
-        })
-        .collect();
-    let client = CoreTunnelPeer::new_with(clients, Gather::LoopbackOnly).await?;
-    let (found, clients) = mpsc::unbounded_channel();
-    client.on_local_ice_candidate(move |c| {
-        if let Some(Ok(init)) = c.map(|c| c.to_json()) {
-            let _ = found.send(serde_json::to_value(init).expect("a candidate"));
-        }
-        Box::pin(async {})
+    exit_for(Client::new(clients).await?, ice_servers).await
+}
+
+/// A client that made its offer, and its candidates as it finds them.
+struct Client {
+    peer: CoreTunnelPeer,
+    offer: String,
+    found: mpsc::UnboundedReceiver<Value>,
+}
+
+impl Client {
+    async fn new(servers: Vec<IceServer>) -> Result<Self, PeerError> {
+        let servers = servers
+            .into_iter()
+            .map(|s| RTCIceServer {
+                urls: s.urls,
+                username: s.username.unwrap_or_default(),
+                credential: s.credential.unwrap_or_default(),
+            })
+            .collect();
+        let peer = CoreTunnelPeer::new_with(servers, Gather::LoopbackOnly).await?;
+        let (say, found) = mpsc::unbounded_channel();
+        peer.on_local_ice_candidate(move |c| {
+            if let Some(Ok(init)) = c.map(|c| c.to_json()) {
+                let _ = say.send(serde_json::to_value(init).expect("a candidate"));
+            }
+            Box::pin(async {})
+        });
+        let offer = peer.create_offer().await?.sdp;
+        Ok(Self { peer, offer, found })
+    }
+}
+
+/// Waits until `client` has asked all its servers.
+async fn has_all(client: &CoreTunnelPeer) {
+    let client = client.peer_connection();
+    let done = within(Duration::from_secs(15), async || {
+        client.ice_gathering_state() == RTCIceGatheringState::Complete
     });
-    let offer = client.create_offer().await?;
+    assert!(done.await, "the client asked its servers to the end");
+}
+
+/// The exit's answer to `client`.
+async fn exit_for(client: Client, ice_servers: Vec<IceServer>) -> Result<Exit, PeerError> {
+    let session_id = ObjectId::new();
     let (say, said) = mpsc::channel(64);
     let (reap, _reap) = mpsc::channel(reap::TUNNEL_REAP_CAP);
     let from = Instant::now();
     let (peer, _) = AgentTunnelPeer::accept_offer(
         session_id,
-        &offer.sdp,
+        &client.offer,
         ice_servers,
         say,
         reap,
@@ -347,8 +463,8 @@ async fn exit_between(
     Ok(Exit {
         session_id,
         peer,
-        client,
-        clients,
+        client: client.peer,
+        clients: client.found,
         said,
         took: from.elapsed(),
         _reap,
@@ -421,6 +537,16 @@ impl Exit {
         .ok()?
     }
 
+    /// The first candidate of that kind that the exit says on IPv4's loopback.
+    async fn on_loopback(&mut self, kind: &str) -> Offered {
+        loop {
+            let c = self.candidate(Duration::from_secs(5)).await.expect(kind);
+            if c.kind == kind && c.at.is_ipv4() {
+                return c;
+            }
+        }
+    }
+
     fn gathering(&self) -> RTCIceGatheringState {
         self.peer.peer.peer_connection().ice_gathering_state()
     }
@@ -440,11 +566,7 @@ impl Exit {
 
     /// Waits until the client has asked all its servers too.
     async fn client_has_all(&self) {
-        let client = self.client.peer_connection();
-        let done = within(Duration::from_secs(15), async || {
-            client.ice_gathering_state() == RTCIceGatheringState::Complete
-        });
-        assert!(done.await, "the client asked its servers to the end");
+        has_all(&self.client).await;
     }
 
     async fn close(&self) {
@@ -482,12 +604,14 @@ fn the_exit_offers_its_own_its_public_and_its_relays_address() {
 }
 
 /// The relay takes the packet and never answers. The exit's answer waits for
-/// nothing of it, and its own address follows at once, while it still asks.
+/// nothing of it, and its own address follows at once. Where no path works by
+/// then, it asks its STUN server after the first of its waits.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_answer_and_the_exits_own_address_wait_for_no_server() {
     let silent = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
+    let from = Instant::now();
     let mut exit = exit_with(list(silent.local_addr().unwrap()))
         .await
         .expect("an exit");
@@ -495,10 +619,13 @@ async fn the_answer_and_the_exits_own_address_wait_for_no_server() {
     let first = exit.candidate(Duration::from_secs(1)).await;
     assert_eq!(first.expect("an address").kind, "host");
     let mut asked = [0u8; 1500];
-    tokio::time::timeout(Duration::from_secs(1), silent.recv_from(&mut asked))
+    tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut asked))
         .await
-        .expect("the servers are asked")
+        .expect("the STUN server is asked")
         .unwrap();
+    let after = from.elapsed();
+    assert!(after > EXIT_SERVER_WAITS.stun, "asked after {after:?}");
+    assert!(after < EXIT_SERVER_WAITS.turn, "asked after {after:?}");
     assert_eq!(exit.gathering(), RTCIceGatheringState::Gathering);
     exit.close().await;
 }
@@ -586,7 +713,8 @@ fn a_session_holds_at_most_two_places_for_the_exit_and_four_for_the_client() {
 /// No address of the exit's own reaches the client, and no address of the
 /// client's the exit: each gets the link's in place of the other's, and the one
 /// candidate of the exit that is handed on is its relay's. The session comes up
-/// through it. The client settles for a relay after 2 s.
+/// through it. No check of the exit's is answered before, so it asks its relay,
+/// after the wait and not sooner. The client settles for a relay after 2 s.
 #[test]
 fn a_session_comes_up_by_the_exits_relay_alone() {
     trusting("a_session_comes_up_by_the_exits_relay_alone", async {
@@ -600,6 +728,8 @@ fn a_session_comes_up_by_the_exits_relay_alone() {
             if c.kind != "relay" {
                 continue;
             }
+            let took = from.elapsed() + Duration::from_millis(100);
+            assert!(took > EXIT_SERVER_WAITS.turn, "a place after {took:?}");
             let swapped = link.for_client(&c.json).expect("the relay's address");
             let init = serde_json::from_value(swapped).unwrap();
             exit.client.add_remote_ice_candidate(init).await.unwrap();
@@ -665,8 +795,12 @@ fn an_exit_closed_while_it_asks_holds_no_place_it_gets_later() {
     trusting(
         "an_exit_closed_while_it_asks_holds_no_place_it_gets_later",
         async {
-            let relay = Relay::new(Duration::from_millis(400)).await;
+            let relay = Relay::new(Duration::from_secs(1)).await;
             let exit = exit_with(list(relay.at)).await.expect("an exit");
+            let asks = within(Duration::from_secs(5), async || {
+                relay.streams.load(Ordering::SeqCst) > 0
+            });
+            assert!(asks.await, "the exit asks its relay");
             exit.peer.close().await;
             assert_eq!(relay.given.load(Ordering::SeqCst), 0, "closed before it");
             let given = within(Duration::from_secs(5), async || {
@@ -675,6 +809,155 @@ fn an_exit_closed_while_it_asks_holds_no_place_it_gets_later() {
             assert!(given.await, "the relay gave a place after the close");
             assert!(relay.lets_go().await, "{} places held", relay.held().await);
             exit.client.close().await;
+        },
+    );
+}
+
+/// A close inside the first wait: the exit never asks its servers, and it holds no
+/// port.
+#[test]
+fn an_exit_closed_before_it_asks_its_servers_never_asks() {
+    trusting(
+        "an_exit_closed_before_it_asks_its_servers_never_asks",
+        async {
+            let relay = Relay::new(Duration::ZERO).await;
+            let mut exit = exit_with(list(relay.at)).await.expect("an exit");
+            let own = exit.on_loopback("host").await.own_port;
+            exit.close().await;
+            drop(exit);
+            tokio::time::sleep(EXIT_SERVER_WAITS.turn).await;
+            let own = vec![("host".to_owned(), own)];
+            let bound = still_bound(own, Duration::from_secs(5)).await;
+            assert!(bound.is_empty(), "still bound: {bound:?}");
+            relay.was_not_asked();
+        },
+    );
+}
+
+/// No path works: the exit asks for its public address after the first wait, and
+/// for a place after the second.
+#[test]
+fn an_exit_without_a_path_asks_for_its_public_address_first_and_for_a_place_later() {
+    trusting(
+        "an_exit_without_a_path_asks_for_its_public_address_first_and_for_a_place_later",
+        async {
+            let relay = Relay::new(Duration::ZERO).await;
+            let from = Instant::now();
+            let mut exit = exit_with(list(relay.at)).await.expect("an exit");
+            let mut next = async |kind: &str| {
+                loop {
+                    let c = exit.candidate(Duration::from_secs(5)).await;
+                    if c.expect("a candidate").kind == kind {
+                        break from.elapsed();
+                    }
+                }
+            };
+            let public = next("srflx").await;
+            assert_eq!(relay.streams.load(Ordering::SeqCst), 0, "asked over TLS");
+            let place = next("relay").await;
+            let waits = EXIT_SERVER_WAITS;
+            assert!(waits.stun < public && public < waits.turn, "{public:?}");
+            assert!(waits.turn < place, "{place:?}");
+            exit.close().await;
+        },
+    );
+}
+
+/// The client hears of the exit's public address alone, and the exit nothing of
+/// the client. The session comes up on it.
+#[test]
+fn a_session_comes_up_by_the_exits_public_address_alone() {
+    trusting(
+        "a_session_comes_up_by_the_exits_public_address_alone",
+        async {
+            let relay = Relay::new(Duration::ZERO).await;
+            let mut exit = exit_with(list(relay.at)).await.expect("an exit");
+            exit.answered().await;
+            let public = exit.on_loopback("srflx").await;
+            let init = serde_json::from_value(public.json).unwrap();
+            exit.client.add_remote_ice_candidate(init).await.unwrap();
+            assert!(exit.peer.wait_pool_ready(Duration::from_secs(10)).await);
+            exit.close().await;
+        },
+    );
+}
+
+/// The ends reach each other on their own addresses: the exit asks no server, and
+/// its gathering ends as soon as a check of its own was answered. The client
+/// takes its place at once, as it always did.
+#[test]
+fn an_exit_with_a_path_asks_no_server_and_its_client_does_as_before() {
+    trusting(
+        "an_exit_with_a_path_asks_no_server_and_its_client_does_as_before",
+        async {
+            // One relay an end, to tell their questions apart.
+            let relay = Relay::new(Duration::ZERO).await;
+            let clients = Relay::new(Duration::ZERO).await;
+            let from = Instant::now();
+            let client = Client::new(list(clients.at)).await.expect("a client");
+            has_all(&client.peer).await;
+            assert_eq!(clients.held().await, 1, "the client's place");
+            assert!(from.elapsed() < EXIT_SERVER_WAITS.turn, "the client waited");
+
+            let mut exit = exit_for(client, list(relay.at)).await.expect("an exit");
+            exit.answered().await;
+            let host = exit.on_loopback("host").await;
+            let init = serde_json::from_value(host.json).unwrap();
+            exit.client.add_remote_ice_candidate(init).await.unwrap();
+            let ended = within(Duration::from_secs(5), async || {
+                exit.gathering() == RTCIceGatheringState::Complete
+            });
+            assert!(ended.await, "the exit still gathers");
+
+            assert!(exit.peer.wait_pool_ready(Duration::from_secs(10)).await);
+            tokio::time::sleep(EXIT_SERVER_WAITS.turn).await;
+            relay.was_not_asked();
+            exit.close().await;
+        },
+    );
+}
+
+/// The ends reach each other by the client's place alone: the client hears of the
+/// exit at an address that only a place at the relay reaches, and the exit hears
+/// of that place alone. The client chooses a relay after 2 s at the soonest, so no
+/// path is chosen when the exit's gathering ends. But a check of the exit's was
+/// answered, and it asks no server.
+#[test]
+fn an_exit_reached_by_the_clients_place_alone_asks_no_server() {
+    trusting(
+        "an_exit_reached_by_the_clients_place_alone_asks_no_server",
+        async {
+            let relay = Relay::new(Duration::ZERO).await;
+            let clients = Relay::new(Duration::ZERO).await;
+            let client = Client::new(list(clients.at)).await.expect("a client");
+            has_all(&client.peer).await;
+            let mut exit = exit_for(client, list(relay.at)).await.expect("an exit");
+            exit.answered().await;
+            let mut host = exit.on_loopback("host").await;
+            let line = host.json["candidate"].as_str().expect("a line");
+            let far = line.replace(&format!(" {} ", host.at.ip()), &format!(" {BEYOND} "));
+            assert_ne!(far, line);
+            host.json["candidate"] = far.into();
+            let init = serde_json::from_value(host.json).unwrap();
+            exit.client.add_remote_ice_candidate(init).await.unwrap();
+
+            loop {
+                let c = exit.clients.recv().await.expect("the client's place");
+                if offered(c.clone()).kind == "relay" {
+                    exit.peer.add_remote_ice(c).await.unwrap();
+                    break;
+                }
+            }
+            let ended = within(Duration::from_secs(5), async || {
+                exit.gathering() == RTCIceGatheringState::Complete
+            });
+            assert!(ended.await, "the exit still gathers");
+            let ready = exit.peer.wait_pool_ready(Duration::ZERO).await;
+            assert!(!ready, "the client has chosen already");
+
+            assert!(exit.peer.wait_pool_ready(Duration::from_secs(10)).await);
+            relay.was_not_asked();
+            exit.close().await;
         },
     );
 }
@@ -813,6 +1096,56 @@ fn the_exit_asks_a_relay_for_its_public_address_and_for_a_place_over_tls() {
             }
         },
     );
+}
+
+/// A remote-desktop session's peer is no exit's: it asks its servers at once, for
+/// its public address and for a place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_desktop_peer_asks_its_servers_at_once() {
+    let relay = Relay::new(Duration::ZERO).await;
+    let viewer = CoreTunnelPeer::new_with(Vec::new(), Gather::LoopbackOnly)
+        .await
+        .expect("a viewer");
+    let offer = viewer.create_offer().await.unwrap();
+    let (say, _said) = mpsc::channel(64);
+    let device = crate::peer::AgentPeer::new(
+        ObjectId::new(),
+        &list_of(relay.at, vec![format!("turn:{}?transport=udp", relay.at)]),
+        say,
+        crate::encode::EncoderPreference::Software,
+        "h264".into(),
+        "h264".into(),
+        None,
+        None,
+        false,
+        false,
+        roomler_ai_remote_control::permissions::Permissions::VIEW,
+        "a cell".into(),
+        None,
+        crate::rc_overlay::RcOverlay::default(),
+        crate::rc_sessions::RcSessionRegistry::new(),
+        mpsc::channel(1).0,
+        crate::media_paths::MediaPaths::default(),
+        None,
+        Gather::LoopbackOnly,
+    )
+    .await
+    .expect("a device");
+    // A peer that waits would ask after the first wait, and have a place after
+    // the second.
+    let from = Instant::now();
+    let rest = |wait: Duration| wait.saturating_sub(from.elapsed());
+    device.handle_offer(offer.sdp).await.unwrap();
+    let asked = within(rest(EXIT_SERVER_WAITS.stun), async || {
+        relay.asked.load(Ordering::SeqCst) > 0
+    });
+    assert!(asked.await, "it waits with its question");
+    let held = within(rest(EXIT_SERVER_WAITS.turn), async || {
+        relay.held().await == 1
+    });
+    assert!(held.await, "it waits for its place");
+    device.close().await;
+    viewer.close().await;
 }
 
 /// An account that the cells' relay refuses.

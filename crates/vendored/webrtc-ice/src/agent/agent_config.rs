@@ -376,6 +376,10 @@ pub struct AgentConfig {
     /// default, binds as upstream does.
     pub server_socket_bind: ServerSocketBind,
 
+    /// Roomler patch (#5578): see [`ServerWaits`]. `None`, the default, asks
+    /// every server at once, as upstream does.
+    pub server_waits: Option<ServerWaits>,
+
     /// Roomler patch (#2781): where the relay gather notes what each TURN URL
     /// came to. `None`, the default: nobody reads it.
     pub relay_report: Option<Arc<super::relay_report::RelayReport>>,
@@ -479,6 +483,21 @@ impl AgentConfig {
             Ok(None)
         }
     }
+}
+
+/// Roomler patch (#5578): how long an agent waits for a path before it asks its
+/// servers, from the start of its gathering. It asks none once the far end has
+/// answered a check of its own by then: some path works, and the session opens as
+/// it does for an agent that has no server.
+///
+/// An answered check and not a chosen pair: a far end that reaches this agent by
+/// its own relay alone chooses it only after `relay_acceptance_min_wait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerWaits {
+    /// Before it asks a STUN server for its public address.
+    pub stun: Duration,
+    /// Before it asks a TURN server for a place.
+    pub turn: Duration,
 }
 
 /// Roomler patch (#4549): where the agent binds the UDP sockets of its

@@ -146,6 +146,12 @@
 #     `peer_connection_test.rs`'s `loopback_stun`).
 #     src/api/setting_engine/setting_engine_test.rs's
 #     `test_ice_server_socket_bind_defaults_to_upstreams` pins the default.
+#   - src/api/setting_engine/mod.rs + src/ice_transport/ice_gatherer.rs
+#     (#5578): `SettingEngine::set_ice_server_waits`, carried to the ICE agent's
+#     `AgentConfig::server_waits` (the vendored webrtc-ice): how long it waits
+#     for a path before it asks its servers. The exit's tunnel peer sets it, and
+#     nothing else does. src/api/setting_engine/setting_engine_test.rs's
+#     `test_ice_server_waits_are_none_until_they_are_set` pins the default.
 #   - src/api/setting_engine/mod.rs and src/sctp_transport/mod.rs (#5043):
 #     SettingEngine gains `sctp_max_packet_size: u32` with its setter and
 #     getter, and `RTCSctpTransport::start` hands it to the association as

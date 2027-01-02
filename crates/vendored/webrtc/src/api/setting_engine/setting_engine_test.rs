@@ -68,6 +68,21 @@ fn test_ice_server_socket_bind_defaults_to_upstreams() {
     assert_eq!(s.candidates.server_socket_bind, ServerSocketBind::Loopback);
 }
 
+// Roomler patch (#5578) — an engine left at its defaults asks its servers at
+// once, as upstream does.
+#[test]
+fn test_ice_server_waits_are_none_until_they_are_set() {
+    let mut s = SettingEngine::default();
+    assert_eq!(s.candidates.server_waits, None);
+
+    let waits = ServerWaits {
+        stun: Duration::from_secs(1),
+        turn: Duration::from_secs(2),
+    };
+    s.set_ice_server_waits(Some(waits));
+    assert_eq!(s.candidates.server_waits, Some(waits));
+}
+
 #[test]
 fn test_set_connection_timeout() -> Result<()> {
     let mut s = SettingEngine::default();

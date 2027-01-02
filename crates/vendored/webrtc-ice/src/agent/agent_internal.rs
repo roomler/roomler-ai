@@ -13,6 +13,9 @@ use crate::util::*;
 /// long is named in a warning (see `delete_all_candidates`).
 const SLOW_CANDIDATE_CLOSE: Duration = Duration::from_secs(5);
 
+/// Roomler patch (#5578): how often [`AgentInternal::needs_a_server`] looks.
+const SERVER_WAIT_LOOK: Duration = Duration::from_millis(50);
+
 pub type ChanCandidateTx =
     Arc<Mutex<Option<mpsc::Sender<Option<Arc<dyn Candidate + Send + Sync>>>>>>;
 
@@ -106,6 +109,8 @@ pub struct AgentInternal {
     // Roomler patch (#4549): where the server-reflexive and relay gathers bind
     // their sockets (`AgentConfig::server_socket_bind`).
     pub(crate) server_socket_bind: ServerSocketBind,
+    // Roomler patch (#5578): `AgentConfig::server_waits`.
+    pub(crate) server_waits: Option<ServerWaits>,
     // Roomler patch (#2781): what each TURN URL came to
     // (`AgentConfig::relay_report`, or the agent's own).
     pub(crate) relay_report: Arc<super::relay_report::RelayReport>,
@@ -248,6 +253,7 @@ impl AgentInternal {
                 0
             }),
             server_socket_bind: config.server_socket_bind,
+            server_waits: config.server_waits,
             relay_report: config.relay_report.clone().unwrap_or_default(),
         };
 
@@ -596,6 +602,28 @@ impl AgentInternal {
             && (*self.carrier_rank)
                 .as_ref()
                 .is_some_and(|rank| rank.crosses_into_the_mesh(local, remote))
+    }
+
+    /// Roomler patch (#5578): waits out one of the [`ServerWaits`], and says
+    /// whether the servers it is for are to be asked. Not once a check of this
+    /// agent's was answered, and not once the agent is closed: both end the wait.
+    pub(crate) async fn needs_a_server(&self, wait: impl Fn(ServerWaits) -> Duration) -> bool {
+        let Some(wait) = self.server_waits.map(wait) else {
+            return true;
+        };
+        let until = Instant::now() + wait;
+        let answered =
+            |p: &Arc<CandidatePair>| p.state.load(Ordering::SeqCst) == CandidatePairState::Succeeded as u8;
+        loop {
+            let closed = *self.closed.borrow();
+            if closed || self.agent_conn.checklist.lock().await.iter().any(answered) {
+                return false;
+            }
+            if Instant::now() >= until {
+                return true;
+            }
+            tokio::time::sleep(SERVER_WAIT_LOOK).await;
+        }
     }
 
     /// Roomler patch (FR-148 P4 step 2): the gather that was to make the
