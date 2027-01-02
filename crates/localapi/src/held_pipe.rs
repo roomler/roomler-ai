@@ -6,12 +6,27 @@
 //! After a restart on a busy Windows computer an old daemon that is still
 //! leaving can hold `\\.\pipe\roomler` for minutes. Until it is gone the new
 //! daemon has no pipe of its own, and `roomler status` would wait for an answer
-//! that nobody gives. `roomler status` asks the local pipe first and alone for a
-//! second, and then a second pipe beside it, where such a daemon answers its
-//! status. On such a computer a daemon can need 8 s and more for each answer, so
-//! neither ends the other's open question. The second pipe is kept only where its
-//! owner is SYSTEM, and its answer is for a person to read; no program takes
-//! anything from it.
+//! that nobody gives. So the new daemon answers ONE question, [`Request::Status`],
+//! on a second pipe, and `roomler status` looks there when the local pipe gives
+//! no answer.
+//!
+//! **The daemon's half** ([`SecondPipe`]). Only a daemon that runs as SYSTEM has
+//! one. It opens when the local pipe has been refused for 2 s and closes as soon
+//! as the local pipe is this daemon's, so a start with nobody in the way opens
+//! none. It has two names, because two old daemons can be leaving at once and
+//! the younger of them may still hold the first. The names lie below a prefix
+//! where Windows lets only administrators and SYSTEM create a pipe.
+//!
+//! **What it answers.** `Status`, and a refusal to everything else: no other
+//! request reaches a handler. One question a connection, 4 KB, four connections
+//! at a time. A client has 5 s to ask and 5 s to take the answer. What the daemon
+//! needs between the two does not count against it.
+//!
+//! **The client's half** ([`find_status`]). The local pipe is asked first and
+//! alone for a second, then the second one beside it. On such a computer a daemon
+//! can need 8 s and more for each answer, so neither ends the other's open
+//! question. The second pipe is kept only where its owner is SYSTEM.
+//! Its answer is for a person to read; no program takes anything from it.
 //!
 //! On Linux and macOS there is none of this: a new daemon replaces the socket
 //! file, so the name leads to it at once.
@@ -26,6 +41,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[cfg(any(windows, test))]
+use crate::{LocalApiState, Request, Response};
 use crate::{NodeStatus, connect};
 
 /// What [`find_status`] found.
@@ -257,6 +274,231 @@ const SECOND_PIPE_NAMES: [&str; 2] = [
 /// The one account that owns the second pipe, and the one a client keeps it for.
 #[cfg(windows)]
 const SECOND_PIPE_OWNER: &str = crate::SYSTEM_SID;
+
+/// How long the local pipe is refused before the second one opens: the first
+/// refusal at or after this opens it. Without a load an old daemon's pipe was free
+/// 1.7 s after its end at the latest (FR-171), so an ordinary restart never gets
+/// there.
+#[cfg(windows)]
+const OPENS_AFTER: Duration = Duration::from_secs(2);
+
+/// How many questions are answered at a time.
+#[cfg(windows)]
+const AT_A_TIME: usize = 4;
+
+/// How long a client may take to ask, and again to take the answer and close:
+/// one that does neither would keep its place. What the daemon itself needs
+/// between the two is not the client's doing and does not count here.
+#[cfg(any(windows, test))]
+const CLIENT_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long the daemon may need for its status: after the longest look nobody
+/// waits for it any more.
+#[cfg(any(windows, test))]
+const STATUS_WITHIN: Duration = LONGEST_LOOK;
+
+/// The longest question. `{"t":"status"}` has 14 bytes.
+#[cfg(any(windows, test))]
+const QUESTION_BYTES: u64 = 4096;
+
+/// The refusal of every request but `Status`.
+#[cfg(any(windows, test))]
+const ONLY_THE_STATUS: &str = "only the status is answered here: another process still holds this \
+                               daemon's local pipe, and every other request needs that one";
+
+/// The second pipe's access list: its owner in full, administrators and the
+/// people who are signed in reading and writing data only
+/// (`crate::PIPE_CLIENT_ACCESS`), at medium integrity.
+#[cfg(windows)]
+fn second_pipe_sddl(owner: &str) -> String {
+    format!("O:{owner}D:(A;;GA;;;{owner})(A;;0x12008b;;;BA)(A;;0x12008b;;;IU)S:(ML;;NW;;;ME)")
+}
+
+/// A second pipe a daemon may open: its names, and who it belongs to.
+#[cfg(windows)]
+pub(crate) struct SecondPipe {
+    names: [String; 2],
+    /// As `S-1-…` text. Only a daemon that runs as this account opens it.
+    owner: String,
+    opens_after: Duration,
+    client_within: Duration,
+}
+
+/// A [`SecondPipe`] that is open. It closes when this is dropped.
+#[cfg(windows)]
+pub(crate) struct Beside(tokio::task::JoinHandle<()>);
+
+#[cfg(windows)]
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(windows)]
+impl SecondPipe {
+    /// The product's.
+    pub(crate) fn of_the_daemon() -> Self {
+        Self {
+            names: SECOND_PIPE_NAMES.map(String::from),
+            owner: SECOND_PIPE_OWNER.into(),
+            opens_after: OPENS_AFTER,
+            client_within: CLIENT_WITHIN,
+        }
+    }
+
+    /// Is it time for it, `refused` after the local pipe's first refusal?
+    pub(crate) fn is_due(&self, refused: Duration) -> bool {
+        refused >= self.opens_after
+    }
+
+    /// The local pipe has just been refused once more.
+    pub(crate) fn begin(self, state: std::sync::Arc<dyn LocalApiState>) -> Beside {
+        Beside(tokio::spawn(async move {
+            if crate::own_account_sid().as_deref() == Some(self.owner.as_str()) {
+                self.serve(&state).await;
+            }
+        }))
+    }
+
+    /// Open it and answer on it, until this future is dropped. Where it cannot be
+    /// opened there is none, with one line in the log, and it is tried again as
+    /// often as the local pipe is.
+    async fn serve(&self, state: &std::sync::Arc<dyn LocalApiState>) {
+        let mut said = false;
+        loop {
+            match self.open() {
+                Ok((name, first)) => {
+                    tracing::info!(
+                        pipe = name,
+                        "localapi: the status can be read on a second pipe until the local pipe \
+                         is this daemon's"
+                    );
+                    self.accept(name, first, state).await;
+                }
+                Err(e) if !said => tracing::warn!(
+                    error = %e,
+                    "localapi: no second pipe for the status; it can be read once the local pipe \
+                     is this daemon's"
+                ),
+                Err(_) => {}
+            }
+            said = true;
+            sleep(crate::PIPE_BIND_LATER).await;
+        }
+    }
+
+    /// The first of the two names that nobody has. Never an addition to a pipe
+    /// that is there already.
+    fn open(&self) -> std::io::Result<(&str, tokio::net::windows::named_pipe::NamedPipeServer)> {
+        let first = self.create(&self.names[0], true);
+        match first {
+            Ok(pipe) => Ok((&self.names[0], pipe)),
+            Err(_) => Ok((&self.names[1], self.create(&self.names[1], true)?)),
+        }
+    }
+
+    /// One listening end of `name`.
+    fn create(
+        &self,
+        name: &str,
+        first: bool,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        let mut security = crate::PipeSecurity::new(&second_pipe_sddl(&self.owner))?;
+        // SAFETY: `security` outlives the call, and the OS copies the descriptor.
+        unsafe {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(first)
+                // One more than are answered at a time: the one that listens.
+                .max_instances(AT_A_TIME + 1)
+                .create_with_security_attributes_raw(name, security.as_ptr())
+        }
+    }
+
+    /// Answer on `name`. One end always listens or waits to, so the name stays
+    /// this daemon's for as long as this runs.
+    async fn accept(
+        &self,
+        name: &str,
+        first: tokio::net::windows::named_pipe::NamedPipeServer,
+        state: &std::sync::Arc<dyn LocalApiState>,
+    ) {
+        const RETRY: Duration = Duration::from_millis(200);
+        let mut listening = first;
+        // Its tasks end with it.
+        let mut answering = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                came = listening.connect(), if answering.len() < AT_A_TIME => {
+                    let next = loop {
+                        match self.create(name, false) {
+                            Ok(next) => break next,
+                            Err(e) => {
+                                tracing::debug!(error = %e, "localapi: the second pipe waits for its next end");
+                                sleep(RETRY).await;
+                            }
+                        }
+                    };
+                    let asked = std::mem::replace(&mut listening, next);
+                    match came {
+                        Ok(()) => {
+                            let (state, within) = (state.clone(), self.client_within);
+                            answering.spawn(async move { answer_one(asked, &*state, within).await });
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "localapi: a client of the second pipe did not connect");
+                            sleep(RETRY).await;
+                        }
+                    }
+                }
+                _ = answering.join_next(), if !answering.is_empty() => {}
+            }
+        }
+    }
+}
+
+/// One question and its answer: the status, or the refusal. No other request
+/// reaches the daemon from here. The client has `within` to ask, and again to
+/// take the answer and close.
+#[cfg(any(windows, test))]
+async fn answer_one<T>(
+    stream: T,
+    state: &dyn LocalApiState,
+    within: Duration,
+) -> std::io::Result<()>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut rd = tokio::io::BufReader::new(rd.take(QUESTION_BYTES));
+    let mut question = Vec::new();
+    timeout(within, rd.read_until(b'\n', &mut question)).await??;
+    if question.last() != Some(&b'\n') {
+        // Nothing was asked, or it was too long.
+        return Ok(());
+    }
+    let answer = match serde_json::from_slice::<Request>(&question) {
+        Ok(Request::Status) => {
+            let status = timeout(STATUS_WITHIN, state.status_view()).await?;
+            Response::Status(Box::new(status))
+        }
+        _ => Response::Error {
+            message: ONLY_THE_STATUS.into(),
+        },
+    };
+    let mut out = serde_json::to_vec(&answer).map_err(std::io::Error::other)?;
+    out.push(b'\n');
+    let taken = async {
+        wr.write_all(&out).await?;
+        wr.flush().await?;
+        // The client closes when it has read the answer. What else it sends is
+        // not read as a question.
+        let mut rest = rd.into_inner().into_inner();
+        rest.read(&mut [0u8; 1]).await.map(drop)
+    };
+    timeout(within, taken).await?
+}
 
 /// One `Status` over the second pipe `name`, kept only where its owner is
 /// `owner`: that is asked before anything is sent.

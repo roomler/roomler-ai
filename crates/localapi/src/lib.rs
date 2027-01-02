@@ -5121,7 +5121,19 @@ async fn serve_windows(
     shutdown: watch::Receiver<bool>,
     pipe_pool: u32,
 ) -> std::io::Result<()> {
-    serve_windows_at(LOCALAPI_PIPE_NAME, state, shutdown, pipe_pool).await
+    let second = Some(held_pipe::SecondPipe::of_the_daemon());
+    serve_windows_with(LOCALAPI_PIPE_NAME, state, shutdown, pipe_pool, second).await
+}
+
+/// [`serve_windows_with`] with no second pipe.
+#[cfg(all(windows, test))]
+pub(crate) async fn serve_windows_at(
+    pipe_name: &str,
+    state: Arc<dyn LocalApiState>,
+    shutdown: watch::Receiver<bool>,
+    pipe_pool: u32,
+) -> std::io::Result<()> {
+    serve_windows_with(pipe_name, state, shutdown, pipe_pool, None).await
 }
 
 /// #3473 — how soon a refused pipe name is asked for again, `refused` after the
@@ -5160,12 +5172,16 @@ const PIPE_BIND_LATER: std::time::Duration = std::time::Duration::from_secs(30);
 /// kill switch); with N, up to N clients can open back-to-back and each
 /// accept task re-creates its own instance after handing the connected one
 /// off.
+///
+/// While the name is another process's, the status is answered on `second`
+/// (`held_pipe.rs`, #3473).
 #[cfg(windows)]
-pub(crate) async fn serve_windows_at(
+pub(crate) async fn serve_windows_with(
     pipe_name: &str,
     state: Arc<dyn LocalApiState>,
     mut shutdown: watch::Receiver<bool>,
     pipe_pool: u32,
+    mut second: Option<held_pipe::SecondPipe>,
 ) -> std::io::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -5186,6 +5202,7 @@ pub(crate) async fn serve_windows_at(
     // SAFETY: `security.as_ptr()` stays valid for the lifetime of `security`,
     // which outlives every create call below.
     let mut refused: Option<tokio::time::Instant> = None;
+    let mut beside = None;
     let first = loop {
         match unsafe {
             ServerOptions::new()
@@ -5207,7 +5224,10 @@ pub(crate) async fn serve_windows_at(
                         "localapi: pipe bind failed — another process may hold the pipe; retrying {again}"
                     );
                 }
-                refused.get_or_insert_with(tokio::time::Instant::now);
+                let since = *refused.get_or_insert_with(tokio::time::Instant::now);
+                if let Some(second) = second.take_if(|s| s.is_due(since.elapsed())) {
+                    beside = Some(second.begin(state.clone()));
+                }
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => {
@@ -5218,6 +5238,10 @@ pub(crate) async fn serve_windows_at(
             }
         }
     };
+
+    // Only now, with the name in hand: a client that finds the second pipe
+    // gone asks this one again.
+    drop(beside);
 
     // The spare instances. Only the very first create above may claim
     // `first_pipe_instance`; these join the name the first one now owns. Each

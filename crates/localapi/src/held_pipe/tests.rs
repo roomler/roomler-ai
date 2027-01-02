@@ -6,10 +6,13 @@
 
 use std::cell::Cell;
 use std::io::{Error, ErrorKind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::time::Instant;
 
 use super::*;
+use crate::{Client, FlowInfo, PeerInfo};
 
 const MS: Duration = Duration::from_millis(1);
 const SEC: Duration = Duration::from_secs(1);
@@ -370,15 +373,212 @@ fn a_person_is_told_what_works_and_after_five_minutes_what_helps() {
     );
 }
 
+// ---- The one question -------------------------------------------------------
+
+/// A daemon that has nothing but its status: whatever else a request reaches
+/// ends the test.
+#[derive(Default)]
+struct NothingElse {
+    asked: AtomicUsize,
+    /// How long it needs for its status.
+    needs: Duration,
+}
+
+#[async_trait::async_trait]
+impl LocalApiState for NothingElse {
+    fn status(&self) -> NodeStatus {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        status_of("new")
+    }
+    async fn status_view(&self) -> NodeStatus {
+        tokio::time::sleep(self.needs).await;
+        self.status()
+    }
+    fn peers(&self) -> Vec<PeerInfo> {
+        panic!("the peers were asked for")
+    }
+    fn flows(&self) -> Vec<FlowInfo> {
+        panic!("the flows were asked for")
+    }
+    fn consent_pending(&self) -> Vec<crate::ConsentRequest> {
+        panic!("the questions were asked for")
+    }
+    fn consent_decide(&self, _session_id: &str, _allow: bool) -> bool {
+        panic!("a question was answered")
+    }
+    async fn config_set(&self, _key: &str, _value: Option<&str>) -> Response {
+        panic!("a setting was changed")
+    }
+    async fn restart_daemon(&self, _reason: &str) -> Response {
+        panic!("a restart was asked for")
+    }
+    async fn exec_remote(
+        &self,
+        _node: &str,
+        _shell: &str,
+        _command: &str,
+        _timeout_ms: u64,
+    ) -> Response {
+        panic!("a command was run")
+    }
+}
+
+/// One connection with the daemon's own limits, and it has an end.
+async fn served(stream: DuplexStream, state: &NothingElse) -> std::io::Result<()> {
+    let connection = answer_one(stream, state, CLIENT_WITHIN);
+    let ends = tokio::time::timeout(600 * SEC, connection).await;
+    ends.expect("the connection ends")
+}
+
+/// What `answer_one` sends back for `sent`.
+async fn answered(state: &NothingElse, sent: &[u8]) -> String {
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    client.write_all(sent).await.unwrap();
+    client.shutdown().await.unwrap();
+    served(server, state).await.unwrap();
+    let mut got = String::new();
+    client.read_to_string(&mut got).await.unwrap();
+    got
+}
+
+#[tokio::test]
+async fn only_the_status_is_answered_and_no_other_request_reaches_the_daemon() {
+    let state = NothingElse::default();
+    let got = answered(&state, b"{\"t\":\"status\"}\n").await;
+    assert_eq!(
+        serde_json::from_str::<Response>(&got).unwrap(),
+        Response::Status(Box::new(status_of("new")))
+    );
+    assert_eq!(state.asked.load(Ordering::SeqCst), 1);
+
+    for line in [
+        r#"{"t":"peers"}"#,
+        r#"{"t":"flows"}"#,
+        r#"{"t":"consent_pending"}"#,
+        r#"{"t":"consent_decide","d":{"session_id":"s","allow":true}}"#,
+        r#"{"t":"config_get"}"#,
+        r#"{"t":"config_set","d":{"key":"files_dir","value":"C:\\x"}}"#,
+        r#"{"t":"restart_daemon","d":{"reason":"r"}}"#,
+        r#"{"t":"exec_remote","d":{"node":"n","shell":"s","command":"c","timeout_ms":1}}"#,
+        r#"{"t":"external_password_clear"}"#,
+        r#"{"t":"tail_log","d":{"source":"daemon"}}"#,
+        r#"{"t":"a_verb_of_a_later_release"}"#,
+        r#"{"t":"status"}{"t":"restart_daemon","d":{"reason":"r"}}"#,
+        "",
+        "no json",
+    ] {
+        let got = answered(&state, format!("{line}\n").as_bytes()).await;
+        match serde_json::from_str::<Response>(&got) {
+            Ok(Response::Error { message }) => assert_eq!(message, ONLY_THE_STATUS, "{line}"),
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    assert_eq!(state.asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn one_question_a_connection_and_none_over_4_kb() {
+    let state = NothingElse::default();
+    let twice = answered(&state, b"{\"t\":\"status\"}\n{\"t\":\"status\"}\n").await;
+    assert_eq!(twice.lines().count(), 1, "{twice}");
+
+    let padded = |n: usize| format!("{}{}\n", r#"{"t":"status"}"#, " ".repeat(n));
+    let fits = padded(QUESTION_BYTES as usize - 15);
+    assert_eq!(fits.len(), 4096);
+    assert_eq!(answered(&state, fits.as_bytes()).await.lines().count(), 1);
+    let one_more = padded(QUESTION_BYTES as usize - 14);
+    assert_eq!(answered(&state, one_more.as_bytes()).await, "");
+    // And an end without a question.
+    assert_eq!(answered(&state, b"{\"t\":\"status\"}").await, "");
+}
+
+/// On a very busy computer the daemon needs 8 s for each answer, and that is no
+/// fault of the client's.
+#[tokio::test(start_paused = true)]
+async fn a_status_that_takes_8_s_is_delivered() {
+    let needs = 8 * SEC;
+    let state = NothingElse {
+        needs,
+        ..Default::default()
+    };
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let begun = Instant::now();
+    let asks = async { Client::over(client).status().await };
+    let (status, served) = tokio::join!(asks, served(server, &state));
+    assert_eq!(status.expect("the status").name, "new");
+    assert_eq!(begun.elapsed(), needs);
+    served.unwrap();
+}
+
+/// The same with a limit: nobody waits longer than the longest look.
+#[tokio::test(start_paused = true)]
+async fn a_status_that_never_comes_is_given_up_after_60_s() {
+    let state = NothingElse {
+        needs: 3600 * SEC,
+        ..Default::default()
+    };
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let begun = Instant::now();
+    let asks = async { Client::over(client).status().await };
+    let (status, _) = tokio::join!(asks, served(server, &state));
+    assert!(status.is_err());
+    assert_eq!(begun.elapsed(), 60 * SEC);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_never_asks_is_ended_after_5_s() {
+    for begins in [&b""[..], b"{\"t\":\"stat"] {
+        let state = NothingElse::default();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        client.write_all(begins).await.unwrap();
+        let begun = Instant::now();
+        assert!(served(server, &state).await.is_err());
+        assert_eq!(begun.elapsed(), 5 * SEC);
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!((got.len(), state.asked.load(Ordering::SeqCst)), (0, 0));
+    }
+}
+
+/// Where the answer does not fit, and where it does and the client never closes.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_never_reads_is_ended_5_s_after_the_answer() {
+    for room in [16, 64 * 1024] {
+        for needs in [Duration::ZERO, 8 * SEC] {
+            let state = NothingElse {
+                needs,
+                ..Default::default()
+            };
+            let (mut client, server) = tokio::io::duplex(room);
+            client.write_all(b"{\"t\":\"status\"}\n").await.unwrap();
+            let begun = Instant::now();
+            assert!(served(server, &state).await.is_err());
+            assert_eq!(begun.elapsed(), needs + 5 * SEC, "room for {room}");
+        }
+    }
+}
+
 // ---- The pipes --------------------------------------------------------------
 
 #[cfg(windows)]
 mod on_windows {
-    use tokio::io::AsyncReadExt;
-    use tokio::net::windows::named_pipe::ServerOptions;
+    use std::sync::Arc;
+
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use tokio::sync::watch;
 
     use super::*;
-    use crate::{PipeSecurity, SYSTEM_SID};
+    use crate::{PipeSecurity, SYSTEM_SID, connect_windows_at, open_pipe_client};
+
+    /// The look's bounds for pipes that are really there.
+    const SHORT: Bounds = Bounds {
+        alone: Duration::from_millis(300),
+        again: Duration::from_millis(50),
+        says: Duration::from_secs(2),
+        end: Duration::from_secs(4),
+    };
+    const OPENED: &str = "the status can be read on a second pipe";
+    const NONE: &str = "no second pipe for the status";
 
     fn me() -> String {
         crate::own_account_sid().expect("this process's own account")
@@ -387,6 +587,324 @@ mod on_windows {
     /// A pipe name of this test's own.
     fn name(word: &str) -> String {
         format!(r"\\.\pipe\roomler-test-{word}-{}", std::process::id())
+    }
+
+    /// `name`, held by somebody who never answers on it.
+    fn held(name: &str) -> NamedPipeServer {
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(name)
+            .expect("the name is free before the test takes it")
+    }
+
+    /// Is there a pipe of that name?
+    async fn is_there(name: &str) -> bool {
+        match open_pipe_client(name).await {
+            Ok(_) => true,
+            Err(e) => e.kind() != ErrorKind::NotFound,
+        }
+    }
+
+    /// A new daemon on names of its own.
+    struct Daemon {
+        local: String,
+        second: [String; 2],
+        log: roomler_log_capture::Captured,
+        _scope: roomler_log_capture::Scope,
+        stop: watch::Sender<bool>,
+        serves: tokio::task::JoinHandle<std::io::Result<()>>,
+    }
+
+    /// What of its second pipe a test sets itself.
+    struct Set {
+        opens_after: Duration,
+        client_within: Duration,
+        /// How long it needs for its status.
+        needs: Duration,
+        owner: String,
+        /// False for a daemon from before this change.
+        has_one: bool,
+    }
+
+    impl Default for Set {
+        fn default() -> Self {
+            Self {
+                opens_after: 100 * MS,
+                client_within: 5 * SEC,
+                needs: Duration::ZERO,
+                owner: me(),
+                has_one: true,
+            }
+        }
+    }
+
+    impl Daemon {
+        fn start(word: &str, set: Set) -> Self {
+            let local = name(word);
+            let second = ["1", "2"].map(|n| name(&format!("{word}-second-{n}")));
+            let pipe = set.has_one.then(|| SecondPipe {
+                names: second.clone(),
+                owner: set.owner,
+                opens_after: set.opens_after,
+                client_within: set.client_within,
+            });
+            let log = roomler_log_capture::Captured::default();
+            let scope =
+                roomler_log_capture::set_default(roomler_log_capture::fmt(log.clone()).finish());
+            let (stop, stopped) = watch::channel(false);
+            let at = local.clone();
+            let serves = tokio::spawn(async move {
+                let state: Arc<dyn LocalApiState> = Arc::new(NothingElse {
+                    needs: set.needs,
+                    ..Default::default()
+                });
+                crate::serve_windows_with(&at, state, stopped, 2, pipe).await
+            });
+            Self {
+                local,
+                second,
+                log,
+                _scope: scope,
+                stop,
+                serves,
+            }
+        }
+
+        /// `roomler status` as it asks these names.
+        async fn look(&self) -> std::io::Result<StatusFound> {
+            self.look_within(&SHORT).await
+        }
+
+        async fn look_within(&self, bounds: &Bounds) -> std::io::Result<StatusFound> {
+            let owner = me();
+            look(
+                || async { connect_windows_at(&self.local).await?.status().await },
+                |n| ask_second(&self.second[n], &owner),
+                bounds,
+                || {},
+            )
+            .await
+        }
+
+        async fn said(&self, words: &str) {
+            for _ in 0..200 {
+                if self.log.text().contains(words) {
+                    return;
+                }
+                tokio::time::sleep(20 * MS).await;
+            }
+            panic!("never said \"{words}\": {}", self.log.text());
+        }
+
+        fn times(&self, words: &str) -> usize {
+            self.log.text().matches(words).count()
+        }
+
+        async fn end(self) {
+            self.stop.send(true).unwrap();
+            self.serves.await.unwrap().unwrap();
+        }
+    }
+
+    /// The fault itself: a local pipe that takes the question and never answers,
+    /// and then, its one end used up, one that is busy.
+    #[tokio::test]
+    async fn the_new_daemons_status_is_read_beside_a_held_pipe() {
+        let _held = held(&name("held"));
+        let daemon = Daemon::start("held", Set::default());
+        for _ in 0..3 {
+            let found = daemon.look().await.expect("the new daemon's status");
+            assert_eq!((found.status.name.as_str(), found.beside), ("new", true));
+        }
+        daemon.end().await;
+    }
+
+    /// A daemon that needs more than three times as long for its status as a client
+    /// may for its question.
+    #[tokio::test]
+    async fn a_daemon_that_needs_long_for_its_status_is_read_beside_a_held_pipe() {
+        let _held = held(&name("slow"));
+        let (client_within, needs) = (300 * MS, SEC);
+        let daemon = Daemon::start(
+            "slow",
+            Set {
+                client_within,
+                needs,
+                ..Set::default()
+            },
+        );
+        let found = daemon.look().await.expect("the new daemon's status");
+        assert_eq!((found.status.name.as_str(), found.beside), ("new", true));
+        daemon.end().await;
+    }
+
+    /// The same against a daemon from before this change: an end, in words, beside a
+    /// silent pipe and beside a busy one.
+    #[tokio::test]
+    async fn beside_an_older_daemon_the_look_has_an_end() {
+        let _held = held(&name("older"));
+        let has_one = false;
+        let daemon = Daemon::start(
+            "older",
+            Set {
+                has_one,
+                ..Set::default()
+            },
+        );
+        // A busy pipe is tried for 315 ms before it counts as busy, and the local
+        // pipe has longer than that alone, as the product's.
+        let bounds = Bounds {
+            alone: 700 * MS,
+            end: SEC,
+            ..SHORT
+        };
+        let e = daemon.look_within(&bounds).await.expect_err("no answer");
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+        let busy = open_pipe_client(&daemon.local).await;
+        assert!(is_busy(&busy.expect_err("its one end is used up")));
+        let e = daemon.look_within(&bounds).await.expect_err("no answer");
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+        daemon.end().await;
+    }
+
+    /// An older command knows the local pipe alone. It is as it was: no answer
+    /// while the pipe is held, and the status once it is free. The second pipe is
+    /// closed then.
+    #[tokio::test]
+    async fn a_pipe_that_comes_free_closes_the_second_one() {
+        let held = held(&name("free"));
+        let daemon = Daemon::start("free", Set::default());
+        daemon.said(OPENED).await;
+        {
+            let mut older = connect_windows_at(&daemon.local).await.expect("it opens");
+            let silent = tokio::time::timeout(300 * MS, older.status()).await;
+            assert!(silent.is_err(), "nobody is behind it");
+        }
+        drop(held);
+        daemon.said("localapi: named-pipe listener up").await;
+        for name in &daemon.second {
+            for left in (0..50).rev() {
+                if !is_there(name).await {
+                    break;
+                }
+                assert!(left > 0, "{name} is still there");
+                tokio::time::sleep(20 * MS).await;
+            }
+        }
+        let found = daemon.look().await.unwrap();
+        assert_eq!((found.status.name.as_str(), found.beside), ("new", false));
+        let mut older = connect_windows_at(&daemon.local).await.unwrap();
+        assert_eq!(older.status().await.unwrap().name, "new");
+        daemon.end().await;
+    }
+
+    /// The product's own 2 s. An ordinary restart's pipe was free after 1.7 s at the
+    /// latest.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_with_a_free_pipe_or_a_short_hold_opens_no_second_one() {
+        for (word, hold) in [("clean", None), ("short", Some(1900 * MS))] {
+            let holder = hold.map(|_| held(&name(word)));
+            let opens_after = OPENS_AFTER;
+            let daemon = Daemon::start(
+                word,
+                Set {
+                    opens_after,
+                    ..Set::default()
+                },
+            );
+            tokio::time::sleep(hold.unwrap_or(100 * MS)).await;
+            drop(holder);
+            tokio::time::sleep(5 * SEC).await;
+            assert_eq!(daemon.times("localapi: named-pipe listener up"), 1);
+            assert_eq!(daemon.times("second pipe"), 0, "{}", daemon.log.text());
+            tokio::time::resume();
+            assert!(!is_there(&daemon.second[0]).await, "{word}");
+            assert!(!daemon.look().await.unwrap().beside, "{word}");
+            daemon.end().await;
+            tokio::time::pause();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pipe_that_is_held_for_two_seconds_has_the_second_one_at_once() {
+        let _held = held(&name("two"));
+        let opens_after = OPENS_AFTER;
+        let daemon = Daemon::start(
+            "two",
+            Set {
+                opens_after,
+                ..Set::default()
+            },
+        );
+        tokio::time::sleep(1900 * MS).await;
+        assert_eq!(daemon.times(OPENED), 0, "{}", daemon.log.text());
+        tokio::time::sleep(200 * MS).await;
+        assert_eq!(daemon.times(OPENED), 1, "{}", daemon.log.text());
+        daemon.end().await;
+    }
+
+    /// Hours on a clock that stands still, then a question on the real one.
+    #[tokio::test(start_paused = true)]
+    async fn a_pipe_that_is_held_for_hours_has_the_second_one_all_the_time() {
+        let _held = held(&name("hours"));
+        let daemon = Daemon::start("hours", Set::default());
+        tokio::time::sleep(6 * 3600 * SEC).await;
+        assert_eq!(daemon.times(OPENED), 1, "{}", daemon.log.text());
+        tokio::time::resume();
+        let found = daemon.look().await.unwrap();
+        assert_eq!((found.status.name.as_str(), found.beside), ("new", true));
+        daemon.end().await;
+    }
+
+    #[tokio::test]
+    async fn a_first_name_that_is_taken_leaves_the_other_one() {
+        let _held = held(&name("other"));
+        let _first = held(&name("other-second-1"));
+        let daemon = Daemon::start("other", Set::default());
+        daemon.said(OPENED).await;
+        // The log writes a backslash twice.
+        let other = daemon.second[1].trim_start_matches(r"\\.\pipe\");
+        assert!(daemon.log.text().contains(other), "{}", daemon.log.text());
+        let found = daemon.look().await.unwrap();
+        assert_eq!((found.status.name.as_str(), found.beside), ("new", true));
+        daemon.end().await;
+    }
+
+    /// Where neither name can be had there is no second pipe, and everything is
+    /// as it was: one line, however long it lasts.
+    #[tokio::test(start_paused = true)]
+    async fn where_no_name_can_be_had_there_is_one_line_and_no_second_pipe() {
+        let _held = held(&name("none"));
+        let _first = held(&name("none-second-1"));
+        let second = held(&name("none-second-2"));
+        let daemon = Daemon::start("none", Set::default());
+        tokio::time::sleep(300 * SEC).await;
+        assert_eq!((daemon.times(NONE), daemon.times(OPENED)), (1, 0));
+        drop(second);
+        tokio::time::sleep(31 * SEC).await;
+        assert_eq!((daemon.times(NONE), daemon.times(OPENED)), (1, 1));
+        daemon.end().await;
+    }
+
+    /// Only a daemon that runs as the pipe's owner has one, and says nothing of it
+    /// otherwise.
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_of_another_account_has_no_second_pipe() {
+        if me() == SYSTEM_SID {
+            return;
+        }
+        let _held = held(&name("person"));
+        let owner = SYSTEM_SID.to_string();
+        let daemon = Daemon::start(
+            "person",
+            Set {
+                owner,
+                ..Set::default()
+            },
+        );
+        tokio::time::sleep(300 * SEC).await;
+        assert_eq!(daemon.times("second pipe"), 0, "{}", daemon.log.text());
+        daemon.end().await;
     }
 
     /// The second pipe of any owner but the one that is asked for is refused
@@ -403,7 +921,7 @@ mod on_windows {
         for (n, owner) in owners.into_iter().enumerate() {
             // A name for each: Windows can still have the pipe of the turn before.
             let pipe = name(&format!("owner-{n}"));
-            let mut security = PipeSecurity::new(&format!("O:{owner}D:(A;;GA;;;{owner})")).unwrap();
+            let mut security = PipeSecurity::new(&second_pipe_sddl(&owner)).unwrap();
             // SAFETY: `security` outlives the call.
             let mut server = unsafe {
                 ServerOptions::new()
@@ -424,16 +942,168 @@ mod on_windows {
         }
     }
 
-    /// The product's names and the owner it is asked for.
+    /// Four silent clients: a fifth question waits for a place, and a silent one
+    /// has its place for a set time only.
+    #[tokio::test]
+    async fn a_silent_client_keeps_its_place_for_a_set_time_only() {
+        let _held = held(&name("four"));
+        let client_within = 1500 * MS;
+        let daemon = Daemon::start(
+            "four",
+            Set {
+                client_within,
+                ..Set::default()
+            },
+        );
+        daemon.said(OPENED).await;
+        let begun = Instant::now();
+        let mut silent = Vec::new();
+        for _ in 0..4 {
+            silent.push(open_pipe_client(&daemon.second[0]).await.unwrap());
+        }
+        let owner = me();
+        let fifth = tokio::time::timeout(5 * SEC, ask_second(&daemon.second[0], &owner));
+        let status = fifth.await.expect("it has its turn in time").unwrap();
+        assert_eq!(status.name, "new");
+        let after = begun.elapsed();
+        assert!(after >= 1400 * MS, "a fifth at once: {after:?}");
+        // Their pipes are closed.
+        let mut got = [0u8; 1];
+        let read = tokio::time::timeout(SEC, silent[0].read(&mut got)).await;
+        assert!(!matches!(read, Ok(Ok(n)) if n > 0) && read.is_ok());
+        daemon.end().await;
+    }
+
+    /// Over the pipe itself: an order is refused, and the connection ends with its
+    /// one answer.
+    #[tokio::test]
+    async fn an_order_over_the_second_pipe_is_refused() {
+        let _held = held(&name("order"));
+        let daemon = Daemon::start("order", Set::default());
+        daemon.said(OPENED).await;
+        let order = Request::RestartDaemon { reason: "r".into() };
+        let mut client = Client::over(open_pipe_client(&daemon.second[0]).await.unwrap());
+        match client.request(&order).await.unwrap() {
+            Response::Error { message } => assert_eq!(message, ONLY_THE_STATUS),
+            other => panic!("{other:?}"),
+        }
+        assert!(client.status().await.is_err(), "one question a connection");
+        daemon.end().await;
+    }
+
+    /// The product's own: below the prefix, SYSTEM's, and for SYSTEM's alone.
     #[test]
     fn the_products_second_pipe_is_systems() {
+        let product = SecondPipe::of_the_daemon();
+        assert_eq!(product.owner, "S-1-5-18");
         assert_eq!(SECOND_PIPE_OWNER, "S-1-5-18");
-        assert_ne!(SECOND_PIPE_NAMES[0], SECOND_PIPE_NAMES[1]);
-        for name in SECOND_PIPE_NAMES {
+        for name in &product.names {
             assert!(
                 name.starts_with(r"\\.\pipe\ProtectedPrefix\Administrators\"),
                 "{name}"
             );
         }
+        assert_ne!(product.names[0], product.names[1]);
+        assert_eq!(product.opens_after, 2 * SEC);
+        assert_eq!(product.client_within, 5 * SEC);
+        let mut security = PipeSecurity::new(&second_pipe_sddl(&product.owner)).unwrap();
+        assert!(!security.as_ptr().is_null());
+        assert_eq!(owner_of(&security), "S-1-5-18");
+    }
+
+    /// The owner that a descriptor names.
+    fn owner_of(security: &PipeSecurity) -> String {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorOwner, PSID};
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut defaulted = 0;
+        // SAFETY: a live descriptor; `owner` points into it.
+        let ok = unsafe { GetSecurityDescriptorOwner(security.psd, &mut owner, &mut defaulted) };
+        assert_ne!(ok, 0);
+        crate::sid_text(owner).expect("the descriptor has an owner")
+    }
+
+    /// What the two names rest on, and Microsoft does not document: without an
+    /// administrator's rights no pipe can be made below the prefix. The same call
+    /// with an ordinary name works, so this cell reads what it means to.
+    #[test]
+    fn a_program_without_an_administrators_rights_makes_no_pipe_below_the_prefix() {
+        let test = format!("roomler-test-prefix-{}", std::process::id());
+        let below = format!(r"\\.\pipe\ProtectedPrefix\Administrators\{test}\status-1");
+        let control = format!(r"\\.\pipe\{test}-control");
+        let (below, control) =
+            without_an_administrators_rights(move || (raw_create(&below), raw_create(&control)));
+        assert_eq!(below, Err(5), "access denied");
+        assert_eq!(control, Ok(()));
+    }
+
+    /// Make the pipe and let it go again: the error's number, if there is one.
+    fn raw_create(name: &str) -> Result<(), u32> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        };
+        use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated name and the default descriptor; the handle is
+        // closed below, once.
+        unsafe {
+            let pipe = CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                512,
+                512,
+                0,
+                std::ptr::null(),
+            );
+            if pipe == INVALID_HANDLE_VALUE {
+                return Err(GetLastError());
+            }
+            CloseHandle(pipe);
+        }
+        Ok(())
+    }
+
+    /// `run` on a thread with this process's own rights less an administrator's,
+    /// so it says the same in an elevated test run as in any other.
+    fn without_an_administrators_rights<T: Send + 'static>(
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            CreateRestrictedToken, ImpersonateLoggedOnUser, LUA_TOKEN, TOKEN_ALL_ACCESS,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        std::thread::spawn(move || {
+            let (mut own, mut less) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: this process's own token and a lesser copy of it, each closed
+            // once. The thread ends with the copy still on it.
+            unsafe {
+                assert_ne!(
+                    OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own),
+                    0
+                );
+                let made = CreateRestrictedToken(
+                    own,
+                    LUA_TOKEN,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    &mut less,
+                );
+                assert_ne!(made, 0, "{}", Error::last_os_error());
+                let taken = ImpersonateLoggedOnUser(less);
+                assert_ne!(taken, 0, "{}", Error::last_os_error());
+                CloseHandle(own);
+                CloseHandle(less);
+            }
+            run()
+        })
+        .join()
+        .unwrap()
     }
 }
