@@ -78,6 +78,7 @@ import {
   nextStallTicks,
   isDeadAir,
   agentIsWaiting,
+  waitRestsTheWatch,
   advanceEndsWait,
   mediaStopAfterTick,
   waitKeptAcrossReconnect,
@@ -6004,6 +6005,14 @@ describe('FR-93: an agent that says it cannot capture is believed', () => {
     expect(agentIsWaiting(w, 999_999)).toBe(true)
     expect(agentIsWaiting(w, 1_000_000 + RC_MEDIA_WAITING_GRACE_MS - 1)).toBe(true)
     expect(agentIsWaiting(w, 1_000_000 + RC_MEDIA_WAITING_GRACE_MS)).toBe(false)
+    // #5632 — over a picture it holds the watchdog back once there was one.
+    const over = { ...w, for: 'display_wake', shown: true }
+    expect(waitRestsTheWatch(null, true, 0)).toBe(false)
+    expect(waitRestsTheWatch(w, false, 999_999)).toBe(true)
+    expect(waitRestsTheWatch({ ...over, shown: false }, false, 999_999)).toBe(true)
+    expect(waitRestsTheWatch(over, false, 999_999)).toBe(false)
+    expect(waitRestsTheWatch(over, true, 999_999)).toBe(true)
+    expect(waitRestsTheWatch(over, true, 1_000_000 + RC_MEDIA_WAITING_GRACE_MS)).toBe(false)
   })
 
   // FR-93 P5f — the agent's last frame travels on the video channel and its

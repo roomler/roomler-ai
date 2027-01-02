@@ -1247,6 +1247,20 @@ export function agentIsWaiting(waiting: RcMediaWaiting | null, nowMs: number): b
   return waiting !== null && nowMs < waiting.deadlineMs + RC_MEDIA_WAITING_GRACE_MS
 }
 
+/** #5632 — does what the agent waits for hold the watchdog back? A wait with no
+ *  picture does, until its deadline: silence is what it means. The notice over a
+ *  picture (`shown`) does only once this session has shown one. Without it the
+ *  picture was lost, or could not be decoded, and nothing but the watchdog's key
+ *  frame, or a new session, brings it: the band would lie over an empty stage for
+ *  the notice's whole hour. */
+export function waitRestsTheWatch(
+  waiting: RcMediaWaiting | null,
+  sessionPainted: boolean,
+  nowMs: number,
+): boolean {
+  return agentIsWaiting(waiting, nowMs) && (sessionPainted || waiting?.shown !== true)
+}
+
 /** FR-93 P5j — the wait a redial keeps on screen. A computer that said it was
  *  going to sleep keeps saying so while this viewer redials it: the dead link
  *  is the sleep's consequence, not news. Before this, the redial's teardown
@@ -5374,7 +5388,8 @@ export function useRemoteControl(
       // that said it waits for the person at the screen, until the dialog's
       // deadline: a re-created session would only hand the person's answer to
       // a session this viewer no longer shows.
-      const agentSaidNoPixels = mediaUnavailable.value !== null || agentIsWaiting(mediaWaiting.value, Date.now())
+      const agentSaidNoPixels =
+        mediaUnavailable.value !== null || waitRestsTheWatch(mediaWaiting.value, sessionPainted, Date.now())
       stallTicks = nextStallTicks(stallTicks, advanced, agentSaidNoPixels)
       // FR-135 R2 — the first picture ends what the page said about having none.
       mediaSilent.value = nextMediaSilent(mediaSilent.value, advanced, sessionPainted, mediaPlan.value !== null, stallTicks)
@@ -10982,7 +10997,10 @@ export function useRemoteControl(
         // path to the device works: earlier frameless attempts were not a
         // network problem.
         deadAirStreak.value = 0
-        reconnectAttempt.value = 0
+        // #5632 — the notice over a picture is no picture. Each new session of
+        // such a computer hears it, so where none ever comes it would start the
+        // ladder again each time, 250 ms after the last one. The picture does.
+        if (!parsed.shown) reconnectAttempt.value = 0
         notice.value = null
       } else if (parsed?.kind === 'media_live') {
         // #5632 — the only word that ends the notice over a picture, and it ends

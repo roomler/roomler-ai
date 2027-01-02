@@ -330,6 +330,108 @@ describe('#5632 — the notice over a picture that may be old', () => {
     r.rc.disconnect()
   })
 
+  // The watchdog's own numbers: it asks for a key frame after 6 s without media,
+  // and makes the session anew after 10.
+  const asks = (r: Rig) => r.control().sent.filter((m) => String(m).includes('rc:keyframe')).length
+  /** A session that is up with no picture yet, and told that it may be old. */
+  const upWithNoPicture = (r: Rig, sid: string) => {
+    r.pc().setState('connected')
+    r.control().open()
+    dark(r)
+    expect(r.rc.sessionId.value).toBe(sid)
+  }
+
+  it('once this session has shown a picture, the watch rests under it', async () => {
+    const r = makeRig()
+    await live(r)
+    await flush(2_000)
+    still()
+    dark(r)
+    await flush(60_000)
+    expect(asks(r), 'nothing is wrong').toBe(0)
+    expect(FakePc.all).toHaveLength(1)
+    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
+    r.rc.disconnect()
+  })
+
+  it('with no picture at all a key frame is asked for, and then a new session', async () => {
+    const r = makeRig()
+    still()
+    await live(r)
+    dark(r)
+    await flush(6_500)
+    expect(asks(r), 'the picture is asked for').toBe(1)
+    expect(FakePc.all).toHaveLength(1)
+    await flush(6_000)
+    expect(r.sentOf('rc:session.request'), 'and then the session is made anew').toHaveLength(2)
+    r.rc.disconnect()
+  })
+
+  it('a picture that the key frame brings ends it: nothing is made anew', async () => {
+    const r = makeRig()
+    still()
+    await live(r)
+    dark(r)
+    await flush(6_500)
+    expect(asks(r)).toBe(1)
+    r.pc().bytes += 10_000
+    await flush(60_000)
+    expect(asks(r)).toBe(1)
+    expect(FakePc.all).toHaveLength(1)
+    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
+    r.rc.disconnect()
+  })
+
+  it('a wait with no picture starts the ladder of the redials again, as before; this notice does not', async () => {
+    const r = makeRig()
+    still()
+    await live(r)
+    await flush(12_000)
+    await nextRequest(r)
+    const sid = S2
+    r.deliver({ t: 'rc:session.created', session_id: sid, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: sid })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: sid, sdp: 'v=0\r\n' })
+    await flush()
+    upWithNoPicture(r, sid)
+    expect(r.rc.reconnectAttempt.value).toBeGreaterThan(0)
+    dark(r, {})
+    expect(r.rc.reconnectAttempt.value).toBe(0)
+    r.rc.disconnect()
+  })
+
+  it('ten sessions in a row without one: each waits longer than the last, up to 8 s, and no network is blamed', async () => {
+    const r = makeRig()
+    const at: Record<string, number[]> = { 'rc:terminate': [], 'rc:session.request': [] }
+    const send = r.ws.sendRaw
+    r.ws.sendRaw = (m: unknown) => {
+      at[(m as Msg).t]?.push(Date.now())
+      send(m)
+    }
+    still()
+    await live(r)
+    dark(r)
+    for (let n = 2; n <= 10; n += 1) {
+      for (let i = 0; i < 100 && at['rc:session.request']!.length < n; i += 1) await flush(250)
+      expect(r.rc.notice.value, `before session ${n}`).toBeNull()
+      const sid = `${S1.slice(0, -2)}${(0xd0 + n).toString(16)}`
+      r.deliver({ t: 'rc:session.created', session_id: sid, agent_id: AGENT })
+      r.deliver({ t: 'rc:ready', session_id: sid })
+      await flush()
+      r.deliver({ t: 'rc:sdp.answer', session_id: sid, sdp: 'v=0\r\n' })
+      await flush()
+      upWithNoPicture(r, sid)
+    }
+    const waited = at['rc:session.request']!.slice(1).map((t, i) => t - at['rc:terminate']![i]!)
+    expect(waited).toEqual([250, 500, 1000, 2000, 4000, 8000, 8000, 8000, 8000])
+    // The picture came at last, so the next trouble begins at the ladder's foot.
+    r.pc().bytes += 10_000
+    await flush(2_000)
+    expect(r.rc.reconnectAttempt.value).toBe(0)
+    r.rc.disconnect()
+  })
+
   it('it ends with the session, and the next one says it again', async () => {
     const r = makeRig()
     await live(r)

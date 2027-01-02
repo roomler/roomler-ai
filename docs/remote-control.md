@@ -1146,7 +1146,13 @@ a session's capture on Windows opens with that
   default).
 - **A viewer that joins while the notice stands hears it at once**, before its first
   picture. In that moment the band stands over an empty stage, and the picture then
-  comes under it.
+  comes under it. If none comes, lost on the way or not decoded, the page does what it
+  does for any silence: a key frame asked for after 6 s, a new session after 10. Under
+  this notice its watchdog rests only once the session has shown a picture
+  (`waitRestsTheWatch`, `useRemoteControl.ts`). The notice does not start the ladder of
+  the redials again, so session after session without a picture waits longer, up to
+  8 s. It is no dead air: the word came over the control channel, so no network is
+  blamed.
 - **No frame ends that notice.** On a slow path one from before it comes at any time
   after it, and would pass for live. So the page keeps it until the daemon says
   `rc:media-live`, or the session ends (`mediaWaitingAfterTick`,
