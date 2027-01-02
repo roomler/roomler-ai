@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::time::Instant;
 
 use super::*;
-use crate::{Client, FlowInfo, PeerInfo};
+use crate::{Client, FlowInfo, PeerInfo, RestartStep, restart_step, wait_with};
 
 const MS: Duration = Duration::from_millis(1);
 const SEC: Duration = Duration::from_secs(1);
@@ -351,6 +351,238 @@ async fn one_name_that_goes_does_not_end_the_question_to_the_other() {
     };
     let went = look_at(|_| NOT_TRUSTED, names, &Bounds::FOR_A_PERSON).await;
     assert_eq!((went.who(), went.after), (("one", true), 13 * SEC));
+}
+
+// ---- The wait after a restart -----------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_of_a_silent_or_busy_local_pipe_ends_with_the_callers_wait() {
+    for rest in [Duration::ZERO, 2 * SEC, 5 * SEC, 42 * SEC] {
+        for local in [Does::Silent, Does::Busy] {
+            let bounds = Bounds::for_a_probe(rest);
+            let went = look_at(|_| local, |_, _| NOBODY, &bounds).await;
+            assert_eq!(went.after, rest, "{local:?}");
+            assert_eq!(probed(went.found), RestartProbe::Busy);
+        }
+    }
+}
+
+/// The service has to be started then, so the caller hears it at once.
+#[tokio::test(start_paused = true)]
+async fn a_probe_says_at_once_that_there_is_no_pipe_at_all() {
+    for rest in [SEC, 42 * SEC] {
+        let went = look_at(|_| NOBODY, |_, _| NOBODY, &Bounds::for_a_probe(rest)).await;
+        assert_eq!(went.after, Duration::ZERO);
+        assert_eq!(probed(went.found), RestartProbe::Gone);
+    }
+}
+
+/// How a wait of 60 s went.
+struct Waited {
+    got: Result<crate::Restarted, String>,
+    after: Duration,
+    /// When the service was started.
+    starts: Vec<Duration>,
+}
+
+/// A wait where the local pipe does `local(n, t)` with a question at the time `t`,
+/// after `n` starts of the service, and the second pipe's name `i` `second(i, t)`.
+async fn wait_over(
+    local: impl Fn(usize, Duration) -> Does,
+    second: impl Fn(usize, Duration) -> Does,
+    caller_starts: bool,
+    beside_will_do: bool,
+) -> Waited {
+    let begun = Instant::now();
+    let starts = std::cell::RefCell::new(Vec::new());
+    let ask = || {
+        let n = starts.borrow().len();
+        local(n, begun.elapsed()).with("new")
+    };
+    let ask_second = |i| second(i, begun.elapsed()).with("new");
+    let probe = |rest| {
+        let (ask, ask_second) = (&ask, &ask_second);
+        async move {
+            let bounds = Bounds::for_a_probe(rest);
+            probed(look(ask, ask_second, &bounds, || {}).await)
+        }
+    };
+    let start = || {
+        starts.borrow_mut().push(begun.elapsed());
+        async { Ok(()) }
+    };
+    let old = DaemonInstance::leaving(7, 1);
+    let got = wait_with(probe, old, caller_starts, start, 60 * SEC, beside_will_do).await;
+    let after = begun.elapsed();
+    let starts = starts.take();
+    Waited { got, after, starts }
+}
+
+/// On a very busy computer the daemon has its local pipe and needs 8 s for each
+/// answer. Nobody drops the question before that.
+#[tokio::test(start_paused = true)]
+async fn a_daemon_that_needs_8_s_for_each_answer_is_back_in_both_waits() {
+    for beside_will_do in [true, false] {
+        let slow = |_, _| Does::Answers(8 * SEC);
+        let went = wait_over(slow, |_, _| NOBODY, true, beside_will_do).await;
+        let back = crate::Restarted {
+            pid: Some(7),
+            beside: false,
+        };
+        assert_eq!((went.got, went.after), (Ok(back), 8 * SEC));
+        assert!(went.starts.is_empty());
+    }
+}
+
+/// The same daemon beside a local pipe that is busy: `roomler restart` is done, and
+/// whoever needs the local pipe hears at the end that the new daemon runs. Nobody
+/// starts the service.
+#[tokio::test(start_paused = true)]
+async fn beside_a_busy_local_pipe_a_daemon_that_needs_8_s_is_seen_by_both_waits() {
+    let went = wait_over(|_, _| Does::Busy, needs_8_s, true, true).await;
+    let back = crate::Restarted {
+        pid: Some(7),
+        beside: true,
+    };
+    assert_eq!((went.got, went.after), (Ok(back), 8 * SEC));
+    assert!(went.starts.is_empty());
+
+    let went = wait_over(|_, _| Does::Busy, needs_8_s, true, false).await;
+    let words = went.got.unwrap_err();
+    assert!(words.starts_with("the new daemon runs (pid 7)"), "{words}");
+    assert_eq!(went.after, 60 * SEC);
+    assert!(went.starts.is_empty());
+}
+
+/// Also where the pipe falls silent shortly before that, or refuses to the end.
+#[tokio::test(start_paused = true)]
+async fn a_silent_local_pipe_and_no_second_one_end_with_the_callers_wait() {
+    for silent_from in [Duration::ZERO, 57 * SEC, 9999 * SEC] {
+        let local = |_, t: Duration| match t {
+            t if t >= silent_from => Does::Silent,
+            // The looks after it come at 0.3 s, 0.8 s and so on: the last whole
+            // pause would end at 60.3 s.
+            t if t.is_zero() => Does::EndsAfter(300 * MS),
+            _ => NOT_TRUSTED,
+        };
+        for beside_will_do in [true, false] {
+            let went = wait_over(local, |_, _| NOBODY, true, beside_will_do).await;
+            assert_eq!(
+                (went.got, went.after),
+                (Err("no new daemon answered within 60 s".into()), 60 * SEC),
+                "silent from {silent_from:?}"
+            );
+            assert!(went.starts.is_empty());
+        }
+    }
+}
+
+/// The first start came to nothing, because the old daemon was still there. Its
+/// pipe goes while a question to it is open, or while all its ends are taken, and
+/// the service is started then.
+#[tokio::test(start_paused = true)]
+async fn a_pipe_that_goes_in_the_middle_of_a_look_has_the_service_started() {
+    let goes_at = 20 * SEC;
+    for busy in [false, true] {
+        let local = |starts, t| match starts {
+            0 => NOBODY,
+            1 if t < goes_at && busy => Does::Busy,
+            1 if t < goes_at => Does::EndsAfter(goes_at.saturating_sub(t)),
+            1 => NOBODY,
+            _ => Does::Answers(Duration::ZERO),
+        };
+        let went = wait_over(local, |_, _| NOBODY, true, false).await;
+        // A busy pipe is asked each second, so it is seen within one.
+        assert_eq!((went.starts.len(), went.starts[0]), (2, Duration::ZERO));
+        let seen = went.starts[1];
+        let within = if busy { SEC } else { Duration::ZERO };
+        assert!(seen >= goes_at && seen <= goes_at + within, "{seen:?}");
+        assert_eq!(went.got.unwrap().pid, Some(7));
+        assert_eq!(went.after, seen + crate::RESTART_POLL);
+    }
+}
+
+/// The app awaits its wait in a task that may move between threads.
+#[test]
+fn the_look_and_the_waits_may_move_between_threads() {
+    fn may_move<T: Send>(_: T) {}
+    let old = DaemonInstance::leaving(7, 1);
+    let start = || async { Ok(()) };
+    may_move(find_status(|| {}));
+    may_move(crate::wait_for_restart(old, true, start, SEC));
+    may_move(crate::wait_for_restart_or_beside(old, true, start, SEC));
+}
+
+#[test]
+fn a_probe_tells_a_daemon_with_the_local_pipe_from_one_beside_it() {
+    let new = DaemonInstance::leaving(7, 1000);
+    let found = |beside| {
+        Ok(StatusFound {
+            status: status_of("h"),
+            beside,
+        })
+    };
+    let refused = |kind: ErrorKind| Err(Error::from(kind));
+    assert_eq!(probed(found(false)), RestartProbe::Up(new));
+    assert_eq!(probed(found(true)), RestartProbe::Beside(new));
+    assert_eq!(probed(refused(ErrorKind::NotFound)), RestartProbe::Gone);
+    assert_eq!(
+        probed(refused(ErrorKind::ConnectionRefused)),
+        RestartProbe::Gone
+    );
+    assert_eq!(probed(refused(ErrorKind::TimedOut)), RestartProbe::Busy);
+
+    // It is no "back", nothing is started for it, and the one that leaves does
+    // not count.
+    let step = |probe, leaving| restart_step(probe, leaving, true, true);
+    let old = DaemonInstance::leaving(7, 1);
+    let beside = RestartProbe::Beside(new);
+    assert_eq!(step(beside, old), RestartStep::Beside(Some(7)));
+    assert_eq!(step(beside, new), RestartStep::Wait);
+}
+
+/// The wait on a clock that stands still: what `beside_will_do` gets, and when.
+/// The local pipe is the new daemon's after `free_after`.
+async fn wait_for(
+    beside_will_do: bool,
+    free_after: Duration,
+) -> (Result<crate::Restarted, String>, Duration) {
+    let begun = Instant::now();
+    let probe = |_| async {
+        let new = DaemonInstance::leaving(8, 2000);
+        if begun.elapsed() >= free_after {
+            RestartProbe::Up(new)
+        } else {
+            RestartProbe::Beside(new)
+        }
+    };
+    let start = || async { panic!("nothing is started beside a daemon that runs") };
+    let old = DaemonInstance::leaving(7, 1000);
+    let got = wait_with(probe, old, true, start, 60 * SEC, beside_will_do).await;
+    (got, begun.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_reads_the_status_is_back_beside_a_held_pipe_and_the_others_go_on() {
+    let back = |beside| {
+        Ok(crate::Restarted {
+            pid: Some(8),
+            beside,
+        })
+    };
+    assert_eq!(wait_for(true, 20 * SEC).await, (back(true), Duration::ZERO));
+    assert_eq!(wait_for(false, 20 * SEC).await, (back(false), 20 * SEC));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_others_wait_has_an_end_with_its_words() {
+    let (got, after) = wait_for(false, 9999 * SEC).await;
+    let words = got.unwrap_err();
+    assert_eq!(after, 60 * SEC);
+    assert!(
+        words.starts_with("the new daemon runs (pid 8), but after 60 s another process"),
+        "{words}"
+    );
 }
 
 #[test]

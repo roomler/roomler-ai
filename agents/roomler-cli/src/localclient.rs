@@ -1824,6 +1824,9 @@ const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// `roomlerd service start` along the way when the answer says the relaunch
 /// is ours (`restart_by: caller` — the Windows Scheduled Task).
 ///
+/// #3473 — a new daemon that answers beside a local pipe another process still
+/// holds is back too: it runs, and a line says what has to wait.
+///
 /// ⚠️ Through Fleet RPC (`roomler exec <host> -- roomler restart`) the daemon
 /// relaying the command is the one restarting, so the caller sees "no answer"
 /// even though it ran; `roomler exec <host> -- roomler status` afterwards
@@ -1886,13 +1889,16 @@ pub async fn restart(
         let exe = daemon_exe.clone();
         async move { start_daemon_service(exe).await }
     };
-    match localapi::wait_for_restart(leaving, caller_starts, start, wait).await {
-        Ok(pid) => {
+    match localapi::wait_for_restart_or_beside(leaving, caller_starts, start, wait).await {
+        Ok(back) => {
             println!(
                 "back: pid {} after {:.1} s",
-                pid.map_or_else(|| "?".to_string(), |p| p.to_string()),
+                back.pid.map_or_else(|| "?".to_string(), |p| p.to_string()),
                 started.elapsed().as_secs_f64()
             );
+            if back.beside {
+                println!("note: {}", localapi::held_words(None));
+            }
             Ok(())
         }
         Err(why) => bail!("{why} — check the service manager"),

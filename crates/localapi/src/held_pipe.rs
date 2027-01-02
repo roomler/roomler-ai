@@ -26,7 +26,8 @@
 //! alone for a second, then the second one beside it. On such a computer a daemon
 //! can need 8 s and more for each answer, so neither ends the other's open
 //! question. The second pipe is kept only where its owner is SYSTEM.
-//! Its answer is for a person to read; no program takes anything from it.
+//! Its answer is for a person to read, and for a caller that waits for a restart
+//! ([`RestartProbe::Beside`]); no program takes anything else from it.
 //!
 //! On Linux and macOS there is none of this: a new daemon replaces the socket
 //! file, so the name leads to it at once.
@@ -41,9 +42,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+use crate::{DaemonInstance, NodeStatus, RestartProbe, connect};
 #[cfg(any(windows, test))]
 use crate::{LocalApiState, Request, Response};
-use crate::{NodeStatus, connect};
 
 /// What [`find_status`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +89,17 @@ pub fn held_words(runs_for: Option<Duration>) -> String {
     words
 }
 
+/// What a caller that needs the local pipe itself is told when its wait for a
+/// restart ends and the new daemon (`pid`) still does not have it.
+pub(crate) fn still_held_words(pid: Option<u32>, within: Duration) -> String {
+    let pid = pid.map_or_else(String::new, |p| format!(" (pid {p})"));
+    format!(
+        "the new daemon runs{pid}, but after {} s another process, mostly an older Roomler that \
+         is still leaving, still holds its local pipe",
+        within.as_secs()
+    )
+}
+
 /// The daemon's status, for a person who asks for it. `waits` is called once,
 /// when no answer has come after 5 s. On Windows the look ends after 60 s with
 /// [`std::io::ErrorKind::TimedOut`]; everywhere else there is one endpoint, asked
@@ -104,6 +116,39 @@ pub async fn find_status(waits: impl FnOnce()) -> std::io::Result<StatusFound> {
             status,
             beside: false,
         })
+    }
+}
+
+/// One probe of the daemon while a caller waits for a restart
+/// ([`crate::wait_for_restart`]), and `rest` is what is left of that wait. On
+/// Windows the look ends with it ([`Bounds::for_a_probe`]).
+pub(crate) async fn probe(rest: Duration) -> RestartProbe {
+    #[cfg(windows)]
+    let found = look_on_windows(&Bounds::for_a_probe(rest), || {}).await;
+    #[cfg(not(windows))]
+    let found = {
+        let _ = rest;
+        find_status(|| {}).await
+    };
+    probed(found)
+}
+
+/// What a look for the status says about a restart.
+fn probed(found: std::io::Result<StatusFound>) -> RestartProbe {
+    match found {
+        Ok(f) if f.beside => RestartProbe::Beside(DaemonInstance::of(&f.status)),
+        Ok(f) => RestartProbe::Up(DaemonInstance::of(&f.status)),
+        // No pipe (Windows), no socket file or nothing listening on it (unix,
+        // where an exited daemon can leave the file behind).
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            RestartProbe::Gone
+        }
+        Err(_) => RestartProbe::Busy,
     }
 }
 
@@ -142,6 +187,15 @@ impl Bounds {
         says: Duration::from_secs(5),
         end: LONGEST_LOOK,
     };
+    /// For a caller whose own wait ends in `rest`, and the look with it. Nothing
+    /// shorter: a look that ends drops the question that is open, so a daemon
+    /// that needs longer for each answer would never count as back.
+    fn for_a_probe(rest: Duration) -> Self {
+        Self {
+            end: rest,
+            ..Self::FOR_A_PERSON
+        }
+    }
 }
 
 /// The look itself: two askers side by side, and neither ends the other's open
