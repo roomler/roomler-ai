@@ -2944,7 +2944,7 @@ originator is matched as the person it acts for, its `owner_user_id`:
 | A device opening forwards over its own device socket: `forward --daemon`, a declared route, a supervised SOCKS5 listener ([tunnel-install.md](tunnel-install.md#declared-routes-daemon-supervised--p6)) | the device's owner, as read when the device's socket connected | a role the device's owner holds in the org | `AgentId` = this device; a `TunnelClientId` never matches it | yes |
 
 The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1466`),
-through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:988`),
+through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:991`),
 the same read every gate that matches a role makes
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)):
 
@@ -3080,10 +3080,10 @@ each once per pass (`Reads`, `flows.rs:606`):
 | What it reads | The flow ends when | The read |
 |---|---|---|
 | a device origin's row | the row is gone, or fleet's rule for a device refuses it: deleted or quarantined (`refusal_reason`, as [step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639) applies it) | one read for every device of the pass, exits and origins (`find_by_ids_on_the_primary`, `crates/services/src/dao/agent.rs:579`) |
-| a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:766`) |
+| a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:769`) |
 | the exit's row | the row is gone, deleted or quarantined | the devices' read above |
 | the org's live policies, and the subject, built by the gate's own builder (`forward_subject`, `crates/modules/network/src/tunnel.rs:1567`) | `check_forward_request` (`crates/tunnel-core/src/policy.rs:230`) refuses the flow: its host is longer than 255 bytes, or no live policy admits its subject to that exit, destination and protocol | `list_active_for_tenant_on_the_primary` (`crates/services/src/dao/tunnel_policy.rs:71`) |
-| the owner's roles in that org, only when a live policy names a role | as the row above | `member_live_role_ids_on_the_primary` (`tenant.rs:999`) |
+| the owner's roles in that org, only when a live policy names a role | as the row above | `member_live_role_ids_on_the_primary` (`tenant.rs:1002`) |
 | the owner's membership of that org, only when a live policy names the owner | as the row above: a `UserId` subject matches the owner only while a member ([above](#who-a-forward-is-matched-as-3635)) | `is_member_on_the_primary` |
 
 - **Nothing transient decides.** A socket's presence, the exit's presence, a kept
@@ -4118,11 +4118,11 @@ socket as a lost link, and the client dials again, as after any lost link.
 |---|---|---|
 | The queue | 4,096 frames, and 16 MiB of them, for each socket. tokio allocates its slots 32 at a time as it fills | `OUTBOUND_CAP`, `OUTBOUND_BYTES`, `channel` (`crates/modules/network/src/tunnel/queue.rs:49`, `:60`, `:69`) |
 | The handle | one type for both registries: the overlay's `overlay_nodes_by_id` holds a tunnel client's own, by its id, and the session map `tunnel_clients_by_session` a session's originator's, by the session's id. Its two constructors, one for each kind of connection, set what a full queue does. A push puts its frame on the queue and returns at once, queued, full or closed | `OriginQueue` (`crates/modules/network/src/tunnel/queue.rs:96`), `tunnel_client` (`:227`), `device_origin` (`:247`), `send` (`:279`) |
-| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:745`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2511`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:3372`) |
+| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:745`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2079`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:3372`) |
 | A tunnel client's full queue | the first push that finds it full (4,096 frames, or a frame past 16 MiB on a queue that holds anything) ends the socket, once: the write side is ended, and the read loop leaves through the teardown a lost link takes. Every later push finds the socket ended. One INFO line names the client, the session when the frame is a session's, and the bound (`full`, `frames` or `bytes`): `a frame for the tunnel-client WS found its queue full; ending it as a lost link` | `ClientEnd::send` (`crates/modules/network/src/tunnel/queue.rs:326`), `ClientEnd::end` (`:357`), the loop's arm for the write side (`crates/modules/network/src/tunnel.rs:363`) |
 | A device origin's full queue | a session a device originates (`Principal::Agent`) has the device's own agent socket's queue, the Hub's (64 frames). A full one drops the frame, as the Hub's own sends to a device do, and the device's socket stays. One WARN line a second at most for each session, with the count since the last: `a frame for a session the device originates found its socket's queue full; dropped` | `DropLine::dropped` (`crates/modules/network/src/tunnel/queue.rs:380`), the handle the agent socket builds (`crates/modules/network/src/agent_socket.rs:301`), `send_to_agent` (`crates/modules/fleet/src/hub.rs:3528-3536`) |
 | A closed queue | the connection has ended or is ending: nothing is queued, and nothing more ends. The relay's line is at DEBUG | `Pushed::Closed` (`crates/modules/network/src/tunnel/queue.rs:127`) |
-| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2589`) |
+| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2010`) |
 
 Why these numbers. The largest burst queued for one tunnel client at once: `roomler` holds at most 256 frames for the server (`WS_OUT_CHANNEL_DEPTH`,
 `agents/roomler-cli/src/forward.rs:62`), so at most 256 forward requests go out

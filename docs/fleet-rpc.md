@@ -219,9 +219,9 @@ A pass reads the person's membership and roles and the device's row from the
 database (`decision_for`, [`access.rs:313`](../crates/modules/fleet/src/access.rs#L313)),
 each on the primary, whatever the connection string prefers
 (`get_member_permissions_on_the_primary`,
-[`tenant.rs:928`](../crates/services/src/dao/tenant.rs#L928);
+[`tenant.rs:931`](../crates/services/src/dao/tenant.rs#L931);
 `member_live_role_ids_on_the_primary`,
-[`:999`](../crates/services/src/dao/tenant.rs#L999);
+[`:1002`](../crates/services/src/dao/tenant.rs#L1002);
 `find_live_in_tenant_on_the_primary`,
 [`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). A unit cell for
 each read shows it does not go by a preference the connection string names
@@ -1030,7 +1030,7 @@ A device that waits reports its `update_wait` word in its caps (FR-156 P2b).
 for and until when, then `installing`, `done`, `up_to_date`, `dropped`,
 `held_back` or `waits_for_restart`
 ([update-outcome.md](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)), but
-only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
+only to a flagged origin (`crates/api/src/routes/agent_self.rs:231`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the
 words on its system socket only: the person socket's `person_view` drops them

@@ -369,8 +369,22 @@ mod org_session_cap_tests;
 /// not one line a peer.
 #[cfg(test)]
 mod overlay_fan_log_tests;
+/// #5580 — a device's first join ends with a node, an address and a name of its own
+/// beside others of its name, or with an answer.
+#[cfg(test)]
+mod overlay_first_join_tests;
 #[cfg(test)]
 mod overlay_growth_tests;
+/// #5564 — a device that joins beside another ends with it, whichever of the
+/// server's messages was made first.
+#[cfg(test)]
+mod overlay_join_order_tests;
+/// An access rule that cannot be read grants nothing, and takes nothing else with it.
+#[cfg(test)]
+mod overlay_odd_rule_tests;
+/// One change in a network costs the same queries whatever its size.
+#[cfg(test)]
+mod overlay_reading_tests;
 /// #5309 — a peer is told the relay address that was allocated for it, and not
 /// another peer's.
 #[cfg(test)]

@@ -921,12 +921,12 @@ sequenceDiagram
 
   A value is the id itself or an array's elements, and a field that holds no id could name
   any. ⚠️ A membership row that does not decode is never "absent": `TenantDao::is_member`
-  counts rows without decoding them (`crates/services/src/dao/tenant.rs:759`), so the guard
+  counts rows without decoding them (`crates/services/src/dao/tenant.rs:762`), so the guard
   admits a person through an org row whose `tenant_id` is an array holding the org, and
   skipping such a row would end a seat the guard admits. A `room_members` row of no org or
   of another org is no doubt: the filter never matches it, as the guard's own filter never
   does. Each document that does not decode warns (`ODD_DOCUMENT`, in the log below); while it
-  stays so, a pod warns about it at most once an hour (`ODD_DOCUMENT_WARN_EVERY`, `:174`),
+  stays so, a pod warns about it at most once an hour (`ODD_DOCUMENT_WARN_EVERY`, `:177`),
   and again at its first pass after a start.
 - **The room guard decides each end** (`ask_the_room_guard`, `:535`). For each verdict the
   end half asks `roomler_ai_mod_chat::guards::require_room_in_tenant_with`
@@ -1753,7 +1753,7 @@ way, a stale NAT, proxy or middlebox state on that one flow, or a writer that se
 nothing. It does not see #5041's hypothesis B, a reply lost before it reaches the
 socket's pod:
 - the cross-pod path: Redis pub/sub and the relay (`crates/modules/remote/src/relay.rs:180-215`);
-- the Hub's channel and its pump (`crates/api/src/compose.rs:750-767`).
+- the Hub's channel and its pump (`crates/api/src/compose.rs:758-775`).
 
 Such a socket answers every ping, no deadline fires, and the remote-control ladder
 behaves as before. A redial would not reach B anyway: the dial carries `tid=`
@@ -1857,7 +1857,7 @@ sequenceDiagram
 
 | | |
 |---|---|
-| What held a dial | Until the server half (below), nothing on the server's side. The pod's nginx waits a day for the upgrade's answer (`proxy_read_timeout 86400`, `files/nginx-pod.conf:211`), and the handler's steps before the answer had no deadline of their own: the tenant read for a dial that names one was one `count` with none (`is_member`, `crates/services/src/dao/tenant.rs:759`). The browser's own handshake timeout was the only end. Chromium's is 240 s, so a Chromium page whose upgrade was held sat 4 min on each dial, then dialed again 3 s after the failure. Firefox's is 20 s (`network.websocket.timeout.open`, its `modules/libpref/init/all.js`), so a Firefox page fails each held dial itself, before the page's wait, and dials again 3 s after the failure, with no jitter and no count: about 26 dials in ten minutes. That is so before and after #5052; counting such a close as a miss is #5069. |
+| What held a dial | Until the server half (below), nothing on the server's side. The pod's nginx waits a day for the upgrade's answer (`proxy_read_timeout 86400`, `files/nginx-pod.conf:211`), and the handler's steps before the answer had no deadline of their own: the tenant read for a dial that names one was one `count` with none (`is_member`, `crates/services/src/dao/tenant.rs:762`). The browser's own handshake timeout was the only end. Chromium's is 240 s, so a Chromium page whose upgrade was held sat 4 min on each dial, then dialed again 3 s after the failure. Firefox's is 20 s (`network.websocket.timeout.open`, its `modules/libpref/init/all.js`), so a Firefox page fails each held dial itself, before the page's wait, and dials again 3 s after the failure, with no jitter and no count: about 26 dials in ten minutes. That is so before and after #5052; counting such a close as a miss is #5069. |
 | The server's bound | Since #5052's server half the tenant read is held to 20 s (`TENANT_READ_WITHIN`, `crates/api/src/ws/handler.rs:833`; `member_within`, `:839`, called at `:182`). The bound is around the whole read: its server selection, its wait for a pool connection a stall of writes holds (#5065), and a read the database takes and never answers. A read that cannot tell within it, given up at the bound or failed (`member_verdict`, `:854`), refuses the dial 503 (`cannot_tell`, `:867`), with one `warn!` that names the org, the person and why. It fails closed: the refusal comes ahead of the socket budget (`admit_person`, `:225`) and the upgrade (`:233`), so it takes no seat and writes no row. Its body is the same for a member and a non-member, so it says nothing of membership. A read that answers decides as before: 101 for a member, 403 for anyone else. Until then a read that failed was a 403, which told a member they were not one. Giving a read up mid-flight is safe: the driver closes a connection dropped mid-operation and opens its slot again (#5065). The browser sees the 503 only as a failed handshake (close code 1006), so the page takes the close's redial at 3 s. |
 | Why 20 s | Above a primary election (MongoDB's 10 s `electionTimeoutMillis` and the catch-up), so an election alone refuses no dial. Below the page's first 30 s wait, with about 10 s left for the dial's way in (DNS, TCP, TLS, the proxies) and the answer's way back, so the page hears the refusal and does not cut the dial itself. Below the driver's own 30 s server selection, so a pod with no primary refuses at the bound, not at the selection's failure. |
 | The deadline | From the dial (`connect`, `ui/src/stores/ws.ts:384`; `awaitOpen`, `:565`), the wait #5049 gives the frame, by the same count (`connectedDeadlineMs(connectedMisses)`, `:153`): 30 s, then 60 s, then 120 s while sockets in a row miss their open or their frame. |
@@ -2463,8 +2463,8 @@ empty grep can be the file's boundary rather than the absence of a disconnect. M
 those lines were one DEBUG line per item: two for each request, one for each peer of an
 overlay fan-out, one for each inserted row and one for each WS message sent or received.
 Since #4402 they write at TRACE, except a request's finished line for a 4xx, a 5xx or an
-answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a fan-out pass writes one
-`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2444`).
+answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a pass over a network writes one
+`overlay: delta fanned out` line with its counts (`crates/modules/network/src/teller.rs:632`).
 The other part of the size was colour codes. The server coloured every line whatever its output
 was, and in the first hour after that change the codes were 41 % of the busier pod's bytes. It
 now colours only when stdout is a terminal and `NO_COLOR` is unset or empty
@@ -2581,8 +2581,8 @@ stateDiagram-v2
   admission of its client's join over it (`after_join`,
   `crates/modules/network/src/tunnel.rs:446`). A join is admitted once its node's row is
   written and kept, past the owner's settlement (`handle_overlay_join` answers `true`,
-  `crates/modules/network/src/overlay.rs:274`, through
-  `relay_overlay_msg_from_node_judged`, `:103`). A join the overlay refuses is no work: the
+  `crates/modules/network/src/overlay.rs:279`, through
+  `relay_overlay_msg_from_node_judged`, `:108`). A join the overlay refuses is no work: the
   socket stays as it was, waiting and held against its number. A socket the budget ended
   first enters no session, and its loop drops it. A join the overlay admits on a socket
   the budget ended while the join ran is not work either: the loop drops the socket, and
@@ -2688,7 +2688,7 @@ stateDiagram-v2
   budget's end, and the budget's end is asked once that read has answered and neither
   goodbye was due (`crates/modules/network/src/tunnel.rs:3571`).
 - **The level a pod runs at is the setting's** (`from_setting`,
-  `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:537`). The build's
+  `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:526`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
   A tunnel client's and the relay's sockets are ended at `act` only where their role's
   settings are set. A person's seats go as far as the level since P2,
@@ -2917,7 +2917,7 @@ connection ends, and a mark kept after its connection's close goes at the next c
 while a keep for a connection whose sender has closed keeps nothing. The pod's table ends
 a person's idle seat at `act` and none at
 `shadow` (`at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling`,
-`crates/api/src/state.rs:635`), and the table's own test holds the same with the hour's
+`crates/api/src/state.rs:624`), and the table's own test holds the same with the hour's
 `seats.level` (`a_persons_seats_go_as_far_as_the_tables_level_and_the_hour_says_it`,
 `crates/core/src/ws/budget.rs:2744`).
 The table keeps a replaced socket that carries a call past its time, wakes its task when

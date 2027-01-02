@@ -1861,9 +1861,9 @@ a pass goes to the primary, whatever the connection string prefers: the grants
 (`granted_pairs`, [`ssh_audit.rs:100`](../crates/services/src/dao/ssh_audit.rs#L100);
 `granted_rows`, [`:153`](../crates/services/src/dao/ssh_audit.rs#L153)), the
 person's permissions and roles (`get_member_permissions_on_the_primary`,
-[`tenant.rs:928`](../crates/services/src/dao/tenant.rs#L928);
+[`tenant.rs:931`](../crates/services/src/dao/tenant.rs#L931);
 `member_live_role_ids_on_the_primary`,
-[`:999`](../crates/services/src/dao/tenant.rs#L999)) and the device's row
+[`:1002`](../crates/services/src/dao/tenant.rs#L1002)) and the device's row
 (`find_live_in_tenant_on_the_primary`,
 [`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). It decides at
 most 10 000 people and devices (`MAX_PAIRS_PER_PASS`,

@@ -26,6 +26,7 @@ pub mod invite;
 pub mod keep_busy_event;
 pub mod key_rotation_audit;
 pub mod message;
+pub mod network_reads;
 pub mod newsletter_issue;
 pub mod newsletter_send;
 pub mod notification;
