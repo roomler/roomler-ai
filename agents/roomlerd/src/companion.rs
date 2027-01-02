@@ -1478,12 +1478,12 @@ impl TrayVerdict {
 /// the other half, asked after it, so this is never
 /// [`TrayVerdict::RoadClosed`].
 ///
-/// #4054 — on a Mac it is kept for the person the start looked at, who can be
-/// another than the one at the screen when this asked: a start in flight is
+/// #4054, #5299, #5431 — it is kept for the person the start looked at, who can
+/// be another than the one at the screen when this asked: a start in flight is
 /// waited out first, and the screen can change hands meanwhile. Kept for the
 /// one who asked, it answered for them after they came back.
 async fn tray_up() -> TrayVerdict {
-    let asked_for = person_asked_for();
+    let asked_for = person_asked_for().await;
     if let Some(tray) = verdicts_of(asked_for).standing() {
         return tray;
     }
@@ -1606,26 +1606,27 @@ impl EnsureVerdicts {
     }
 }
 
-/// #4054 — whose a verdict is: on a Mac the uid of the person at the screen,
-/// `None` where nobody is; off a Mac always `None`, nobody's by name.
+/// #4054, #5299, #5431 — whose a verdict is: the person whose screen shows this
+/// daemon's questions, by uid on a Mac and on Linux, and on Windows by their
+/// session. `None`: nobody is there, or a look that gave no answer. No "up" is
+/// ever kept for `None`, since a tray that is up is somebody's.
 type Person = Option<u32>;
 
 /// #4054 — a start's answer, and whose tray it is about.
 #[derive(Debug, Clone)]
 struct StartOf<E> {
-    /// On a Mac, who was at the screen when the start last looked (`Some(None)`:
-    /// nobody). `None`: it did not look (no app installed), it gave no answer in
-    /// time, or this is no Mac, where the tray is the host's.
+    /// Who was at the screen when the start last looked (`Some(None)`: nobody).
+    /// `None`: it did not look (no app installed), or it gave no answer in time.
     whose: Option<Person>,
     answer: std::result::Result<EnsureOutcome, E>,
 }
 
-/// #4054 — [`ensure_running`]'s verdicts, each person's apart: on a Mac "the
-/// tray is up" is said of the person at the screen, and it stands
+/// #4054, #5299, #5431 — [`ensure_running`]'s verdicts, each person's apart:
+/// "the tray is up" is said of the person at the screen, and it stands
 /// [`ENSURE_COOLDOWN`]. Kept for the process, it answered for the next person
-/// too when the screen changed hands inside that time. Off a Mac there is one
-/// entry, nobody's by name, as before. One small entry an account that was ever
-/// at the screen, for the process's life.
+/// too when the screen changed hands inside that time, on a Mac until #4054 and
+/// elsewhere until #5299. One small entry an account (on Windows a session) that
+/// was ever at the screen, for the process's life.
 struct VerdictsByPerson(
     std::sync::Mutex<std::collections::BTreeMap<Person, &'static EnsureVerdicts>>,
 );
@@ -1635,8 +1636,8 @@ impl VerdictsByPerson {
         Self(std::sync::Mutex::new(std::collections::BTreeMap::new()))
     }
 
-    /// `person`'s own verdicts. `None`: nobody at the screen, a look that
-    /// failed, and every daemon off a Mac.
+    /// `person`'s own verdicts. `None`: nobody at the screen, or a look that
+    /// failed.
     fn of(&self, person: Person) -> &'static EnsureVerdicts {
         let mut kept = self
             .0
@@ -1658,23 +1659,50 @@ fn verdicts_of(person: Person) -> &'static EnsureVerdicts {
     VERDICTS.of(person)
 }
 
-/// #4054 — whose verdict a question asks for: on a Mac that of the person at
-/// the screen now, by one `stat` of a device node, which waits on no other
-/// process.
-fn person_asked_for() -> Person {
-    #[cfg(all(test, any(target_os = "windows", unix)))]
+/// #4054, #5299, #5431 — whose verdict a question asks for: that of the person
+/// at the screen now, by the look the start itself takes. On a Mac it is one
+/// `stat` of a device node, which waits on no other process.
+#[cfg(target_os = "macos")]
+async fn person_asked_for() -> Person {
+    #[cfg(test)]
     if let Some(stood) = tray_stand_in::now() {
         return stood.person();
     }
-    #[cfg(target_os = "macos")]
-    {
-        person_at_the_screen().ok()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
+    person_at_the_screen().ok()
+}
+
+/// [`person_asked_for`] elsewhere: logind on Linux, Terminal Services on
+/// Windows, either of which can be slow to answer. So the look runs on a thread
+/// of its own, one at a time, and is waited for [`WHO_WAIT`] at most. With no
+/// answer it is not known who is there, and the start looks for itself.
+#[cfg(not(target_os = "macos"))]
+async fn person_asked_for() -> Person {
+    use crate::one_in_flight::{Asked, OneInFlight};
+    static LOOKS: OneInFlight<Person> = OneInFlight::new("tray-look");
+    #[cfg(test)]
+    let (looks, steps) = match tray_stand_in::now() {
+        Some(stood) => (stood.looks, stood.steps),
+        None => (&LOOKS, TraySteps::real()),
+    };
+    #[cfg(not(test))]
+    let (looks, steps) = (&LOOKS, TraySteps::real());
+    match looks.ask(WHO_WAIT, move || steps.person_there()).await {
+        Asked::Answer(person) => person,
+        Asked::Failed(_) | Asked::OutOfTime => None,
     }
 }
+
+/// #5299, #5431 — how long a question waits to hear who is at the screen before
+/// it asks the start ([`person_asked_for`]). Two `loginctl` on Linux take some
+/// ten milliseconds, and Terminal Services answers at once. With the start's own
+/// wait it stays under the budget the callers give both.
+#[cfg(not(target_os = "macos"))]
+const WHO_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(not(target_os = "macos"))]
+const _: () = assert!(
+    WHO_WAIT.as_millis() + TRAY_START_WAIT.as_millis()
+        < crate::signaling::COMPANION_START_BUDGET.as_millis()
+);
 
 /// #3983 — the companion's verdict for a consent question: read beside the
 /// window by an RC prompt's consent task since #4000 ([`start_for_prompt`]), and
@@ -2246,15 +2274,55 @@ async fn ensure_running_inner() -> StartOf<anyhow::Error> {
     TRAY_STARTS.start(TraySteps::real(), TRAY_START_WAIT).await
 }
 
+/// #4054, #5299, #5431 — a tray's start for whoever is at the screen, the one
+/// rule every OS's start follows: `look` says who that is, or why nobody is,
+/// `id` names them, and `start` finds or starts the tray of that person alone.
+/// The tray of anybody else signed in on this host is on no screen, so a
+/// question it lists is shown to nobody.
+///
+/// Whoever is at the screen when the start ends is whom the question is for. So
+/// when somebody else has come meanwhile, it starts over for them, once: an
+/// answer about the person who left, a refusal among them, says nothing of the
+/// tray of the one who is there.
+#[cfg(any(target_os = "windows", unix))]
+fn started_for_who_is_there<Who>(
+    look: impl Fn() -> std::result::Result<Who, String>,
+    id: impl Fn(&Who) -> u32,
+    start: impl Fn(&Who) -> std::result::Result<EnsureOutcome, String>,
+) -> StartOf<String> {
+    let mut started_over = false;
+    loop {
+        let who = match look() {
+            Ok(who) => who,
+            Err(why) => {
+                return StartOf {
+                    whose: Some(None),
+                    answer: Err(why),
+                };
+            }
+        };
+        let answer = start(&who);
+        if !started_over && look().is_ok_and(|now| id(&now) != id(&who)) {
+            started_over = true;
+            continue;
+        }
+        return StartOf {
+            whose: Some(Some(id(&who))),
+            answer,
+        };
+    }
+}
+
 /// The steps of the Windows tray's start, in order, as [`TrayStarts::at`]
 /// holds them.
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum TrayStep {
+    Context,
+    Session,
     Running,
     Path,
-    Context,
     StartInSession,
     StartHere,
 }
@@ -2263,25 +2331,27 @@ enum TrayStep {
 impl TrayStep {
     fn from_u8(at: u8) -> Self {
         match at {
-            1 => Self::Path,
-            2 => Self::Context,
-            3 => Self::StartInSession,
-            4 => Self::StartHere,
-            _ => Self::Running,
+            1 => Self::Session,
+            2 => Self::Running,
+            3 => Self::Path,
+            4 => Self::StartInSession,
+            5 => Self::StartHere,
+            _ => Self::Context,
         }
     }
 
     /// What a start at this step waits on, in a refusal's words.
     fn waiting_on(self) -> &'static str {
         match self {
+            Self::Context => "the daemon's own token (whether it runs as the SYSTEM service)",
+            Self::Session => "Terminal Services (which session is at the screen)",
             Self::Running => {
                 "the process list (`companion_procs`: a process snapshot, then each candidate's \
                  loaded image)"
             }
             Self::Path => "the companion's install path",
-            Self::Context => "the daemon's own token (whether it runs as the SYSTEM service)",
             Self::StartInSession => {
-                "the start in the console session (`WTSQueryUserToken`, then \
+                "the start in the session at the screen (`WTSQueryUserToken`, then \
                  `CreateEnvironmentBlock` and `CreateProcessAsUserW`)"
             }
             Self::StartHere => "the start in the daemon's own session (`CreateProcessW`)",
@@ -2289,58 +2359,126 @@ impl TrayStep {
     }
 }
 
-/// #3858 — the blocking steps of the Windows tray's start for a prompt:
-/// whether the tray beside this daemon runs (the process list), where it is
-/// installed, which start this daemon makes (its own token), and the start
-/// itself ([`start_desktop`], #3848's, with its session choice). Each is a
-/// seam a test stands in; the daemon's are [`TraySteps::real`].
+/// #3858 — the blocking steps of the Windows tray's start for a prompt: which
+/// start this daemon makes (its own token), the session at the screen
+/// ([`session_asked`]), the sessions the tray beside this daemon runs in (the
+/// process list), where it is installed, and the start itself
+/// ([`start_desktop_for`]). Each is a seam a test stands in; the daemon's are
+/// [`TraySteps::real`].
 #[cfg(target_os = "windows")]
 #[derive(Clone)]
 struct TraySteps {
+    context: std::sync::Arc<ContextStep>,
+    session: std::sync::Arc<SessionStep>,
     running: std::sync::Arc<RunningStep>,
     path: std::sync::Arc<PathStep>,
-    context: std::sync::Arc<ContextStep>,
     start: std::sync::Arc<StartStep>,
 }
 
-/// Whether the tray beside this daemon runs.
-#[cfg(target_os = "windows")]
-type RunningStep = dyn Fn() -> bool + Send + Sync;
-/// Where the tray is installed, if it is.
-#[cfg(target_os = "windows")]
-type PathStep = dyn Fn() -> Result<Option<std::path::PathBuf>> + Send + Sync;
 /// Which start this daemon makes.
 #[cfg(target_os = "windows")]
 type ContextStep = dyn Fn() -> RespawnContext + Send + Sync;
-/// The start, at a path, with arguments.
+/// The session whose person is asked, or why there is none.
 #[cfg(target_os = "windows")]
-type StartStep = dyn Fn(RespawnContext, &std::path::Path, &[&str]) -> TrayStart + Send + Sync;
+type SessionStep = dyn Fn() -> Result<u32> + Send + Sync;
+/// The sessions the tray beside this daemon runs in, anybody's.
+#[cfg(target_os = "windows")]
+type RunningStep = dyn Fn() -> Vec<u32> + Send + Sync;
+/// Where the tray is installed, if it is.
+#[cfg(target_os = "windows")]
+type PathStep = dyn Fn() -> Result<Option<std::path::PathBuf>> + Send + Sync;
+/// The start in this session, at a path, with arguments.
+#[cfg(target_os = "windows")]
+type StartStep = dyn Fn(RespawnContext, u32, &std::path::Path, &[&str]) -> TrayStart + Send + Sync;
 
 #[cfg(target_os = "windows")]
 impl TraySteps {
     /// The daemon's own steps.
     fn real() -> Self {
         Self {
-            running: std::sync::Arc::new(desktop_running),
-            path: std::sync::Arc::new(installed_desktop),
             context: std::sync::Arc::new(respawn_context_for_self),
-            start: std::sync::Arc::new(start_desktop),
+            session: std::sync::Arc::new(session_asked),
+            running: std::sync::Arc::new(desktop_sessions),
+            path: std::sync::Arc::new(installed_desktop),
+            start: std::sync::Arc::new(start_desktop_for),
         }
+    }
+
+    /// The session at the screen now ([`person_asked_for`]).
+    fn person_there(&self) -> Person {
+        (self.session)().ok()
     }
 }
 
-/// The Windows tray's start, blocking, on the start in flight's thread: its
-/// steps in the order the start has always taken them, each recorded in `at`
-/// as it begins. `Started` only when the process was created
-/// ([`started_outcome`]). The companion is told it is for a prompt (#3887).
+/// #5299 — the session whose person this daemon's questions ask, by the one
+/// definition the answer is held to
+/// ([`tunnel_core::localapi::peer_may_decide_for_the_screen`]): a service's is
+/// the console session, and a daemon that runs in a person's session asks that
+/// one. `Err` where that session is on no screen: its person has switched away
+/// or disconnected, and a question shown there is shown to nobody.
 #[cfg(target_os = "windows")]
-fn start_tray(
-    steps: &TraySteps,
-    at: &std::sync::atomic::AtomicU8,
-) -> std::result::Result<EnsureOutcome, String> {
+fn session_asked() -> Result<u32> {
+    use tunnel_core::localapi::{console_session_id, own_session_id};
+    session_asked_of(
+        own_session_id(),
+        console_session_id(),
+        crate::win_service::supervisor::session_is_disconnected,
+    )
+}
+
+/// The pure half of [`session_asked`]. `disconnected` says that a session is on
+/// no screen; one that could not be read is taken for shown, as before.
+#[cfg(any(target_os = "windows", test))]
+fn session_asked_of(
+    own: Option<u32>,
+    console: Option<u32>,
+    disconnected: impl Fn(u32) -> bool,
+) -> Result<u32> {
+    let session = tunnel_core::localapi::screen_session(own, console)
+        .context("no session is at this computer's screen")?;
+    if disconnected(session) {
+        anyhow::bail!(
+            "session {session}, whose person this daemon asks, is on no screen: they switched \
+             away or disconnected"
+        );
+    }
+    Ok(session)
+}
+
+/// The Windows tray's start, blocking, on the start in flight's thread: its
+/// steps in order, each recorded in `at` as it begins. `Started` only when the
+/// process was created ([`started_outcome`]). The companion is told it is for a
+/// prompt (#3887).
+///
+/// #5299 — for the person at the screen ([`started_for_who_is_there`]). Asked
+/// for any session's, the process list found the tray of somebody who had
+/// switched away. The person at the screen then got none of their own, and their
+/// question was on no screen.
+#[cfg(target_os = "windows")]
+fn start_tray(steps: &TraySteps, at: &std::sync::atomic::AtomicU8) -> StartOf<String> {
     let step = |now: TrayStep| at.store(now as u8, std::sync::atomic::Ordering::SeqCst);
+    step(TrayStep::Context);
+    let ctx = (steps.context)();
+    started_for_who_is_there(
+        || {
+            step(TrayStep::Session);
+            (steps.session)().map_err(|e| format!("{e:#}"))
+        },
+        |session| *session,
+        |session| start_sessions_tray(ctx, *session, steps, step),
+    )
+}
+
+/// [`start_tray`] for `session`, the one at the screen.
+#[cfg(target_os = "windows")]
+fn start_sessions_tray(
+    ctx: RespawnContext,
+    session: u32,
+    steps: &TraySteps,
+    step: impl Fn(TrayStep),
+) -> std::result::Result<EnsureOutcome, String> {
     step(TrayStep::Running);
-    if (steps.running)() {
+    if (steps.running)().contains(&session) {
         return Ok(EnsureOutcome::AlreadyRunning);
     }
     step(TrayStep::Path);
@@ -2354,13 +2492,11 @@ fn start_tray(
     // A SYSTEM daemon has no desktop of its own: the companion is launched INTO the interactive
     // session, as the update respawn does. #3887: for a prompt, so the tour waits for the person.
     let args = [roomler_node_core::companion_autostart::FOR_PROMPT_ARG];
-    step(TrayStep::Context);
-    let ctx = (steps.context)();
     step(match ctx {
         RespawnContext::SystemService => TrayStep::StartInSession,
         RespawnContext::UserSession => TrayStep::StartHere,
     });
-    started_outcome((steps.start)(ctx, &dest, &args)).map_err(|e| format!("{e:#}"))
+    started_outcome((steps.start)(ctx, session, &dest, &args)).map_err(|e| format!("{e:#}"))
 }
 
 /// The tray beside this daemon, when it is installed there.
@@ -2605,14 +2741,10 @@ const LAUNCHD_ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from
 /// launchctl, or the app's opening, exited 0.
 ///
 /// #4054 — the tray is the person's at the screen, as on Linux: who that is
-/// comes first, and the process list is asked for their app alone. Asked for
-/// anybody's, it found the app of a person who had switched away. The person at
-/// the screen then got no app of their own, and their question was on no screen.
-///
-/// Whoever is at the screen when the start ends is whom the question is for. So
-/// when somebody else has come meanwhile, it starts over for them, once: an
-/// answer about the person who left, a refusal among them, says nothing of the
-/// app of the one who is there.
+/// comes first, and the process list is asked for their app alone
+/// ([`started_for_who_is_there`]). Asked for anybody's, it found the app of a
+/// person who had switched away. The person at the screen then got no app of
+/// their own, and their question was on no screen.
 #[cfg(target_os = "macos")]
 fn start_tray(steps: &TraySteps, at: &std::sync::atomic::AtomicU8) -> StartOf<String> {
     let step = |now: TrayStep| at.store(now as u8, std::sync::atomic::Ordering::SeqCst);
@@ -2626,28 +2758,14 @@ fn start_tray(steps: &TraySteps, at: &std::sync::atomic::AtomicU8) -> StartOf<St
             answer: Ok(EnsureOutcome::Unsupported),
         };
     }
-    let mut started_over = false;
-    loop {
-        step(TrayStep::Console);
-        let uid = match (steps.console)() {
-            Ok(uid) => uid,
-            Err(e) => {
-                return StartOf {
-                    whose: Some(None),
-                    answer: Err(no_console_user(e)),
-                };
-            }
-        };
-        let answer = start_persons_tray(uid, steps, step);
-        if !started_over && matches!((steps.console)(), Ok(now) if now != uid) {
-            started_over = true;
-            continue;
-        }
-        return StartOf {
-            whose: Some(Some(uid)),
-            answer,
-        };
-    }
+    started_for_who_is_there(
+        || {
+            step(TrayStep::Console);
+            (steps.console)().map_err(no_console_user)
+        },
+        |uid| *uid,
+        |uid| start_persons_tray(*uid, steps, step),
+    )
 }
 
 /// Why there is nobody to start the tray for, in the start's words.
@@ -2884,14 +3002,7 @@ impl TrayStarts {
     ) -> StartOf<anyhow::Error> {
         use crate::one_in_flight::Asked;
         let at = &self.at;
-        #[cfg(target_os = "macos")]
         let start = move || start_tray(&steps, at);
-        // The tray is the host's here, whoever is at the screen.
-        #[cfg(not(target_os = "macos"))]
-        let start = move || StartOf {
-            whose: None,
-            answer: start_tray(&steps, at),
-        };
         let (whose, asked) = match self.flight.ask(wait, start).await {
             Asked::Answer(started) => (started.whose, Asked::Answer(started.answer)),
             Asked::Failed(why) => (None, Asked::Failed(why)),
@@ -2969,7 +3080,8 @@ fn started_in_time(
 }
 
 /// #3855 — the blocking steps of the Linux tray's start for a prompt: where
-/// the companion is installed, the graphical session (logind), whether that
+/// the companion is installed, the session at the screen (logind,
+/// [`asked_session`]), whether that
 /// person's tray runs (the process list), the session's environment for a
 /// root daemon's unit (the person's user manager, reached as them through the
 /// account database) and systemd-run itself. Each is a seam a test stands in;
@@ -2990,7 +3102,7 @@ struct TraySteps {
 /// Where the companion is installed, if it is.
 #[cfg(all(unix, not(target_os = "macos")))]
 type PathStep = dyn Fn() -> Option<std::path::PathBuf> + Send + Sync;
-/// The graphical session to start it in, or why there is none.
+/// The session whose person is asked, or why there is none.
 #[cfg(all(unix, not(target_os = "macos")))]
 type SessionStep = dyn Fn() -> Result<GraphicalSession> + Send + Sync;
 /// Whether the person with this uid already runs it.
@@ -3008,40 +3120,66 @@ type SystemdRunStep =
 impl TraySteps {
     /// The daemon's own steps.
     fn real() -> Self {
+        // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+        let euid = unsafe { libc::geteuid() };
         Self {
             path: std::sync::Arc::new(linux_companion_path),
-            session: std::sync::Arc::new(graphical_session),
+            session: std::sync::Arc::new(move || asked_session(euid, &loginctl_for(euid))),
             running: std::sync::Arc::new(companion_running_for_uid),
             environment: std::sync::Arc::new(user_manager_environment),
             systemd_run: std::sync::Arc::new(|mut cmd: std::process::Command| cmd.output()),
-            // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
-            user_manager: unsafe { libc::geteuid() } != 0,
+            user_manager: euid != 0,
         }
+    }
+
+    /// The uid of the person at the screen now ([`person_asked_for`]).
+    fn person_there(&self) -> Person {
+        (self.session)().ok().map(|sess| sess.uid)
     }
 }
 
 /// The Linux tray's start, blocking, on the start in flight's thread: its
 /// steps in the order the start has always taken them, each recorded in `at`
 /// as it begins. `Started` only when systemd-run exited 0. For a prompt (#3887).
+///
+/// #5431 — for the person at the screen ([`started_for_who_is_there`],
+/// [`asked_session`]), and never for a login screen: an app started there shows
+/// its question to nobody, and the start counted as one that did.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn start_tray(
-    steps: &TraySteps,
-    at: &std::sync::atomic::AtomicU8,
-) -> std::result::Result<EnsureOutcome, String> {
+fn start_tray(steps: &TraySteps, at: &std::sync::atomic::AtomicU8) -> StartOf<String> {
     let step = |now: TrayStep| at.store(now as u8, std::sync::atomic::Ordering::SeqCst);
     step(TrayStep::Path);
     let Some(path) = (steps.path)() else {
         // Until FR-27's packaging phase there is no Linux companion at all,
         // and after it there still won't be on a headless server — which is
         // the correct state for a machine with no screen, not a fault.
-        return Ok(EnsureOutcome::Unsupported);
+        return StartOf {
+            whose: None,
+            answer: Ok(EnsureOutcome::Unsupported),
+        };
     };
 
     // A root systemd daemon has no display of its own. Find the graphical
     // session's owner and its bus/display, then spawn as that user.
-    step(TrayStep::Session);
-    let sess =
-        (steps.session)().map_err(|e| format!("finding a graphical login session: {e:#}"))?;
+    started_for_who_is_there(
+        || {
+            step(TrayStep::Session);
+            (steps.session)().map_err(|e| format!("finding a graphical login session: {e:#}"))
+        },
+        |sess| sess.uid,
+        |sess| start_persons_tray(sess, &path, steps, step),
+    )
+}
+
+/// [`start_tray`] in `sess`, the session at the screen, of the companion at
+/// `path`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn start_persons_tray(
+    sess: &GraphicalSession,
+    path: &std::path::Path,
+    steps: &TraySteps,
+    step: impl Fn(TrayStep),
+) -> std::result::Result<EnsureOutcome, String> {
     // FR-93 P6b — THAT user's companion (`pgrep -u`: another user's on a
     // shared machine is not this person's), started through the manager this
     // daemon may use. A per-user daemon has its own user manager; the system
@@ -3058,9 +3196,9 @@ fn start_tray(
         None
     } else {
         step(TrayStep::Environment);
-        (steps.environment)(&sess)
+        (steps.environment)(sess)
     };
-    let cmd = systemd_run_command_with(&sess, &path, &args, steps.user_manager, env.as_deref());
+    let cmd = systemd_run_command_with(sess, path, &args, steps.user_manager, env.as_deref());
     step(TrayStep::SystemdRun);
     let out = (steps.systemd_run)(cmd).map_err(|e| format!("spawning systemd-run: {e}"))?;
     if !out.status.success() {
@@ -3146,6 +3284,10 @@ mod tray_stand_in {
         pub(super) starts: &'static TrayStarts,
         /// #3884 — [`super::ensure_running`]'s verdicts, of this test's own.
         pub(super) verdicts: &'static VerdictsByPerson,
+        /// #5299 — the looks at who is at the screen in flight
+        /// ([`super::person_asked_for`]), of this test's own.
+        #[cfg(not(target_os = "macos"))]
+        pub(super) looks: &'static crate::one_in_flight::OneInFlight<super::Person>,
         /// #3864 — a one-row Mac's road from the root daemon's question to
         /// the tray, stood in. `None`: this daemon is not a one-row Mac's
         /// root, and the tray asks it directly.
@@ -3162,22 +3304,20 @@ mod tray_stand_in {
                 steps,
                 starts: Box::leak(Box::new(TrayStarts::new("tray-start"))),
                 verdicts: Box::leak(Box::new(VerdictsByPerson::new())),
+                #[cfg(not(target_os = "macos"))]
+                looks: Box::leak(Box::new(crate::one_in_flight::OneInFlight::new(
+                    "tray-look",
+                ))),
                 road: None,
                 two_rows: None,
             }
         }
 
-        /// #4054 — whose verdict a question asks for: on a Mac the person's at
-        /// the screen now, by the steps' own look; elsewhere nobody's by name.
+        /// #4054 — whose verdict a question asks for on a Mac: the person's at
+        /// the screen now, by the steps' own look.
+        #[cfg(target_os = "macos")]
         pub(super) fn person(&self) -> super::Person {
-            #[cfg(target_os = "macos")]
-            {
-                (self.steps.console)().ok()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                None
-            }
+            (self.steps.console)().ok()
         }
 
         /// #3864 — this daemon as a one-row Mac's root, with `road`.
@@ -3241,15 +3381,15 @@ mod tray_start_tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     use on_linux::host_steps;
     #[cfg(all(unix, not(target_os = "macos")))]
-    use on_linux::{COMPANION, HELD, steps};
+    use on_linux::{COMPANION, HELD, TAKEN_A_START, steps};
     #[cfg(target_os = "macos")]
     use on_mac::host_steps;
     #[cfg(target_os = "macos")]
-    use on_mac::{HELD, steps};
+    use on_mac::{HELD, TAKEN_A_START, steps};
     #[cfg(target_os = "windows")]
     use on_windows::host_steps;
     #[cfg(target_os = "windows")]
-    use on_windows::{DEST, HELD, steps};
+    use on_windows::{DEST, HELD, TAKEN_A_START, steps};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::time::{Duration, Instant};
@@ -3541,7 +3681,11 @@ mod tray_start_tests {
         let (started, _) =
             start_on_a_worker(&rt, &stood, RUNS_WITHIN).expect("the next ask is answered");
         assert_eq!(started, Ok(EnsureOutcome::Started), "a start of its own");
-        assert_eq!(held.began(), 2, "the held start, and the next ask's own");
+        assert_eq!(
+            held.began(),
+            2 * TAKEN_A_START,
+            "the held start, and the next ask's own"
+        );
     }
 
     /// #3884, #3888 — a host the tray's start runs on, as each OS's
@@ -3602,8 +3746,9 @@ mod tray_start_tests {
         ] {
             let (held, ran) = (Held::default(), Ran::default());
             let mut taken = steps(None, &held, &ran);
-            taken.start =
-                Arc::new(move |_: RespawnContext, _: &std::path::Path, _: &[&str]| end.clone());
+            taken.start = Arc::new(
+                move |_: RespawnContext, _: u32, _: &std::path::Path, _: &[&str]| end.clone(),
+            );
             let (tx, rx) = std::sync::mpsc::channel();
             rt.spawn(asking(StandIn::new(taken), async move {
                 let _ = tx.send(tray_up().await);
@@ -5211,7 +5356,7 @@ mod tray_start_tests {
 
         let ran = Ran::default();
         let mut running = steps(None, &held, &ran);
-        running.running = Arc::new(|| true);
+        running.running = Arc::new(|| vec![on_windows::ANA]);
         assert_eq!(ask(running), Ok(EnsureOutcome::AlreadyRunning));
         assert!(
             ran.argvs().is_empty(),
@@ -5240,9 +5385,9 @@ mod tray_start_tests {
 
         let ran = Ran::default();
         let mut nobody = steps(None, &held, &ran);
-        nobody.start = Arc::new(|_: RespawnContext, _: &std::path::Path, _: &[&str]| {
-            TrayStart::NobodySignedIn
-        });
+        nobody.start = Arc::new(
+            |_: RespawnContext, _: u32, _: &std::path::Path, _: &[&str]| TrayStart::NobodySignedIn,
+        );
         assert_eq!(
             ask(nobody),
             Err("nobody is signed in at this computer's screen".into()),
@@ -5251,12 +5396,14 @@ mod tray_start_tests {
 
         let ran = Ran::default();
         let mut refused = steps(None, &held, &ran);
-        refused.start = Arc::new(|_: RespawnContext, _: &std::path::Path, _: &[&str]| {
-            TrayStart::Failed(
+        refused.start = Arc::new(
+            |_: RespawnContext, _: u32, _: &std::path::Path, _: &[&str]| {
+                TrayStart::Failed(
                 r"CreateProcessAsUserW(C:\Program Files\Roomler\roomler-desktop.exe) failed (err 5)"
                     .into(),
             )
-        });
+            },
+        );
         assert_eq!(
             ask(refused),
             Err(
@@ -5898,8 +6045,8 @@ mod tray_start_tests {
     /// under `CI` a look that finds nobody fails. A developer's Mac at its login
     /// window has nothing to read.
     #[cfg(target_os = "macos")]
-    #[test]
-    fn the_daemons_own_steps_read_this_mac() {
+    #[tokio::test]
+    async fn the_daemons_own_steps_read_this_mac() {
         let stat = std::process::Command::new("/usr/bin/stat")
             .args(["-f", "%u", "/dev/console"])
             .output()
@@ -5912,7 +6059,7 @@ mod tray_start_tests {
             println!("this Mac's screen is somebody else's: nothing to read");
             return;
         }
-        assert_eq!(person_asked_for(), Some(me), "whose verdict");
+        assert_eq!(person_asked_for().await, Some(me), "whose verdict");
         let real = TraySteps::real();
         assert_eq!((real.console)().expect("the console's owner"), me);
         (real.account)(me).expect("this account is a person's");
@@ -6003,8 +6150,7 @@ mod tray_start_tests {
     }
 
     /// #4054 — each person's verdicts are a store of their own, the same one at
-    /// every ask, and so is nobody's, which is the one every daemon off a Mac
-    /// keeps: a stand-in's there is nobody's too, whoever asks.
+    /// every ask, and so is nobody's.
     #[test]
     fn the_verdicts_are_one_store_a_person() {
         let kept = VerdictsByPerson::new();
@@ -6016,10 +6162,374 @@ mod tray_start_tests {
         // The daemon's own, with nothing stood in.
         assert!(std::ptr::eq(verdicts_of(Some(501)), verdicts_of(Some(501))));
         assert!(!std::ptr::eq(verdicts_of(None), verdicts_of(Some(501))));
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert_eq!(person_asked_for(), None);
-            assert_eq!(StandIn::new(host_steps(&Host::default())).person(), None);
+    }
+
+    /// #4054, #5299, #5431 — the one rule of every OS's start. It is for whoever
+    /// is there when it begins, and starts over, once, when somebody else is
+    /// there as it ends. The answer is then the one about them. With nobody
+    /// there nothing is started, and one who left during the start leaves its
+    /// answer as it was.
+    #[test]
+    fn a_start_is_for_whoever_is_there_when_it_ends() {
+        const ANA: Option<u32> = Some(1);
+        const BEN: Option<u32> = Some(2);
+        const CLEO: Option<u32> = Some(3);
+        /// Who is there at each look, whom it was started for, and whose the
+        /// answer is.
+        type Row = (&'static [Option<u32>], &'static [u32], Person);
+        let rows: [Row; 5] = [
+            (&[ANA, BEN, BEN], &[1, 2], BEN),
+            (&[ANA, ANA], &[1], ANA),
+            (&[ANA, BEN, CLEO], &[1, 3], CLEO),
+            (&[ANA, None], &[1], ANA),
+            (&[None], &[], None),
+        ];
+        for (there, wanted, whose) in rows {
+            let left = Mutex::new(there.iter());
+            let started = Mutex::new(Vec::new());
+            let start = started_for_who_is_there(
+                || {
+                    let now = left.lock().unwrap().next().expect("one look too many");
+                    now.ok_or_else(|| "nobody is there".to_string())
+                },
+                |person| *person,
+                |person| {
+                    started.lock().unwrap().push(*person);
+                    Err(format!("{person}'s"))
+                },
+            );
+            assert_eq!(*started.lock().unwrap(), wanted, "{there:?}");
+            assert_eq!(start.whose, Some(whose), "{there:?}");
+            let why = start.answer.expect_err("no start here works");
+            match whose {
+                Some(person) => assert_eq!(why, format!("{person}'s"), "{there:?}"),
+                None => assert_eq!(why, "nobody is there"),
+            }
+            assert_eq!(left.lock().unwrap().next(), None, "{there:?}: a look less");
+        }
+    }
+
+    /// What the hub is told of a question that nothing on this device can show
+    /// ([`said_by_the_surfaces`]).
+    #[cfg(not(target_os = "macos"))]
+    fn nowhere() -> Vec<serde_json::Value> {
+        vec![serde_json::json!({ "t": "rc:consent.no_surface", "session_id": SID })]
+    }
+
+    /// #5431 — with the login screen in front a question is on no screen, and
+    /// the viewer hears that at once: for a system daemon and for a person's,
+    /// on X11 and on Wayland, with nobody signed in and with a person signed in
+    /// behind it whose app runs. Nothing is started, in the login screen's
+    /// account least of all.
+    ///
+    /// Red before #5431: logind lists the login screen's session as active, so
+    /// the app was started in it, and that start counted as a question shown.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_question_at_the_login_screen_is_said_to_show_nowhere_at_once() {
+        use on_linux::{ANA, Desk, login_screen, person};
+        let rt = runtime();
+        for kind in ["x11", "wayland"] {
+            let nobody = vec![login_screen(kind)];
+            let behind = vec![login_screen(kind), person(ANA, kind).behind()];
+            for euid in [0, ANA] {
+                for (sessions, apps) in [(&nobody, vec![]), (&behind, vec![ANA])] {
+                    let what = format!("{kind}, a daemon of uid {euid}, apps of {apps:?}");
+                    let desk = Desk::of(euid, sessions, &apps);
+                    let begun = Instant::now();
+                    let (said, shown) =
+                        said_by_the_surfaces(&rt, &StandIn::new(desk.steps()), true);
+                    assert!(!shown, "{what}: said to be shown");
+                    assert_eq!(said, nowhere(), "{what}");
+                    assert!(begun.elapsed() < RUNS_WITHIN, "{what}: at once");
+                    assert!(desk.started().is_empty(), "{what}: an app was started");
+                }
+            }
+        }
+    }
+
+    /// #5431, #5299 — a question asks the person at the screen, by both kinds of
+    /// daemon and on both kinds of desktop. With their app up nothing is
+    /// started, and with none it is started for them, a locked screen or not.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_question_asks_the_person_at_the_screen_locked_or_not() {
+        use on_linux::{ANA, BEN, Desk, person};
+        let rt = runtime();
+        for kind in ["x11", "wayland"] {
+            for ana in [person(ANA, kind), person(ANA, kind).locked()] {
+                for euid in [0, ANA] {
+                    for (apps, started) in [(&[ANA][..], &[][..]), (&[BEN], &[ANA])] {
+                        let what = format!("{ana:?}, a daemon of uid {euid}, apps of {apps:?}");
+                        let desk = Desk::of(euid, &[ana], apps);
+                        let (said, shown) =
+                            said_by_the_surfaces(&rt, &StandIn::new(desk.steps()), true);
+                        assert!(shown, "{what}: not shown");
+                        assert!(said.is_empty(), "{what}: {said:?}");
+                        assert_eq!(desk.started(), started, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// #5299 — an app that runs only behind the one at the screen is on no
+    /// screen. A system daemon starts the app of the person at the screen. A
+    /// person's own daemon asks nobody but them, so while somebody else is there
+    /// the viewer hears at once that nothing shows it, and wherever logind lists
+    /// their session, it is theirs the app is started in.
+    ///
+    /// Red before #5299: a person's daemon asked in the first session that logind
+    /// listed, which was somebody else's.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_app_that_runs_only_behind_shows_no_question() {
+        use on_linux::{ANA, BEN, Desk, person};
+        let rt = runtime();
+        for kind in ["x11", "wayland"] {
+            let ana_behind = [person(ANA, kind).behind(), person(BEN, kind)];
+            let on_two_seats = [person(BEN, kind), person(ANA, kind).on_seat("seat1")];
+            for (euid, sessions, apps, started) in [
+                (0, &ana_behind, ANA, Some(BEN)),
+                (ANA, &ana_behind, ANA, None),
+                (ANA, &ana_behind, BEN, None),
+                (ANA, &on_two_seats, BEN, Some(ANA)),
+            ] {
+                let what = format!("{kind}, a daemon of uid {euid}, the app of {apps}");
+                let desk = Desk::of(euid, sessions, &[apps]);
+                let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(desk.steps()), true);
+                assert_eq!(shown, started.is_some(), "{what}");
+                assert_eq!(said.is_empty(), shown, "{what}: {said:?}");
+                assert_eq!(desk.started(), Vec::from_iter(started), "{what}");
+            }
+        }
+    }
+
+    /// #5431 — a system daemon asks the person at this machine's own screen, as
+    /// its person socket does. Somebody signed in from afar is on a screen of
+    /// their own, which logind calls active too. Their own daemon asks them there.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn somebody_signed_in_from_afar_is_asked_by_their_own_daemon_alone() {
+        use on_linux::{BEN, Desk, person};
+        let rt = runtime();
+        let afar = [person(BEN, "x11").on_seat("")];
+        for (euid, shows) in [(0, false), (BEN, true)] {
+            let desk = Desk::of(euid, &afar, &[]);
+            let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(desk.steps()), true);
+            assert_eq!(shown, shows, "a daemon of uid {euid}");
+            assert_eq!(said.is_empty(), shows, "a daemon of uid {euid}: {said:?}");
+            assert_eq!(desk.started().len(), usize::from(shows), "uid {euid}");
+        }
+    }
+
+    /// #5299 — "the app is up" is kept for the person it was said of. When the
+    /// screen changes hands inside its 20 s, the next question is asked of the
+    /// one who is there now, and the first one's verdict stands when they come
+    /// back. At the login screen nobody's does.
+    ///
+    /// Red before #5299: one verdict stood [`ENSURE_COOLDOWN`] for the whole
+    /// process, so the second question was answered from the first person's.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_verdict_is_the_persons_it_was_reached_for() {
+        use on_linux::{ANA, BEN, Desk, login_screen, person};
+        let rt = runtime();
+        for kind in ["x11", "wayland"] {
+            let ana = [person(ANA, kind), person(BEN, kind).behind()];
+            let ben = [person(ANA, kind).behind(), person(BEN, kind)];
+            let nobody = [login_screen(kind), person(ANA, kind).behind()];
+            for euid in [0, ANA] {
+                let desk = Desk::of(euid, &ana, &[ANA]);
+                let stood = StandIn::new(desk.steps());
+                let up = || {
+                    ensure_on_a_worker(&rt, &stood, RUNS_WITHIN)
+                        .expect("a prompt is answered")
+                        .0
+                };
+                assert!(up(), "{kind}, uid {euid}: ana's app runs");
+                desk.now(&ben);
+                assert_eq!(up(), euid == 0, "{kind}, uid {euid}: ben is there");
+                let bens = if euid == 0 { vec![BEN] } else { vec![] };
+                assert_eq!(desk.started(), bens, "{kind}, uid {euid}");
+                let asked = desk.asked_about().len();
+                desk.now(&ana);
+                assert!(up(), "{kind}, uid {euid}: ana's verdict stands");
+                assert_eq!(desk.asked_about().len(), asked, "with no look at her app");
+                desk.now(&nobody);
+                assert!(!up(), "{kind}, uid {euid}: the login screen is nobody's");
+                assert_eq!(desk.started(), bens, "{kind}, uid {euid}: nothing more");
+            }
+        }
+    }
+
+    /// The control: a host with no screen, or with no logind, has nobody to ask,
+    /// and the viewer hears it at once as before.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_headless_host_is_said_to_show_nothing_at_once() {
+        use on_linux::{ANA, Desk};
+        let rt = runtime();
+        for euid in [0, ANA] {
+            let desk = Desk::of(euid, &[], &[]);
+            let mut no_logind = desk.steps();
+            no_logind.session = Arc::new(move || {
+                asked_session(euid, &|_| {
+                    Err(loginctl_did_not_start(std::io::ErrorKind::NotFound.into()))
+                })
+            });
+            for steps in [desk.steps(), no_logind] {
+                let begun = Instant::now();
+                let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(steps), true);
+                assert!(!shown, "uid {euid}");
+                assert_eq!(said, nowhere(), "uid {euid}");
+                assert!(begun.elapsed() < RUNS_WITHIN, "uid {euid}: at once");
+            }
+            assert!(desk.started().is_empty(), "uid {euid}");
+        }
+    }
+
+    /// #5299 — with two people signed in, a question asks the one at the
+    /// screen. The app of the other one runs on no screen: a service starts the
+    /// app of the person at the console, and a daemon that runs as a person,
+    /// whose session is behind, tells the viewer at once that nothing shows it.
+    /// So does a service at the login screen, whoever's app runs behind it.
+    ///
+    /// Red before #5299: the process list was asked for the app in any session,
+    /// and the one behind counted.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_app_that_runs_only_behind_shows_no_question() {
+        use on_windows::{ANA, BEN, Pc, SERVICE, SIGN_IN};
+        let rt = runtime();
+        // The daemon's own session, the one at the console, whose app runs, and
+        // whom one is started for.
+        for (own, console, apps, started) in [
+            (SERVICE, Some(BEN), ANA, Some(BEN)),
+            (SERVICE, Some(SIGN_IN), ANA, None),
+            (SERVICE, None, ANA, None),
+            (ANA, Some(BEN), ANA, None),
+            (ANA, Some(BEN), BEN, None),
+            (ANA, Some(SIGN_IN), ANA, None),
+        ] {
+            let what = format!("a daemon in session {own}, {console:?} there, the app in {apps}");
+            let pc = Pc::of(own, console, &[apps]);
+            let begun = Instant::now();
+            let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(pc.steps()), true);
+            assert_eq!(shown, started.is_some(), "{what}");
+            let wanted = if shown { vec![] } else { nowhere() };
+            assert_eq!(said, wanted, "{what}");
+            assert!(begun.elapsed() < RUNS_WITHIN, "{what}: at once");
+            assert_eq!(pc.started(), Vec::from_iter(started), "{what}");
+        }
+    }
+
+    /// The control: one person signed in sees no change, by a service and by
+    /// their own daemon, a locked screen or not (it is their session's own).
+    /// Their app that runs is asked, and one that does not is started.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn one_person_is_asked_as_before() {
+        use on_windows::{ANA, Pc, SERVICE};
+        let rt = runtime();
+        for own in [SERVICE, ANA] {
+            for (apps, started) in [(&[ANA][..], &[][..]), (&[], &[ANA])] {
+                let what = format!("a daemon in session {own}, apps in {apps:?}");
+                let pc = Pc::of(own, Some(ANA), apps);
+                let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(pc.steps()), true);
+                assert!(shown, "{what}: not shown");
+                assert!(said.is_empty(), "{what}: {said:?}");
+                assert_eq!(pc.started(), started, "{what}");
+            }
+        }
+    }
+
+    /// The control: with no session at the console and no app, or nobody signed
+    /// in at it, the viewer hears at once that nothing shows the question.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_headless_host_is_said_to_show_nothing_at_once() {
+        use on_windows::{Pc, SERVICE, SIGN_IN};
+        let rt = runtime();
+        for console in [None, Some(SIGN_IN)] {
+            let pc = Pc::of(SERVICE, console, &[]);
+            let begun = Instant::now();
+            let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(pc.steps()), true);
+            assert!(!shown, "{console:?}");
+            assert_eq!(said, nowhere(), "{console:?}");
+            assert!(begun.elapsed() < RUNS_WITHIN, "{console:?}: at once");
+            assert!(pc.started().is_empty(), "{console:?}");
+        }
+    }
+
+    /// #5299 — "the app is up" is kept for the session it was said of. When the
+    /// console changes hands inside its 20 s, the next question is asked of the
+    /// one who is there now, and the first one's verdict stands when they come
+    /// back. At the login screen nobody's does.
+    ///
+    /// Red before #5299: one verdict stood [`ENSURE_COOLDOWN`] for the whole
+    /// process, so the second question was answered from the first person's.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_verdict_is_the_persons_it_was_reached_for() {
+        use on_windows::{ANA, BEN, Pc, SERVICE, SIGN_IN};
+        let rt = runtime();
+        for own in [SERVICE, ANA] {
+            let pc = Pc::of(own, Some(ANA), &[ANA]);
+            let stood = StandIn::new(pc.steps());
+            let up = || {
+                ensure_on_a_worker(&rt, &stood, RUNS_WITHIN)
+                    .expect("a prompt is answered")
+                    .0
+            };
+            assert!(up(), "a daemon in session {own}: ana's app runs");
+            pc.at_the_console(Some(BEN));
+            assert_eq!(up(), own == SERVICE, "session {own}: ben is there");
+            let bens = if own == SERVICE { vec![BEN] } else { vec![] };
+            assert_eq!(pc.started(), bens, "session {own}");
+            let lists = pc.lists();
+            pc.at_the_console(Some(ANA));
+            assert!(up(), "session {own}: ana's verdict stands");
+            assert_eq!(pc.lists(), lists, "with no look at the process list");
+            pc.at_the_console(Some(SIGN_IN));
+            assert!(!up(), "session {own}: the login screen is nobody's");
+            assert_eq!(pc.started(), bens, "session {own}: nothing more");
+        }
+    }
+
+    /// #5299 — whose session a question asks: a service's the console's, and a
+    /// daemon's in a person's session its own, over Remote Desktop too. Not one
+    /// that is on no screen, nor session 0.
+    #[test]
+    fn a_question_asks_the_session_the_answer_is_taken_from() {
+        const NOBODY: &str = "no session is at this computer's screen";
+        type Row = (
+            Option<u32>,
+            Option<u32>,
+            &'static [u32],
+            Result<u32, &'static str>,
+        );
+        let rows: [Row; 9] = [
+            (Some(0), Some(2), &[1], Ok(2)),
+            (Some(2), Some(2), &[1], Ok(2)),
+            (Some(3), Some(1), &[], Ok(3)),
+            (Some(1), Some(2), &[1], Err("session 1, whose person")),
+            (Some(0), Some(2), &[2], Err("session 2, whose person")),
+            (Some(0), None, &[1], Err(NOBODY)),
+            (Some(0), Some(0), &[], Err(NOBODY)),
+            (None, Some(1), &[], Err(NOBODY)),
+            (None, None, &[], Err(NOBODY)),
+        ];
+        for (own, console, off, wanted) in rows {
+            let what = format!("own {own:?}, console {console:?}, on no screen {off:?}");
+            let asked = session_asked_of(own, console, |session| off.contains(&session));
+            match (asked, wanted) {
+                (Ok(session), Ok(wanted)) => assert_eq!(session, wanted, "{what}"),
+                (Err(why), Err(words)) => {
+                    assert!(format!("{why:#}").contains(words), "{what}: {why:#}");
+                }
+                (asked, _) => panic!("{what}: {asked:?}"),
+            }
         }
     }
 
@@ -6049,11 +6559,181 @@ mod tray_start_tests {
             (Step::Environment, "user manager"),
             (Step::SystemdRun, "systemd-run"),
         ];
+        /// How often a start that goes through takes the first of them: it looks
+        /// who is at the screen before it and after it.
+        pub(super) const TAKEN_A_START: usize = 2;
+
+        /// The person at the screen, and another one.
+        pub(super) const ANA: u32 = 4242;
+        pub(super) const BEN: u32 = 4243;
+
+        /// #5431 — a session as logind has it.
+        #[derive(Debug, Clone, Copy)]
+        pub(super) struct Session {
+            uid: u32,
+            class: &'static str,
+            kind: &'static str,
+            seat: &'static str,
+            active: bool,
+            locked: bool,
+        }
+
+        /// `uid`'s own desktop at the screen, `x11` or `wayland`.
+        pub(super) fn person(uid: u32, kind: &'static str) -> Session {
+            Session {
+                uid,
+                class: "user",
+                kind,
+                seat: "seat0",
+                active: true,
+                locked: false,
+            }
+        }
+
+        /// The login screen, as a display manager shows it: a session of an
+        /// account of its own.
+        pub(super) fn login_screen(kind: &'static str) -> Session {
+            Session {
+                class: "greeter",
+                ..person(120, kind)
+            }
+        }
+
+        impl Session {
+            /// Signed in, with another session at the screen.
+            pub(super) fn behind(self) -> Self {
+                Self {
+                    active: false,
+                    ..self
+                }
+            }
+
+            pub(super) fn locked(self) -> Self {
+                Self {
+                    locked: true,
+                    ..self
+                }
+            }
+
+            /// At another seat, or at none (`""`): a remote desktop's.
+            pub(super) fn on_seat(self, seat: &'static str) -> Self {
+                Self { seat, ..self }
+            }
+        }
+
+        /// #5431, #5299 — a Linux host with the app installed: the uid its
+        /// daemon runs as (0 for a system one), its sessions, whose app runs,
+        /// and whom one was started for.
+        #[derive(Clone)]
+        pub(super) struct Desk {
+            euid: u32,
+            sessions: Arc<Mutex<Vec<Session>>>,
+            apps: Arc<Mutex<Vec<u32>>>,
+            asked: Arc<Mutex<Vec<u32>>>,
+            ran: Ran,
+        }
+
+        fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            of.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Whom a start is for, by the runtime folder it names.
+        fn whose(argv: &[String]) -> u32 {
+            argv.iter()
+                .find_map(|arg| arg.strip_prefix("--setenv=XDG_RUNTIME_DIR=/run/user/"))
+                .and_then(|uid| uid.parse().ok())
+                .expect("a uid")
+        }
+
+        impl Desk {
+            pub(super) fn of(euid: u32, sessions: &[Session], apps: &[u32]) -> Self {
+                Self {
+                    euid,
+                    sessions: Arc::new(Mutex::new(sessions.to_vec())),
+                    apps: Arc::new(Mutex::new(apps.to_vec())),
+                    asked: Arc::default(),
+                    ran: Ran::default(),
+                }
+            }
+
+            /// The sessions from now on: a user switch, a sign-in.
+            pub(super) fn now(&self, sessions: &[Session]) {
+                *lock(&self.sessions) = sessions.to_vec();
+            }
+
+            /// Whom an app was started for, each time.
+            pub(super) fn started(&self) -> Vec<u32> {
+                self.ran.argvs().iter().map(|argv| whose(argv)).collect()
+            }
+
+            /// Whose app the process list was asked for, each time.
+            pub(super) fn asked_about(&self) -> Vec<u32> {
+                lock(&self.asked).clone()
+            }
+
+            /// What `loginctl` prints of these sessions.
+            fn loginctl(&self, args: &[&str]) -> Result<String> {
+                let sessions = lock(&self.sessions).clone();
+                let named = || (1..).map(|n| format!("c{n}")).zip(&sessions);
+                Ok(match args {
+                    ["list-sessions", "--no-legend"] => named()
+                        .map(|(id, s)| format!("{id} {} u{} {}\n", s.uid, s.uid, s.seat))
+                        .collect(),
+                    ["show-seat", "seat0"] => {
+                        let shows = named().find(|(_, s)| s.seat == "seat0" && s.active);
+                        let shows = shows.map_or(String::new(), |(id, _)| id);
+                        format!("Id=seat0\nActiveSession={shows}\nCanGraphical=yes\n")
+                    }
+                    ["show-session", id] => {
+                        let (_, s) = named().find(|(named, _)| named == id).expect("it is named");
+                        let yes = |is: bool| if is { "yes" } else { "no" };
+                        format!(
+                            "Id={id}\nUser={uid}\nName=u{uid}\nSeat={}\nRemote={}\nType={}\n\
+                             Class={}\nActive={}\nState={}\nLockedHint={}\n",
+                            s.seat,
+                            yes(s.seat.is_empty()),
+                            s.kind,
+                            s.class,
+                            yes(s.active),
+                            if s.active { "active" } else { "online" },
+                            yes(s.locked),
+                            uid = s.uid,
+                        )
+                    }
+                    other => panic!("unexpected loginctl {other:?}"),
+                })
+            }
+
+            /// The daemon's start there, its look at logind its own.
+            pub(super) fn steps(&self) -> TraySteps {
+                let (at_session, at_running, at_run) = (self.clone(), self.clone(), self.clone());
+                TraySteps {
+                    path: Arc::new(|| Some(COMPANION.into())),
+                    session: Arc::new(move || {
+                        asked_session(at_session.euid, &|args| at_session.loginctl(args))
+                    }),
+                    running: Arc::new(move |uid: u32| {
+                        lock(&at_running.asked).push(uid);
+                        lock(&at_running.apps).contains(&uid)
+                    }),
+                    environment: Arc::new(|_: &GraphicalSession| -> Option<String> { None }),
+                    systemd_run: Arc::new(
+                        move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
+                            at_run.ran.record(&cmd);
+                            let uid = at_run.started().pop().expect("it was recorded");
+                            lock(&at_run.apps).push(uid);
+                            Ok(exited(0, ""))
+                        },
+                    ),
+                    user_manager: self.euid != 0,
+                }
+            }
+        }
 
         /// The person at the screen, as logind reports them.
         fn ana() -> GraphicalSession {
             GraphicalSession {
-                uid: 4242,
+                uid: ANA,
                 name: "ana".into(),
                 display: Some(":0".into()),
                 wayland_display: None,
@@ -6145,13 +6825,104 @@ mod tray_start_tests {
             Running,
             /// The start into the console session.
             Start,
+            /// Terminal Services, asked which session is at the screen.
+            Session,
         }
 
         /// Each step a test holds up, and a word its refusal names it by.
-        pub(super) const HELD: [(Step, &str); 2] = [
+        pub(super) const HELD: [(Step, &str); 3] = [
             (Step::Running, "process list"),
             (Step::Start, "CreateProcessAsUserW"),
+            (Step::Session, "Terminal Services"),
         ];
+        /// How often a start that goes through takes the first of them.
+        pub(super) const TAKEN_A_START: usize = 1;
+
+        /// A service's session, two people's, and the login screen's.
+        pub(super) const SERVICE: u32 = 0;
+        pub(super) const ANA: u32 = 1;
+        pub(super) const BEN: u32 = 2;
+        pub(super) const SIGN_IN: u32 = 3;
+
+        /// #5299 — a PC that ana and ben are signed in on, with the app
+        /// installed: the session its daemon runs in, the one at the console,
+        /// the sessions an app runs in and how often that was asked, and the
+        /// ones it was started in.
+        #[derive(Clone)]
+        pub(super) struct Pc {
+            own: u32,
+            console: Arc<Mutex<Option<u32>>>,
+            apps: Arc<Mutex<Vec<u32>>>,
+            lists: Arc<AtomicUsize>,
+            started: Arc<Mutex<Vec<u32>>>,
+        }
+
+        fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            of.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        impl Pc {
+            pub(super) fn of(own: u32, console: Option<u32>, apps: &[u32]) -> Self {
+                Self {
+                    own,
+                    console: Arc::new(Mutex::new(console)),
+                    apps: Arc::new(Mutex::new(apps.to_vec())),
+                    lists: Arc::default(),
+                    started: Arc::default(),
+                }
+            }
+
+            /// A user switch: `session` is at the console from now on.
+            pub(super) fn at_the_console(&self, session: Option<u32>) {
+                *lock(&self.console) = session;
+            }
+
+            /// The sessions an app was started in.
+            pub(super) fn started(&self) -> Vec<u32> {
+                lock(&self.started).clone()
+            }
+
+            /// How often the process list was asked for.
+            pub(super) fn lists(&self) -> usize {
+                self.lists.load(SeqCst)
+            }
+
+            /// The daemon's start there, its choice of a session its own.
+            pub(super) fn steps(&self) -> TraySteps {
+                let (own, at_session) = (self.own, self.clone());
+                let (at_running, at_start) = (self.clone(), self.clone());
+                TraySteps {
+                    context: Arc::new(move || match own {
+                        SERVICE => RespawnContext::SystemService,
+                        _ => RespawnContext::UserSession,
+                    }),
+                    session: Arc::new(move || {
+                        let console = *lock(&at_session.console);
+                        session_asked_of(Some(own), console, |session| Some(session) != console)
+                    }),
+                    running: Arc::new(move || {
+                        at_running.lists.fetch_add(1, SeqCst);
+                        lock(&at_running.apps).clone()
+                    }),
+                    path: Arc::new(|| -> Result<Option<std::path::PathBuf>> {
+                        Ok(Some(DEST.into()))
+                    }),
+                    start: Arc::new(
+                        move |_: RespawnContext, session: u32, _: &std::path::Path, _: &[&str]| {
+                            if ![ANA, BEN].contains(&session) {
+                                return TrayStart::NobodySignedIn;
+                            }
+                            lock(&at_start.apps).push(session);
+                            lock(&at_start.started).push(session);
+                            TrayStart::Started {
+                                pid: 4242,
+                                session: Some(session),
+                            }
+                        },
+                    ),
+                }
+            }
+        }
 
         /// A SYSTEM service's start on a host with the companion installed
         /// beside it, a person signed in at the console and their tray not
@@ -6164,58 +6935,69 @@ mod tray_start_tests {
                     held.hold();
                 }
             };
-            let (at_running, at_start) = (held.clone(), held.clone());
+            let (at_session, at_running, at_start) = (held.clone(), held.clone(), held.clone());
             let ran = ran.clone();
             TraySteps {
+                context: Arc::new(|| RespawnContext::SystemService),
+                session: Arc::new(move || -> Result<u32> {
+                    holds(Step::Session, &at_session);
+                    Ok(ANA)
+                }),
                 running: Arc::new(move || {
                     holds(Step::Running, &at_running);
-                    false
+                    Vec::new()
                 }),
                 path: Arc::new(|| -> Result<Option<std::path::PathBuf>> { Ok(Some(DEST.into())) }),
-                context: Arc::new(|| RespawnContext::SystemService),
                 start: Arc::new(
-                    move |context: RespawnContext, path: &std::path::Path, args: &[&str]| {
+                    move |context: RespawnContext,
+                          session: u32,
+                          path: &std::path::Path,
+                          args: &[&str]| {
                         holds(Step::Start, &at_start);
                         let mut call = vec![format!("{context:?}"), path.display().to_string()];
                         call.extend(args.iter().map(|a| a.to_string()));
                         ran.push(call);
                         TrayStart::Started {
                             pid: 4242,
-                            session: Some(1),
+                            session: Some(session),
                         }
                     },
                 ),
             }
         }
 
-        /// #3884, #3888 — a SYSTEM service's start on `host`: the tray check
-        /// (each start's first step, counted), the install path, and the
-        /// start into the console session, which waits for `host.held`, finds
-        /// nobody signed in or brings the tray up.
+        /// #3884, #3888 — a SYSTEM service's start on `host`: its own token
+        /// (each start's first step, counted), the console session, the tray
+        /// check, the install path, and the start into that session, which
+        /// waits for `host.held`, finds nobody signed in or brings the tray up.
         pub(super) fn host_steps(host: &Host) -> TraySteps {
-            let (at_running, at_path, at_start) = (host.clone(), host.clone(), host.clone());
+            let (at_context, at_running, at_path, at_start) =
+                (host.clone(), host.clone(), host.clone(), host.clone());
             TraySteps {
-                running: Arc::new(move || {
-                    at_running.starts.fetch_add(1, SeqCst);
-                    at_running.up()
+                context: Arc::new(move || {
+                    at_context.starts.fetch_add(1, SeqCst);
+                    RespawnContext::SystemService
                 }),
+                session: Arc::new(|| -> Result<u32> { Ok(ANA) }),
+                running: Arc::new(move || at_running.up().then_some(ANA).into_iter().collect()),
                 path: Arc::new(move || -> Result<Option<std::path::PathBuf>> {
                     Ok((!at_path.not_installed.load(SeqCst)).then(|| DEST.into()))
                 }),
-                context: Arc::new(|| RespawnContext::SystemService),
-                start: Arc::new(move |_: RespawnContext, _: &std::path::Path, _: &[&str]| {
-                    if let Some(held) = &at_start.held {
-                        held.hold();
-                    }
-                    if at_start.nobody.load(SeqCst) {
-                        return TrayStart::NobodySignedIn;
-                    }
-                    at_start.up.store(true, SeqCst);
-                    TrayStart::Started {
-                        pid: 4242,
-                        session: Some(1),
-                    }
-                }),
+                start: Arc::new(
+                    move |_: RespawnContext, session: u32, _: &std::path::Path, _: &[&str]| {
+                        if let Some(held) = &at_start.held {
+                            held.hold();
+                        }
+                        if at_start.nobody.load(SeqCst) {
+                            return TrayStart::NobodySignedIn;
+                        }
+                        at_start.up.store(true, SeqCst);
+                        TrayStart::Started {
+                            pid: 4242,
+                            session: Some(session),
+                        }
+                    },
+                ),
             }
         }
     }
@@ -6248,6 +7030,8 @@ mod tray_start_tests {
             (Step::Launchctl, "launchctl kickstart"),
             (Step::Open, "opening"),
         ];
+        /// How often a start that goes through takes the first of them.
+        pub(super) const TAKEN_A_START: usize = 1;
 
         /// The start on a Mac with the app installed, `ana` (uid 501) at the
         /// screen and no tray running. Every step answers at once, except
@@ -7340,7 +8124,8 @@ pub(crate) fn graphical_session() -> Result<GraphicalSession> {
 /// per-user daemon may only open something in its OWN user's session — and
 /// optionally to `Class=user`: a display manager's greeter (GDM runs one as
 /// uid `gdm` at the login screen) IS an active graphical session, which the
-/// consent path wants and the post-install launch must never open into.
+/// capture wants and the post-install launch must never open into. A consent
+/// question's session is [`asked_session`]'s, which is never a greeter's.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn graphical_session_matching(
     want_uid: Option<u32>,
@@ -7395,34 +8180,92 @@ pub(crate) fn graphical_session_via(
             login_screen |= field("Class").as_deref() == Some("greeter");
             continue;
         }
-        let Some(uid) = field("User").and_then(|u| u.parse::<u32>().ok()) else {
+        let Some(sess) = graphical_session_of(&text) else {
             continue;
         };
-        if want_uid.is_some_and(|w| w != uid) {
+        if want_uid.is_some_and(|w| w != sess.uid) {
             continue;
         }
-        // A session with no `Name` is not usable by the privilege drop, so
-        // skip it rather than return one that will fail later — the next
-        // session in the list may well be serviceable.
-        let Some(name) = field("Name") else {
-            continue;
+        return Ok(sess);
+    }
+    // One person's walk says nothing of anybody else, who may well be there.
+    if let Some(uid) = want_uid {
+        let instead = if login_screen {
+            " (the login screen is showing)"
+        } else {
+            ""
         };
-        return Ok(GraphicalSession {
-            uid,
-            name,
-            display: field("Display"),
-            wayland_display: (ty == "wayland").then(|| {
-                // loginctl does not report WAYLAND_DISPLAY; the near-universal
-                // default is what the compositor sets, and a wrong guess just
-                // makes the app fall back to its own discovery.
-                "wayland-0".to_string()
-            }),
-        });
+        anyhow::bail!("the account with uid {uid} has no active graphical session{instead}")
     }
     if login_screen {
         anyhow::bail!(LOGIN_SCREEN_SHOWING)
     }
     anyhow::bail!("no active graphical session — nobody is at this machine's screen")
+}
+
+/// The graphical session that `loginctl show-session` printed as `text`: `None`
+/// for one of another type (a text console), and for one that names no uid or
+/// no account. A session with no `Name` is not usable by the privilege drop, so
+/// it is passed over rather than returned to fail later.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn graphical_session_of(text: &str) -> Option<GraphicalSession> {
+    let field = |k: &str| show_field(text, k);
+    let ty = field("Type").filter(|ty| ty == "x11" || ty == "wayland")?;
+    Some(GraphicalSession {
+        uid: field("User")?.parse().ok()?,
+        name: field("Name")?,
+        display: field("Display"),
+        wayland_display: (ty == "wayland").then(|| {
+            // loginctl does not report WAYLAND_DISPLAY; the near-universal
+            // default is what the compositor sets, and a wrong guess just
+            // makes the app fall back to its own discovery.
+            "wayland-0".to_string()
+        }),
+    })
+}
+
+/// #5431, #5299 — the session whose person a consent question of a daemon that
+/// runs as `euid` asks, or why nobody is there to ask. The app is started in it,
+/// and the notification is posted in it.
+///
+/// - **A root daemon** asks the person at this machine's own screen: seat0's
+///   active session, a person's and graphical, by the rule their socket is made
+///   by ([`seat0_uid`]), so whoever is asked is the one who may answer.
+/// - **A daemon that runs as a person** asks that person alone, in an active
+///   session of theirs. With somebody else at the screen, or the login screen,
+///   their desktop is behind it and shows the question to nobody.
+///
+/// Never a login screen's own session, where the question is on no screen a
+/// person could answer from. A locked screen is its person's session, and they
+/// are asked as before.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn asked_session(
+    euid: u32,
+    loginctl: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result<GraphicalSession> {
+    if euid != 0 {
+        return graphical_session_via(Some(euid), true, loginctl);
+    }
+    let id = seat0_active_session(&loginctl(&["show-seat", "seat0"])?)?;
+    let session = loginctl(&["show-session", &id])?;
+    session_person_uid(&id, &session)?;
+    graphical_session_of(&session).ok_or_else(|| {
+        nobody_at_the_screen(format!(
+            "no desktop is at this machine's screen (seat0's session {id} is a text console)"
+        ))
+    })
+}
+
+/// How [`asked_session`] runs `loginctl` for a daemon of `euid`: a root daemon's
+/// two reads each answer or fail ([`loginctl_show`]), and a person's walk passes
+/// over a session that ended under it ([`loginctl_stdout`]).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn loginctl_for(euid: u32) -> fn(&[&str]) -> Result<String> {
+    if euid == 0 {
+        loginctl_show
+    } else {
+        loginctl_stdout
+    }
 }
 
 /// Why [`graphical_session_via`] found no person's session: a greeter is up.
@@ -8580,10 +9423,18 @@ pub fn desktop_running() -> bool {
 /// machine-wide listing cannot answer on a host with more than one session.
 #[cfg(target_os = "windows")]
 pub(crate) fn desktop_running_in_session(session: u32) -> bool {
-    sibling_desktop().is_some_and(|exe| {
+    desktop_sessions().contains(&session)
+}
+
+/// The sessions the companion beside this daemon runs in, one entry a process.
+/// One whose session could not be read is in none that is known.
+#[cfg(target_os = "windows")]
+fn desktop_sessions() -> Vec<u32> {
+    sibling_desktop().map_or_else(Vec::new, |exe| {
         crate::win_service::companion_procs::find(&exe)
             .iter()
-            .any(|p| p.session == Some(session))
+            .filter_map(|p| p.session)
+            .collect()
     })
 }
 
@@ -8662,6 +9513,34 @@ fn start_desktop_in_session(session: u32, dest: &std::path::Path, args: &[&str])
         }
         Ok(None) => TrayStart::SignedOut,
         Err(e) => TrayStart::Failed(format!("{e:#}")),
+    }
+}
+
+/// #5299 — the tray's start for a question, in `session`, the one at the screen
+/// ([`session_asked`]): a service's with that session's own person's token, a
+/// person's daemon's in its own. A daemon that runs as neither (in session 0,
+/// whose processes are on no screen) starts none.
+#[cfg(target_os = "windows")]
+fn start_desktop_for(
+    respawn: RespawnContext,
+    session: u32,
+    dest: &std::path::Path,
+    args: &[&str],
+) -> TrayStart {
+    match respawn {
+        RespawnContext::SystemService => match start_desktop_in_session(session, dest, args) {
+            // The console session at the login screen is nobody's yet.
+            TrayStart::SignedOut => TrayStart::NobodySignedIn,
+            start => start,
+        },
+        RespawnContext::UserSession => {
+            match crate::win_service::companion_spawn::own_session_id() {
+                Some(own) if own != session => TrayStart::Failed(format!(
+                    "this daemon runs in session {own}, and session {session} is at the screen"
+                )),
+                _ => start_desktop(respawn, dest, args),
+            }
+        }
     }
 }
 
@@ -10880,11 +11759,13 @@ mod start_for_a_question_tests {
             // It ends at once: it does not know the arguments the tray is given.
             std::fs::copy(format!(r"{system}\System32\PING.EXE"), &exe).expect("copy");
             let holder = Holder::of(&exe, Kind::Batch).lets_go(held_for);
+            let own = crate::win_service::companion_spawn::own_session_id();
             let steps = TraySteps {
-                running: Arc::new(|| false),
-                path: Arc::new(move || Ok(Some(exe.clone()))),
                 context: Arc::new(|| RespawnContext::UserSession),
-                start: Arc::new(start_desktop),
+                session: Arc::new(move || own.context("this process's session")),
+                running: Arc::new(Vec::new),
+                path: Arc::new(move || Ok(Some(exe.clone()))),
+                start: Arc::new(start_desktop_for),
             };
             let starts: &'static TrayStarts = Box::leak(Box::new(TrayStarts::new("tray-start")));
             let rt = tokio::runtime::Runtime::new().expect("a runtime");
@@ -11067,7 +11948,7 @@ mod tests {
         }
     }
 
-    /// FR-56 P7 — a greeter answers the lookup that wants one (consent), never
+    /// FR-56 P7 — a greeter answers the lookup that wants one (capture), never
     /// one that asks for a person, and being the reason nobody qualifies is
     /// said out loud. A person's session wins beside it in either order.
     #[test]
@@ -11091,6 +11972,78 @@ mod tests {
         for order in [[GREETER, PERSON], [PERSON, GREETER]] {
             let session = graphical_session_via(None, true, &loginctl(&order)).unwrap();
             assert_eq!(session.name, "ana");
+        }
+    }
+
+    /// #5431 — whom a consent question asks: a system daemon the person whose
+    /// desktop seat0 shows, a person's daemon that person. Nobody at the login
+    /// screen, at a text console and where logind says nothing, each with its
+    /// own reason.
+    #[test]
+    fn a_question_asks_the_person_whose_desktop_the_screen_shows() {
+        use super::{asked_session, is_nobody_at_the_screen};
+        let console = PERSON.replace("Type=wayland", "Type=tty");
+        let hidden = PERSON.replace("Active=yes", "Active=no");
+        let anas = |what: &str, asked: anyhow::Result<super::GraphicalSession>| {
+            let session = asked.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+            assert_eq!((session.uid, &*session.name), (1000, "ana"), "{what}");
+            assert_eq!(session.wayland_display.as_deref(), Some("wayland-0"));
+        };
+        let seated = |sessions: Vec<&'static str>, shows: &'static str| {
+            move |args: &[&str]| match args {
+                ["show-seat", "seat0"] => Ok(format!("Id=seat0\nActiveSession={shows}\n")),
+                _ => loginctl(&sessions)(args),
+            }
+        };
+        anas(
+            "root",
+            asked_session(0, &seated(vec![GREETER, PERSON], "2")),
+        );
+        anas(
+            "ana's own",
+            asked_session(1000, &loginctl(&[GREETER, PERSON])),
+        );
+
+        for (what, shows, words) in [
+            ("the login screen", "c1", "the login screen is showing"),
+            ("an empty seat", "", "seat0 has no active session"),
+        ] {
+            let e = asked_session(0, &seated(vec![GREETER, PERSON], shows)).unwrap_err();
+            assert!(is_nobody_at_the_screen(&e), "{what}: {e:#}");
+            assert!(e.to_string().contains(words), "{what}: {e:#}");
+        }
+        let e = asked_session(0, &|args| match args {
+            ["show-seat", "seat0"] => Ok("ActiveSession=2\n".into()),
+            _ => Ok(console.clone()),
+        })
+        .unwrap_err();
+        assert!(is_nobody_at_the_screen(&e), "{e:#}");
+        assert!(e.to_string().contains("text console"), "{e:#}");
+
+        for (sessions, words) in [
+            (vec![], "uid 1000 has no active graphical session"),
+            (
+                vec![hidden.as_str()],
+                "uid 1000 has no active graphical session",
+            ),
+            (
+                vec![console.as_str()],
+                "uid 1000 has no active graphical session",
+            ),
+            (
+                vec![GREETER, hidden.as_str()],
+                "uid 1000 has no active graphical session (the login screen is showing)",
+            ),
+        ] {
+            let e = asked_session(1000, &loginctl(&sessions)).unwrap_err();
+            assert!(e.to_string().ends_with(words), "{sessions:?}: {e:#}");
+        }
+
+        for euid in [0, 1000] {
+            let e = asked_session(euid, &|_| Err(anyhow::anyhow!("Connection refused")));
+            let e = e.unwrap_err();
+            assert!(!is_nobody_at_the_screen(&e), "not known is not nobody");
+            assert_eq!(e.to_string(), "Connection refused");
         }
     }
 
@@ -11953,8 +12906,8 @@ pub(crate) enum NoGraphicalSession {
     any(feature = "portal-capture", feature = "recording")
 ))]
 impl NoGraphicalSession {
-    /// Why there is no session, in words: what the recorder's launch says.
-    #[cfg_attr(not(feature = "recording"), allow(dead_code))]
+    /// Why there is no session, in words: what the recorder's launch and a
+    /// question's notification say.
     pub(crate) fn words(&self) -> &str {
         match self {
             Self::Answered(why) | Self::NotKnown(why) => why,
@@ -11978,9 +12931,32 @@ impl NoGraphicalSession {
 ))]
 pub(crate) const SESSION_WALK_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// #5431 — [`asked_session`] for a caller on a blocking thread, a consent
+/// question's notification: [`SESSION_WALK_WAIT`] at most, on the thread of the
+/// one look in flight, as [`graphical_session_within`] bounds its walk.
+#[cfg(all(target_os = "linux", feature = "portal-capture"))]
+pub(crate) fn asked_session_within(
+    euid: u32,
+) -> std::result::Result<GraphicalSession, NoGraphicalSession> {
+    static LOOKS: crate::one_in_flight::OneInFlight<std::result::Result<GraphicalSession, String>> =
+        crate::one_in_flight::OneInFlight::new("asked-session");
+    let wait = SESSION_WALK_WAIT;
+    // A test's walk is told this look by its `users_only`, which is set, and by
+    // no uid for the person at the screen.
+    #[cfg(test)]
+    if let Some(stood) = session_walk_stand_in::now() {
+        let want_uid = (euid != 0).then_some(euid);
+        return walked_in_time(stood.ask_blocking(want_uid, true, wait), wait);
+    }
+    let asked = LOOKS.ask_blocking(wait, move || {
+        asked_session(euid, &loginctl_for(euid)).map_err(|e| format!("{e:#}"))
+    });
+    walked_in_time(asked, wait)
+}
+
 /// #3857 — the graphical session for a caller on a blocking thread: the
 /// portal's session helper (`capture::portal::helper::spawn_child`, so the
-/// capture, the audio, keep busy and the notification prompt) and the
+/// capture, the audio, keep busy and the being-viewed notification) and the
 /// recorder's launch (`recording::launch::unix::spawn_session_user`).
 ///
 /// The walk ([`graphical_session_matching`]) runs on the thread of the one

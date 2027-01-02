@@ -395,6 +395,14 @@ pub async fn run(args: RecordArgs, config_path: &std::path::Path) -> Result<()> 
         emit(&ev);
         return Ok(());
     }
+    // #3834 — before a folder is made.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = folder::refuse_as_root(args.out.as_deref()) {
+        emit(
+            &serde_json::json!({"ev": "refused", "code": "folder_unwritable", "detail": e.to_string()}),
+        );
+        return Err(e.into());
+    }
     // FR-155 P3b — a read writes nothing.
     if let Ok(cfg) = roomler_node_core::config::load_without_writing(&config_path.to_path_buf()) {
         register_encoder_fallbacks(&cfg);

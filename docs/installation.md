@@ -827,7 +827,7 @@ as found (#3609, #3666, [below](#windows)), read through one function
 (`crates/agent-core/src/machine_tree.rs:2022`). While only the copy is there, the repair leaves the tree as it found it unless the
 copy, the machine folder and its keys were the machine's as found, inherited entries counted (`machine_tree.rs:1072`). The service host
 asks that function after the machine config and the SYSTEM profile's own config, the order of the worker's ladder
-(`agents/roomlerd/src/win_service/supervisor.rs:990`), so a SYSTEM-profile config that opens runs, and nothing is restored. For a copy
+(`agents/roomlerd/src/win_service/supervisor.rs:1026`), so a SYSTEM-profile config that opens runs, and nothing is restored. For a copy
 that passes, it starts the SYSTEM worker, whose start restores the file as above: written from the bytes the check judged, and put in
 place only where no `config.toml` is. For a copy that fails a check, does not load or holds no enrollment, it keeps running the
 signed-in person's own enrollment as that person, and says why once: *"config: the machine config is missing, and its copy is not
@@ -891,7 +891,7 @@ keeps what it read from one, asks again until it has an answer (`config::is_in_u
 Before FR-66, two callers that expect to find nothing went through `load` and
 printed the destructive remedy about perfectly healthy hosts: the Windows
 supervisor's `netd_enabled()` flag probe
-(`agents/roomlerd/src/win_service/supervisor.rs:1615`), on **every service
+(`agents/roomlerd/src/win_service/supervisor.rs:1651`), on **every service
 start** of every user-context install; and enrollment itself, reusing an
 existing `machine_id` — during the very operation that enrolls the machine.
 The noise also buried the genuine case, which prints the identical line.
@@ -1027,7 +1027,7 @@ serving its zip. One wizard, four roles:
 |---|---|---|
 | **Daemon — system** | perMachine MSI + SystemContext enabled | SCM service `Roomler` (LocalSystem) — controls lock screen, UAC, pre-logon |
 | **Daemon — per user** | perUser MSI | the account's own Scheduled Task, `Roomler-<SID>` ([one per account](#two-accounts-on-one-machine-a-task-each-3801)), at logon (limited), with no window: [what the task runs](#what-the-per-user-scheduled-task-runs-3292) |
-| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2184` idles without a user token). A server reached only over RDP wants **Daemon — system** |
+| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:862` spawns in the console session, `:2204` idles without a user token). A server reached only over RDP wants **Daemon — system** |
 | **Tunnel client** | CLI archive + PATH entry | on demand |
 
 Details worth knowing:
@@ -2198,7 +2198,7 @@ apart (`lifecycle.rs:85`, pinned by the test
 
 | Bound | Value | What it covers |
 |---|---|---|
-| `HOST_STOP_BOUND` | 21 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:728`: a 0.5 s poll tick, the 3.5 s that a pass asks for files another program has open, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:708`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:35`) |
+| `HOST_STOP_BOUND` | 21 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:764`: a 0.5 s poll tick, the 3.5 s that a pass asks for files another program has open, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:744`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:35`) |
 | `STOP_WAIT_BOUND` | 42 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:281`), and only then deletes |
 | `GONE_WAIT_BOUND` | 10 s | after the delete, for the SCM to answer 1060. A handle held elsewhere (services.msc on the service's properties) outlasts it, and the retire says so |
 | `MARKED_WAIT_BOUND` | 52 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |
@@ -2441,7 +2441,7 @@ Both the 3010 and the question stay only where a file waits for the restart
 
 **The worker, netd and the tray.** Our own stop ends all of the service: the host asks its worker to
 leave, waits up to 8 s and then ends it, ends netd, and exits, and the step waits for that exit
-before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1674`,
+before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1961`,
 `lifecycle.rs:281`). Measured with SystemContext on, a worker as SYSTEM in the console session,
 netd and the companion's tray, all running: two upgrades, a reinstall and an uninstall ended 0, the
 worker left by itself in about 0.4 s, the whole stop took under a second, and the tray lived. Ten
@@ -2973,8 +2973,8 @@ actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps
 
 | Action | Runs | Does |
 |---|---|---|
-| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:855`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:865`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:912`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
+| `SpareInstalledFiles` (`msi.rs:923`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -3252,8 +3252,8 @@ device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:893`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
-| `SpareInstalledFilesOnRollback` (`msi.rs:881`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:951`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
+| `SpareInstalledFilesOnRollback` (`msi.rs:939`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
 sequenceDiagram
@@ -3366,7 +3366,7 @@ delete and the old file's rename behind it, so the boot has a file to put there 
 [run 51338235213](https://github.com/roomler/roomler-ai/actions/runs/51338235213)).
 
 **After a run over the installed product (#5133).** `DropFinishedReplacements` is a commit action
-(4011, `agents/roomler-msi-ca/src/msi.rs:904`) for `REINSTALL`, a repair and the same MSI again,
+(4011, `agents/roomler-msi-ca/src/msi.rs:962`) for `REINSTALL`, a repair and the same MSI again,
 where `DropOlderReplacements` does not run. It does not ask how the run went but what the file at the
 path is (`pending_ops.rs:462`, `finished`): only where that is the waiting copy, byte for byte, or the
 copy is gone, does the pair go, and the boot deletes the copy. After the same MSI again, which
@@ -3687,7 +3687,7 @@ error chain in the file (`crates/agent-core/src/logging.rs:2250`); run with a co
 step shows what it always showed (`crates/agent-core/src/logging.rs:2316`). A daemon's `init`,
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2359`). The Windows lane runs the module
-beside `stderr_capture` (`.github/workflows/ci.yml:2115`). In `roomlerd`,
+beside `stderr_capture` (`.github/workflows/ci.yml:2143`). In `roomlerd`,
 `the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8971`) and
 `a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:9102`)
 pin the role per command and the end line of a failure.
@@ -3850,7 +3850,7 @@ folder they name from the system, never from the environment they were started w
 | The folder variables of a process on the service account | Set first thing in `main`, before the process has a second thread: the machine's (`ProgramData`, `ProgramFiles` and the rest) from the kernel and the machine's registry, and `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` of the service account's own profile. A process on any other account keeps the environment the system gave it. | `crates/agent-core/src/appdirs.rs:535`, `agents/roomlerd/src/app.rs:1697` |
 | The machine's data and program folders | `machine_program_data`, `machine_program_files`: the machine's registry, on the kernel's system drive. The machine tree, the SystemContext attempt record, the per-Machine install folder, the peer-presence marker and the cleanup step's service-log sweep are rooted there. | `crates/agent-core/src/appdirs.rs:517`, `crates/agent-core/src/appdirs.rs:528` |
 | The service account's profile | `system_profile`: the machine's profile list entry for `S-1-5-18` (`profile_of_account`), else `config\systemprofile` in the system directory. | `crates/agent-core/src/appdirs.rs:579`, `crates/agent-core/src/appdirs.rs:538` |
-| The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1191`, `agents/roomlerd/src/win_service/supervisor.rs:1017` |
+| The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1191`, `agents/roomlerd/src/win_service/supervisor.rs:1053` |
 | The one-time folder move | Only for the account that owns the folders (`may_migrate`): never in an installer step, and only over folders in the profile the system names for the account the process runs as (its profile list entry, found by its SID; on Unix its home in the account database, `own_home`), by no link below it (`kept_in_place`). On Linux the move of root's config into `/etc/roomler` keeps the same rule. A folder left in place says why in the daemon's log, and the read-both resolution keeps working. The Windows machine folder is never moved (FR-145 P3b): a device installed before rc.194 may keep the older machine folder (its path is under **How the folder move runs** in [this section](#where-a-step-on-the-service-account-finds-its-folders-3702)), and the agent uses whichever one is present, the newer `%ProgramData%\roomler\roomler` when it is there (`resolve_machine_global`). | `crates/agent-core/src/appdirs.rs:1150`, `crates/agent-core/src/appdirs.rs:1159`, `crates/agent-core/src/appdirs.rs:1052`, `crates/agent-core/src/appdirs.rs:1345`, `crates/agent-core/src/appdirs.rs:963`, `crates/agent-core/src/appdirs.rs:833` |
 | The one-time sweep of the vacated install folder | Reached by handle from the folder it lives below (FR-145): the machine's `Program Files` for a per-Machine install; for a per-User one, the profile the system records for the step's own account, found by its SID, then `AppData\Local\Programs`. Each folder on the way is opened below the one above it, never through a link. The product files are deleted below the held folder, and the folder itself, when empty, through the held folder above it. A folder that is a link, or sits below one, is left as it is, with a line that names it. | `agents/roomlerd/src/install_cleanup.rs:310`, `agents/roomlerd/src/install_cleanup.rs:351` |
 | The service logs of the cleanup step (`cleanup-legacy-install --target-flavour perUser`, run by hand) | Both segments' `service-logs` (the `roomler` app segment's and the retired one's, below `ProgramData\roomler`), FR-145: `ProgramData` held by handle, `roomler\<segment>` walked below it, never through a link, and `service-logs` removed bottom-up by handle through that walk (`HeldPath::remove_tree`). A link on the way or in the tree is never followed and never deleted: that tree stays, with a line that names the link, and the other segment's is still handled. | `agents/roomlerd/src/install_cleanup.rs:1136`, `agents/roomlerd/src/install_cleanup.rs:1167` |
@@ -3941,7 +3941,7 @@ names: a daemon on the service account takes its folders from the system whateve
 entry says. A process on any other account keeps what its entry gives it.
 
 **The gate.** A source test, `folder_gate::only_appdirs_reads_a_folder_variable`
-(`crates/agent-core/src/folder_gate.rs:1308`), holds the daemon's code to this: a read of a
+(`crates/agent-core/src/folder_gate.rs:1302`), holds the daemon's code to this: a read of a
 folder variable outside `appdirs.rs` carries a row that says why it is there. Whatever the
 test's name says, `appdirs.rs` is not the only reader: Windows has a few reads outside it, and
 Linux and macOS have many, of `HOME`, the XDG folder variables and the lookups that read them.
@@ -3950,20 +3950,20 @@ It scans every package of this repository that `roomlerd` links, so a crate is s
 it is linked. It takes them from the link graph with no network:
 `cargo metadata --no-deps --offline` reads the workspace members' manifests, and `Cargo.lock`
 gives the edges through the packages that are not members (`Graph::read`,
-`crates/agent-core/src/folder_gate.rs:1841`). In each package it reads the files its library
+`crates/agent-core/src/folder_gate.rs:1835`). In each package it reads the files its library
 compiles, and the daemon's binary too, through every `mod` the build keeps
-(`crates/agent-core/src/folder_gate.rs:1168`), once as a Windows, once as a Linux and once as a
-macOS non-test build (`crates/agent-core/src/folder_gate.rs:369`). A `mod` whose file is moved
+(`crates/agent-core/src/folder_gate.rs:1162`), once as a Windows, once as a Linux and once as a
+macOS non-test build (`crates/agent-core/src/folder_gate.rs:363`). A `mod` whose file is moved
 by `#[path]`, or by a `cfg_attr` that applies one, fails the gate, which does not follow it
-(`moves_file`, `crates/agent-core/src/folder_gate.rs:1125`, refused at
-`crates/agent-core/src/folder_gate.rs:1147-1151`). The vendored forks are linked and not
-scanned, and each is listed with the reason (`crates/agent-core/src/folder_gate.rs:1804`);
-`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1977`) fails on a
+(`moves_file`, `crates/agent-core/src/folder_gate.rs:1119`, refused at
+`crates/agent-core/src/folder_gate.rs:1141-1145`). The vendored forks are linked and not
+scanned, and each is listed with the reason (`crates/agent-core/src/folder_gate.rs:1798`);
+`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1971`) fails on a
 linked package of this repository that is neither scanned nor listed.
 
 A function, `const`, `static` or macro outside `appdirs.rs` counts as a read when it reads the
 environment and names a folder variable of the build it is read as
-(`crates/agent-core/src/folder_gate.rs:373`):
+(`crates/agent-core/src/folder_gate.rs:367`):
 
 - on Windows, `ProgramData`, `ALLUSERSPROFILE`, `ProgramFiles`, `ProgramW6432`,
   `ProgramFiles(x86)`, `APPDATA`, `LOCALAPPDATA`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`,
@@ -3983,24 +3983,24 @@ Each of these shapes counts:
 - a read through a system call such as `GetEnvironmentVariableW`, `ExpandEnvironmentStringsW`
   or `getenv` (`crates/agent-core/src/folder_gate.rs:116`);
 - a call of a helper of the scanned code that reads by a name its caller gives it
-  (`crates/agent-core/src/folder_gate.rs:584`);
+  (`crates/agent-core/src/folder_gate.rs:578`);
 - the name in a literal, alone or inside a longer string such as `%APPDATA%\roomler` or
   `$HOME/.config` (`TEMP` and `TMP` inside a longer string only as `%TEMP%` or `$env:TEMP`,
-  `crates/agent-core/src/folder_gate.rs:634`);
-- the name in a macro's arguments (`crates/agent-core/src/folder_gate.rs:692`);
-- the name held by a `const` or `static` (`crates/agent-core/src/folder_gate.rs:586`).
+  `crates/agent-core/src/folder_gate.rs:628`);
+- the name in a macro's arguments (`crates/agent-core/src/folder_gate.rs:686`);
+- the name held by a `const` or `static` (`crates/agent-core/src/folder_gate.rs:580`).
 
 Two lookups count as a read on their own. A call of `std::env::home_dir`, by its path, imported
-or renamed (`crates/agent-core/src/folder_gate.rs:562`), counts on every build: it takes `HOME`
+or renamed (`crates/agent-core/src/folder_gate.rs:556`), counts on every build: it takes `HOME`
 on Linux and macOS and `USERPROFILE` on Windows (`crates/agent-core/src/folder_gate.rs:106-108`).
 A `directories` lookup (`ProjectDirs`, `BaseDirs`, `UserDirs`), which takes its folders from
 `HOME` and the XDG variables, counts on Linux and macOS
 (`crates/agent-core/src/folder_gate.rs:131`); on Windows `directories` asks the system for the
-folders, so there it is no read (`crates/agent-core/src/folder_gate.rs:1051-1058`).
-`the_gate_sees_what_it_is_for` (`crates/agent-core/src/folder_gate.rs:1444`) holds a case for
+folders, so there it is no read (`crates/agent-core/src/folder_gate.rs:1045-1052`).
+`the_gate_sees_what_it_is_for` (`crates/agent-core/src/folder_gate.rs:1438`) holds a case for
 each shape, `std::env::home_dir` on Windows among them
-(`crates/agent-core/src/folder_gate.rs:1757-1765`), and cases for names that are no read, such
-as `XDG_CURRENT_DESKTOP` and `HOME` on Windows (`crates/agent-core/src/folder_gate.rs:1604-1610`).
+(`crates/agent-core/src/folder_gate.rs:1751-1759`), and cases for names that are no read, such
+as `XDG_CURRENT_DESKTOP` and `HOME` on Windows (`crates/agent-core/src/folder_gate.rs:1598-1604`).
 
 Every read outside `appdirs.rs` has a row for each build that flags it
 (`crates/agent-core/src/folder_gate.rs:159`), of one of two kinds
@@ -4010,21 +4010,21 @@ platform, the account that runs that entry point and the folder the read returns
 names the issue that removes it. A row also names the reads it covers: the set of folder
 variables and lookups its function reads on that build
 (`crates/agent-core/src/folder_gate.rs:147-156`), the functions of one name in one file counted
-together (`crates/agent-core/src/folder_gate.rs:1222-1227`). The gate compares the two sets
-(`crates/agent-core/src/folder_gate.rs:1238-1253`): a read of a variable or lookup the row does
+together (`crates/agent-core/src/folder_gate.rs:1216-1221`). The gate compares the two sets
+(`crates/agent-core/src/folder_gate.rs:1232-1247`): a read of a variable or lookup the row does
 not name fails, added beside the row's or in place of one of them, and so does a name of the
 row that the function no longer reads; a second read of a variable the function already reads
 changes nothing. A row whose function reads none of them any more fails as stale, of either
-kind (`crates/agent-core/src/folder_gate.rs:1272`). A function has one row for a build: a second
-row for it, of either kind, fails (`crates/agent-core/src/folder_gate.rs:1255-1262`). Every run
+kind (`crates/agent-core/src/folder_gate.rs:1266`). A function has one row for a build: a second
+row for it, of either kind, fails (`crates/agent-core/src/folder_gate.rs:1249-1256`). Every run
 prints how many tracked rows there are and the issues they name
-(`crates/agent-core/src/folder_gate.rs:1329`), so the number is in the log of every run.
+(`crates/agent-core/src/folder_gate.rs:1323`), so the number is in the log of every run.
 
 The gate does not see a helper called with method syntax, a helper of a helper (a function that
 passes the name its caller gives it on to a helper), a helper outside the scanned code, or a
 name put together at run time (`crates/agent-core/src/folder_gate.rs:52-56`). It does not count
 `std::env::temp_dir()` either, though that takes the temp folder from the environment
-(`crates/agent-core/src/folder_gate.rs:1611-1612`).
+(`crates/agent-core/src/folder_gate.rs:1605-1606`).
 
 ## Linux
 
@@ -4173,7 +4173,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3378-3389`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3406-3417`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -5313,8 +5313,11 @@ console user are skipped and every root row runs as on any install
 - **`sudo roomlerd one-row` writes nothing in a home as root (FR-147).** A home whose
   `~/Library/LaunchAgents` or roomler folder a root step made, or whose config its person
   cannot read, is refused before anything changes, with an administrator's command only
-  where the rule below fits, else words that name this section. Whether such a folder
-  ever comes back without an administrator's command is FR-147's D8, still open.
+  where the rule below fits, else words that name this section. Such a folder does not
+  come back by itself: that is FR-147's D8, ruled on 2026-12-23.
+- **A per-user command under `sudo` writes nothing in a home either (#3834)**: it
+  refuses. [Our commands under `sudo` on a Mac](#our-commands-under-sudo-on-a-mac-3834)
+  lists them.
 - **No root command writes in the person's folder (#3802).** macOS `sudo` keeps
   the caller's `HOME`, so on macOS the agent's folders hang off the home that the
   account database names for the account a process runs as, never `HOME`
@@ -5540,6 +5543,59 @@ mode 644. A later install over an agent item the person made immutable logs the
 not "installed and started", and the agent is still loaded. A last step fails if
 the script is missing or any command in it names a path in `/tmp`. No step of
 the job prints or checks a `sudo` line.
+
+### Our commands under `sudo` on a Mac (#3834)
+
+macOS's `sudo` leaves `HOME` on the person's home. So a per-user command of ours typed
+with `sudo` found its folders there and made them as root, and the person's own
+`roomlerd` or `roomler` could then not write in them. Since #3834 such a command
+refuses: it changes nothing, sends nothing, names the folder and its owner, says what to
+run instead, and exits 1.
+
+```mermaid
+flowchart TD
+  C["a per-user command of ours, on a Mac"] --> R{"is this process root?"}
+  R -- no --> G["it goes on"]
+  R -- yes --> H{"is the folder it would write to in the home of<br/>another account, by the account database?"}
+  H -- "no: root's own home, /etc, /var" --> G
+  H -- yes --> X["it refuses, exit 1"]
+```
+
+The rule is one function, `refuse` (`crates/agent-core/src/others_home.rs:45`). It does
+not ask whether `sudo` was used: `sudo -H`, a root shell with root's own home,
+`sudo -u <person>` and a root job of launchd's do not meet it.
+
+| Command, as root with `HOME` on a person's home | What it does | What to run instead |
+|---|---|---|
+| `roomlerd run`, and `roomlerd` with nothing behind it | refuses: its lock, and a received file, would be in that home | the same without `sudo`. The root service is started by the system |
+| `roomlerd service install` | refuses: the login item would be in that home | the same without `sudo`, or `service install --as-service` for the root service |
+| `roomlerd record`, also with `--out` on a folder in a home | refuses: the recording would be there | the same without `sudo` |
+| `roomler enroll`, also with `--config` on a file in a home, and `roomlerd cli enroll` | refuses before the enrollment token is sent | the same without `sudo` |
+| `roomler forward` and `roomler socks5` | go on, and write nothing: a token that is due is not renewed, and one line says how long it still works. When it has run out they end with an error | the same without `sudo`, once: that renews it |
+
+These go on as before, as root:
+
+- `roomlerd one-row` and `one-row --revert`;
+- `roomlerd service install`, `uninstall`, `start`, `stop` and `status` with
+  `--as-service`, and all of them but `install` without it;
+- `roomlerd enroll` and `adopt-enrollment`, which write root's own config or the one
+  `--config` names;
+- `roomlerd self-update` and `update-helper`, the package's scripts, `install.sh` and
+  its uninstall;
+- every `roomler` command that asks the running service (`status`, `peers`, `config`
+  and the others), and `roomler self-update`.
+
+**A Mac where an earlier run with `sudo` made the tunnel client's folder.** Nothing is
+repaired by itself. `roomler enroll`, without `sudo`, looks at the folder before it sends
+the token (`can_be_enrolled_at`, `agents/roomler-cli/src/config.rs:726`):
+
+| What is root's | What the person reads | Who can help |
+|---|---|---|
+| the config file only | from `forward` and `socks5`: enroll again, without `sudo` | the person: the enrollment replaces the file |
+| the folder | the folder, its owner, and that the token is not used | an administrator, who makes the folder the person's with everything in it. Without what is in it the Mac comes back as a second tunnel client |
+
+Linux needs none of this: a root command uses root's own folders there, whatever `HOME`
+says (#3866).
 
 ### Two configurations — which one the app and the CLI edit (#2871)
 
@@ -6800,7 +6856,7 @@ container: a case for each reading, one where launchctl writes its answer in
 pieces, a daemon that hangs on shutdown, and each row of the daemon's table above. CI's
 "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3376-3377`), and "macOS overlay
+macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3404-3405`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
 `:1605-1611`).
 
@@ -7105,7 +7161,7 @@ follows the same rule: its note is in
 | `roomlerd`, every verb | stdout | `crates/agent-core/src/logging.rs:224`, given to the console layer in both branches of `init` (`console_layer`, `:1361`) | `roomler_node_core::logging::colour` (`crates/agent-core/src/logging.rs:1340`) |
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
-| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1146` | a copy (`agents/roomler-cli/src/cli.rs:1687`) |
+| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1146` | a copy (`agents/roomler-cli/src/cli.rs:1688`) |
 | the DERP relay | stdout | `crates/derp-relay/src/main.rs:932` | a copy (`crates/derp-relay/src/main.rs:1657`) |
 | the server | stdout | `crates/api/src/main.rs:27` | `crates/api/src/logging.rs:58` |
 
@@ -7174,6 +7230,6 @@ start-up uses, into a buffer, under a scoped subscriber, and finds no ESC with c
 and the codes with colour on: the daemon's compact layer on stdout and through the
 log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2777`,
 `:2782`, `:2788`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
-CLI (`agents/roomler-cli/src/cli.rs:2546`) and the relay
+CLI (`agents/roomler-cli/src/cli.rs:2547`) and the relay
 (`crates/derp-relay/src/main.rs:2739`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

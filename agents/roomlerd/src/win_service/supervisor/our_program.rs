@@ -127,7 +127,8 @@ mod tests {
         assert_eq!(waited.words(), None);
     }
 
-    /// Both arms that start the worker, and netd's, open the files first.
+    /// Both arms that start the worker, and netd's, open the files first. The worker's look
+    /// for a stop after that (#5196, `Orders::start`).
     #[test]
     fn every_start_of_our_program_opens_its_files_first() {
         let source = include_str!("../supervisor.rs");
@@ -147,6 +148,8 @@ mod tests {
                 let arm = &arm[arm.rfind(from).unwrap_or(0)..];
                 let arm: String = arm.split_whitespace().collect();
                 assert!(arm.contains("ours.keep(until)"), "{start:?}");
+                let looks = arm.contains("orders.start(ours.keep(until),||");
+                assert!(from == "fn tick(" || looks, "{start:?} looks for a stop");
             }
         }
     }

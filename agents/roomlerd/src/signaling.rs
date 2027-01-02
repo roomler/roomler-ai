@@ -15370,13 +15370,13 @@ mod notification_off_the_loop_tests {
 
     /// The control: FR-93 P6f's place in FR-27's order stays. A companion
     /// that is up with its marker to read asks for no notification; without
-    /// either, one is started, and it finds what logind says, as before.
+    /// either, one is started, and it finds what logind says. Since #5431 its
+    /// verdict, which the log gets, says so in logind's own words.
     #[test]
     fn a_notification_is_asked_for_only_where_the_companion_cannot_show_the_question() {
+        const NOBODY: &str = "no active graphical session — nobody is at this machine's screen";
         let rt = runtime();
-        let stood = StandIn::new(|_, _| {
-            Err("no active graphical session — nobody is at this machine's screen".into())
-        });
+        let stood = StandIn::new(|_, _| Err(NOBODY.into()));
         let at_screen = indicator();
         let outcome = |companion_up: bool, marker: bool| {
             let ind = at_screen.ind.clone();
@@ -15390,12 +15390,12 @@ mod notification_off_the_loop_tests {
         assert_eq!(outcome(true, true), None, "the companion shows it");
         assert_eq!(
             outcome(false, true),
-            Some(Err("no graphical session".to_string())),
+            Some(Err(NOBODY.to_string())),
             "no companion up: a notification, and nobody is at the screen"
         );
         assert_eq!(
             outcome(true, false),
-            Some(Err("no graphical session".to_string())),
+            Some(Err(NOBODY.to_string())),
             "no marker for the companion to read: a notification"
         );
     }

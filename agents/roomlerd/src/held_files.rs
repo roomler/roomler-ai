@@ -1171,6 +1171,20 @@ mod tests {
         assert_eq!(packed, ours);
     }
 
+    /// [`hold`] of a file that this test does not hold: Windows or a virus scanner can have
+    /// any file open for a moment, this test's own program too, so it gets a few seconds.
+    #[cfg(target_os = "windows")]
+    fn settled(path: &Path) -> Hold {
+        let began = std::time::Instant::now();
+        loop {
+            let now = hold(path);
+            if now != Hold::Held || began.elapsed() >= Duration::from_secs(10) {
+                return now;
+            }
+            std::thread::sleep(LET_GO_POLL);
+        }
+    }
+
     /// The probe is the right Windows Installer needs: a handle that shares
     /// deletes does not hold a file, one that does not does, and a program that
     /// runs from the file, as this test does, does not.
@@ -1181,7 +1195,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a folder");
         let file = dir.path().join("roomlerd.exe");
         std::fs::write(&file, b"x").expect("written");
-        assert!(!is_held(&file));
+        assert_eq!(settled(&file), Hold::Free);
         assert!(!is_held(&dir.path().join("not-there.exe")));
         for (share, held) in [(0x1, true), (0x1 | 0x2, true), (0x1 | 0x2 | 0x4, false)] {
             let reader = std::fs::OpenOptions::new()
@@ -1189,12 +1203,17 @@ mod tests {
                 .share_mode(share)
                 .open(&file)
                 .expect("opened");
-            assert_eq!(is_held(&file), held, "share {share:#x}");
+            if held {
+                assert!(is_held(&file), "share {share:#x}");
+            } else {
+                assert_eq!(settled(&file), Hold::Free, "share {share:#x}");
+            }
             drop(reader);
-            assert!(!is_held(&file), "let go, share {share:#x}");
+            assert_eq!(settled(&file), Hold::Free, "let go, share {share:#x}");
         }
-        assert!(!is_held(&std::env::current_exe().expect("this program")));
-        assert_eq!(wait_for_ours(dir.path()).held, Vec::<&str>::new());
+        let this = std::env::current_exe().expect("this program");
+        assert_ne!(settled(&this), Hold::Held);
+        assert_eq!(wait_for_ours(dir.path()).left, Vec::<&str>::new());
         // A name Windows gives with its long prefix, and a folder.
         let long = std::fs::canonicalize(&file).expect("its full name");
         assert!(long.to_string_lossy().starts_with(r"\\?\"), "{long:?}");
@@ -1205,7 +1224,7 @@ mod tests {
             .expect("opened");
         assert_eq!(hold(&long), Hold::Held);
         drop(reader);
-        assert_eq!(hold(&long), Hold::Free);
+        assert_eq!(settled(&long), Hold::Free);
         assert_eq!(hold(dir.path()), Hold::Unknown, "no file");
         // One of Windows' own, which this account may read and not delete.
         let windows = std::env::var_os("SystemRoot").expect("a Windows folder");

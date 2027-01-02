@@ -212,7 +212,8 @@ pub fn sandboxed(e: &anyhow::Error) -> Option<&'static str> {
     )
 }
 
-fn default_choice() -> FolderChoice {
+/// The home the default folder is in, and the Videos folder of that home.
+fn default_folders() -> (Option<PathBuf>, Option<PathBuf>) {
     // #3866: on Linux the home and the Videos folder are this account's own
     // (`appdirs::own_folders`): root's own beneath `/root` for a root
     // command, whatever `HOME` it was given, and for a person what
@@ -230,6 +231,11 @@ fn default_choice() -> FolderChoice {
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
     #[cfg(not(target_os = "linux"))]
     let videos = directories::UserDirs::new().and_then(|u| u.video_dir().map(Path::to_path_buf));
+    (home, videos)
+}
+
+fn default_choice() -> FolderChoice {
+    let (home, videos) = default_folders();
     let preferred = videos.map(|v| v.join("Roomler"));
     let alt = home.as_ref().map(|h| h.join("Roomler Recordings"));
 
@@ -311,6 +317,26 @@ fn starts_with_ci(path: &Path, prefix: &Path) -> bool {
     let q = prefix.to_string_lossy().to_lowercase();
     let q = q.trim_end_matches(['\\', '/']);
     p == q || p.starts_with(&format!("{q}\\")) || p.starts_with(&format!("{q}/"))
+}
+
+/// #3834 — on a Mac, a root recorder does not write in another account's home:
+/// not to `out` when it lies in one, and not to the default folder, which is in
+/// the home `HOME` names. Asked before [`resolve`], which makes the folder.
+#[cfg(target_os = "macos")]
+pub fn refuse_as_root(
+    out: Option<&Path>,
+) -> std::result::Result<(), roomler_node_core::others_home::InAnothersHome> {
+    use roomler_node_core::others_home::refuse;
+    const INSTEAD: &str = "Run it without sudo: a recording belongs to the person at the screen.";
+    if let Some(out) = out {
+        refuse(out, INSTEAD)?;
+        if ensure_writable(out).is_ok() {
+            return Ok(());
+        }
+    }
+    default_folders()
+        .0
+        .map_or(Ok(()), |home| refuse(&home, INSTEAD))
 }
 
 /// Create `dir` if needed and prove it accepts a write: create a unique probe
