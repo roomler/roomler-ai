@@ -136,7 +136,7 @@ async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibilit
         return Ok(Visibility::self_only("no_node", stored_mode));
     };
 
-    let view = NetworkView::read(network, agent.tenant_id, network_id).await?;
+    let view = NetworkView::read(network, agent.tenant_id, network_id, false).await?;
     // Only the id and the presence verdict leave the shaped peers.
     let visible: HashMap<bson::oid::ObjectId, bool> = shape_full_netmap(&view, &self_node)
         .iter()

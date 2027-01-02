@@ -523,6 +523,9 @@ impl OverlayNodeDao {
                 doc! { "$set": {
                     "endpoints": endpoints,
                     "relay_for": bson::to_bson(relay_for)?,
+                    // It is here: it says so itself, whatever a leave that was
+                    // slower than its next join has written.
+                    "status": bson::to_bson(&AgentStatus::Online)?,
                     "last_seen_at": DateTime::now(),
                     "updated_at": DateTime::now(),
                 } },
@@ -644,6 +647,8 @@ impl OverlayNodeDao {
                     // "pre-honesty agent"), never omitted: a hand-built doc
                     // silently drops absent fields.
                     "udp_dialer_ok": udp_dialer_ok,
+                    // As in [`Self::update_endpoints`].
+                    "status": bson::to_bson(&AgentStatus::Online)?,
                     "last_seen_at": DateTime::now(),
                     "updated_at": DateTime::now(),
                 } },
@@ -665,6 +670,8 @@ impl OverlayNodeDao {
                 doc! { "$set": {
                     "caps": bson::to_bson(&caps).unwrap_or(bson::Bson::Null),
                     "caps_measured_at": DateTime::now(),
+                    // As in [`Self::update_endpoints`].
+                    "status": bson::to_bson(&AgentStatus::Online)?,
                     "updated_at": DateTime::now(),
                 } },
             )

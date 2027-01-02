@@ -150,13 +150,12 @@ plan doc is retired):
 (admin evict), `DELETE …/tunnel-client/{id}`, an archived org, a tunnel client whose owner left the
 org) goes through one writer, and the order is load-bearing:
 
-1. read the peer list while the node is still live;
-2. **compare-and-swap** the node's `deleted_at` (winning that CAS is the release
+1. **compare-and-swap** the node's `deleted_at` (winning that CAS is the release
    *token* — only the winner proceeds, so two concurrent removals can't pool one
    host twice);
-3. return the host number to `free_hosts`;
-4. fan `rc:overlay.netmap_delta { removes: [node_id] }` to those peers, and to
-   the released node itself.
+2. return the host number to `free_hosts`;
+3. hand the node in as gone, which tells the network's nodes and the released one
+   (`rc:overlay.netmap_delta { removes: [node_id] }`, [below](#how-a-change-reaches-the-other-nodes)).
 
 Pooling *before* the tombstone would hand the address to a second joiner while
 the old row still held it, and the unique index would lock that joiner out of
@@ -175,8 +174,8 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3757`,
-  called at `:656`). A removed or missing owner row, one that cannot be read,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3232`,
+  called at `:658`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
 - **A device's removal releases the machine's node again after its row.**
@@ -186,7 +185,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:2023`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:1886`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -283,6 +282,20 @@ Linux").
 A bind for one organisation is told to every runtime that has its netmap. One
 that is still waiting for it compares its sockets with the plane's when it gets
 there (`CarrierPlane::holds`), and moves to the new ones.
+
+### How a change reaches the other nodes
+
+Every message about other devices (`rc:overlay.netmap` and `rc:overlay.netmap_delta`) is made
+in one place, `crates/modules/network/src/teller.rs`, by one worker for each network (#5564). A
+handler writes its change to the database and then hands in which node it was; the worker reads
+the network and sends each node that has its socket on this pod one message from that reading.
+What comes in within 100 ms goes out together.
+
+A pass writes one line, `overlay: delta fanned out` with `pass="network"`: what was new, how many
+nodes got a message (`sent`, of them `lists` full lists), how many have no socket here
+(`not_here`), and how long the oldest change waited (`waited_ms`). A pass that could not tell is
+made again. The alerts `overlay_not_told`, `overlay_told_again` and `overlay_told_late` belong to
+it: [deployment.md](deployment.md#reading-the-servers-alerts).
 
 ---
 
@@ -1283,14 +1296,12 @@ flowchart TD
     again, as every ordinary one is.
   - **A relay request that crosses it** has its grant if it came first, with the verdict
     behind it, and the rest of the pin if it came second.
-- **The last word on a pair is the verdict that stands** (#5321, `push_stamped`,
-  `overlay.rs`). A node's netmap at its join, and the rows that it gets back after a change
-  of its own, take database reads to put together. A pin that comes back or ends meanwhile
-  tells the node before they go out. So the verdicts of such a list are read as it is sent,
-  with no read behind them. A verdict also takes in what the two rows say (addresses,
-  capability), and that is as old as the rest of the list: a peer whose own row changes
-  meanwhile can be in it as it was before, until the next change of either row, 20 minutes
-  at most.
+- **The last word on a pair is the verdict that stands** (#5321, `Change::row`,
+  `crates/modules/network/src/teller/pass.rs`). A node's netmap at its join, and the rows that
+  it gets back after a change of its own, come from a reading of the network, and a pin can
+  come back or end after that. So the verdicts of a message are read as it is sent, with no
+  read behind them. A verdict also takes in what the two rows say (addresses, capability),
+  and that is as old as the reading: what changes after it goes out with the next one.
 - **What that leaves.** A pin is the memory of one pod since its start: one that has
   restarted can neither end a pin nor bring it back, and a `/derp` that registers on the
   other pod brings back none. Nor does the end of an org relay session: only the next
@@ -1419,8 +1430,8 @@ all.
 The netmap is also the boundary of what a **node** may be told about its
 tenant. The companion app's Devices page asks the server, with the device's
 agent token, for `GET /api/agent/self/{devices,mesh}` (FR-84 D5), and the answer
-is exactly **this node ∪ the peers its netmap carries** — computed by the same
-join-time ACL shaping (`shape_full_netmap`), so under `enforce` a withheld peer is
+is exactly **this node ∪ the peers its netmap carries** — each row made by the same
+ACL shaping (`NetworkView::row`), so under `enforce` a withheld peer is
 absent from the list and the mesh graph as well as from the netmap. It adds
 display names, OS and version; machine ids, owner ids and keys never leave the
 server. Detail and the negative-control test:
@@ -1432,18 +1443,19 @@ An overlay ACL rule can name its sources by role (`RoleId`). A node matches such
 rule through its owner: the roles the owner holds in the node's org, as that org has
 them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
-Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
-decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2851`), so a role the org
-has deleted, or one of another org, never matches.
+One reading of the network has the roles of all its owners (`NetworkReads::roles_held`,
+`crates/services/src/dao/network_reads.rs`), and the netmaps, the deltas and the DERP allow
+table are made from it. An org-relay decision and a relay request read the org's role ids for
+their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2508`). In both, a role
+the org has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
 re-fanned about 750 ms later, one re-fan for a burst of changes, while the org's ACL
 is `warn` or `enforce` (`refan_for_role_change`,
 `crates/modules/network/src/routes/overlay_policy.rs:346`). Under `off` a role shapes
-nothing, so nothing is re-fanned. A node whose owner's roles cannot be read matches
-no role rule, with a WARN (`overlay acl: roles unreadable; role-scoped rules will not
-match this node`), and an org-relay grant that needs them is refused.
+nothing, so nothing is re-fanned. A member row whose roles are not in a form this server
+knows counts as holding none, with a WARN. A query that fails is no answer: the network is
+read again before anybody is told, and an org-relay grant that needs the roles is refused.
 
 ---
 

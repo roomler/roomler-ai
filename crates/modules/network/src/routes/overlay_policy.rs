@@ -360,34 +360,30 @@ pub(crate) async fn refan_for_role_change(state: &NetworkState, tenant_id: Objec
     refan_tenant(state, tenant_id).await;
 }
 
-/// Re-fan every node in the tenant so a policy edit takes effect immediately,
-/// and refresh the DERP relay allow table with it.
+/// Tell every device of the tenant what it may see now, so that a policy edit
+/// takes effect immediately, on this pod and on the others, and wait for it here.
 ///
-/// `refan_node` is single-node; a policy change can alter what EVERY node
-/// sees of every other, so the whole network has to be re-evaluated. Nodes are
-/// re-fanned one at a time (each fan-out is itself per-recipient), which is
-/// fine at fleet scale and keeps the write path simple — netmap edits are rare.
-///
-/// The DERP rebuild is NOT optional here: reshaping netmaps alone would leave a
-/// denied pair still able to relay by pubkey, which is the bypass the gate
-/// exists to close. It runs AFTER the fan so the two never disagree in the
-/// permissive direction — a peer loses its netmap entry before it loses relay.
+/// The `/derp` allow table goes with it, from the same reading
+/// ([`crate::teller`]): reshaping netmaps alone would leave a denied pair still
+/// able to relay by pubkey, which is the bypass that gate exists to close.
 async fn refan_tenant(state: &NetworkState, tenant_id: ObjectId) {
     let Ok(network) = state.overlay_networks.get_or_create(tenant_id).await else {
         return;
     };
     let Some(network_id) = network.id else { return };
-    let Ok(nodes) = state
-        .overlay_nodes
-        .list_active_in_network(tenant_id, network_id)
-        .await
-    else {
-        return;
-    };
-    for n in &nodes {
-        crate::overlay::refan_node(state, n).await;
-    }
-    crate::derp_acl::rebuild(state, tenant_id, network_id).await;
+    crate::teller::everything(state, tenant_id, network_id);
+    // The tenant's devices are on one pod as a rule, and the edit may have come
+    // in on another one.
+    roomler_ai_mod_fleet::ctrl::publish_rc_ctrl(
+        state,
+        "overlay_changed",
+        serde_json::json!({
+            "tenant_id": tenant_id.to_hex(),
+            "network_id": network_id.to_hex(),
+        }),
+    )
+    .await;
+    crate::teller::settled(state, tenant_id, network_id).await;
     // FR-19 — a policy edit can un-grant a live relay session; revoke those.
     crate::org_relay::reconcile_acl(state, tenant_id).await;
 }

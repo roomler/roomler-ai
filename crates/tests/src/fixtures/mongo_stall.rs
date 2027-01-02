@@ -15,7 +15,8 @@
 //!   other connection, the driver's monitors among them, keeps passing: the
 //!   server still answers its heartbeats, and the driver still selects it.
 //!   [`MongoStall::hold_where`] names the read's filter too, for a collection that
-//!   others read meanwhile.
+//!   others read meanwhile. [`MongoStall::hold_next_where`] holds the first such
+//!   command alone, for a read that two connections send word for word alike.
 //! - **release**: every held message goes on to the server, late, and the
 //!   connection passes again. What the server answers reaches the client if
 //!   the client is still there.
@@ -81,6 +82,8 @@ struct Shared {
     sent: Mutex<HashMap<String, u64>>,
     /// What is held now.
     holds: Mutex<Vec<Hold>>,
+    /// What is held next, each once.
+    next: Mutex<Vec<Hold>>,
     /// What is lost next, each once.
     losses: Mutex<Vec<(Hold, Loss)>>,
     /// Messages held so far, released or not.
@@ -94,6 +97,14 @@ impl Shared {
         // A std mutex, held for the read only, never across an await.
         let holds = self.holds.lock().expect("holds");
         holds.iter().any(|hold| hold.takes(sent))
+    }
+
+    /// Whether `sent` is one that is held once, taken off the list: the next
+    /// one like it passes.
+    fn holds_once(&self, sent: &Command) -> bool {
+        let mut next = self.next.lock().expect("next");
+        let at = next.iter().position(|hold| hold.takes(sent));
+        at.map(|at| next.remove(at)).is_some()
     }
 
     /// What `sent`'s connection loses, taken off the list.
@@ -191,6 +202,16 @@ impl MongoStall {
         });
     }
 
+    /// [`hold_where`](Self::hold_where), of the next such command alone: it waits for
+    /// the release, and the ones after it pass.
+    pub fn hold_next_where(&self, command: &str, collection: &str, filter: Document) {
+        self.shared.next.lock().expect("next").push(Hold {
+            command: command.to_string(),
+            collection: collection.to_string(),
+            filter,
+        });
+    }
+
     /// End the connection of the next `command` on `collection` before the
     /// server reads it.
     pub fn lose_request(&self, command: &str, collection: &str) {
@@ -231,6 +252,7 @@ impl MongoStall {
     /// Forward every held message, late, and hold nothing more.
     pub fn release(&self) {
         self.shared.holds.lock().expect("holds").clear();
+        self.shared.next.lock().expect("next").clear();
         self.released.send_modify(|n| *n += 1);
     }
 
@@ -341,22 +363,26 @@ async fn up(
         }
         let sent = command_of(&message);
         if let Some(sent) = &sent {
-            let mut counts = shared.sent.lock().expect("sent");
-            *counts.entry(sent.command.clone()).or_default() += 1;
-        }
-        if let Some(sent) = &sent
-            && shared.holds(sent)
-        {
-            shared.held.fetch_add(1, Ordering::SeqCst);
-            shared.waiting.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut counts = shared.sent.lock().expect("sent");
+                *counts.entry(sent.command.clone()).or_default() += 1;
+            }
             // Marked seen first, so a release from here on is not missed.
             released.borrow_and_update();
-            while shared.holds(sent) {
-                if released.changed().await.is_err() {
+            let once = shared.holds_once(sent);
+            if once || shared.holds(sent) {
+                shared.held.fetch_add(1, Ordering::SeqCst);
+                shared.waiting.fetch_add(1, Ordering::SeqCst);
+                if once && released.changed().await.is_err() {
                     return;
                 }
+                while shared.holds(sent) {
+                    if released.changed().await.is_err() {
+                        return;
+                    }
+                }
+                shared.waiting.fetch_sub(1, Ordering::SeqCst);
             }
-            shared.waiting.fetch_sub(1, Ordering::SeqCst);
         }
         match sent.and_then(|sent| shared.loss(&sent)) {
             // The server's side closes with `to`, and the client's after it.
