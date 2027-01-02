@@ -1124,6 +1124,13 @@ a session's capture on Windows opens with that
   said something else. The old picture of a dark display never changes. The first
   3 s prove nothing, and neither does a look that fails; its error stays in the
   gate, so a dark display starts no reopens.
+- **A look may take the only new picture.** Desktop Duplication hands out changes
+  alone. Silent in the dark, it can have one as Windows composes again, before the
+  word "on" has arrived, and a look takes it. So the last look's picture is kept, one
+  frame, in memory of its own. Where no live frame follows the "on" within 3 s, the
+  screen stands still since that look, and its picture goes out whole instead of the
+  pump's own last one from before the dark. A live frame drops it, and so do another
+  capture arm and the next dark.
 - **Every pump tells.** The track pump, both data-channel pumps and the encode
   stage's shell (`peer/encode_stage.rs`, `on_tick`), each with the viewers that
   share its pipeline.
@@ -1148,8 +1155,9 @@ a session's capture on Windows opens with that
 The lines that show it: `capture: the display was off and the computer locked, or
 at its sign-in screen; turned on for a viewer` (`on=true`), `power: a viewer is
 watching a locked computer`, where it does not read as locked `it is not woken,
-and the viewer is told`, and where the picture proved Windows wrong `Windows says
-that the display is off, but the picture changes`.
+and the viewer is told`, where the picture proved Windows wrong `Windows says
+that the display is off, but the picture changes`, and where the last look's picture
+went out `nothing has changed since the last look at the dark display`.
 The rules are tested in `capture::display::tests`, on every OS. No cell reaches the
 Windows calls.
 

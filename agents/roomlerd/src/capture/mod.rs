@@ -375,6 +375,25 @@ impl Frame {
             }
         }
     }
+
+    /// #5632 — the frame with its pixels in memory of its own, for who keeps
+    /// it past the next capture: no surface and no buffer of the capture's
+    /// pools is held with it. `None` when its GPU surface could not be read
+    /// back, where [`Self::cpu`] answers a black picture.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn in_memory(mut self) -> Option<Self> {
+        #[cfg(all(
+            target_os = "windows",
+            any(feature = "mf-encoder", feature = "wgc-capture")
+        ))]
+        if let FrameData::Gpu(gpu) = &self.data
+            && !gpu.read_back()
+        {
+            return None;
+        }
+        self.cpu_mut();
+        Some(self)
+    }
 }
 
 /// FR-118 P1 (C0) — where a frame's pixels live.

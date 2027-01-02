@@ -25,6 +25,11 @@
 //!   on, and that "off" is not believed again, by any capture of the process,
 //!   until Windows has said something else ([`Words`]). The old picture of a
 //!   dark display never changes.
+//! - **A look may take the only new picture** ([`Kept`]). Desktop Duplication
+//!   hands out changes: silent in the dark, it can have one as Windows
+//!   composes again, before the word "on" is here. The last picture of a look
+//!   is kept, and goes out if none follows within [`LIVE_WITHIN`]: then it is
+//!   what the screen shows.
 //! - **Who.** Only an open of [`super::open_async`], which the session pumps
 //!   alone make, after the consent. A recording's own open, a smoke run, an
 //!   exec, an SSH session and a tunnel open nothing here. Only the SYSTEM
@@ -52,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use super::{CaptureArm, CaptureUnavailable, Frame, ScreenCapture, WaitFor, pointer};
+use super::{CaptureArm, CaptureUnavailable, Damage, Frame, ScreenCapture, WaitFor, pointer};
 use crate::session_idle::{SurfaceKey, signatures};
 
 /// A capture that opens this soon after the last one ended is a reopen, or a
@@ -72,8 +77,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 const SETTLED_AFTER: Duration = Duration::from_secs(3);
 
 /// After the display is on again, how long the capture's first live frame is
-/// waited for before the pump may send its last picture again. By then a
-/// capture that has nothing has said that nothing changed.
+/// waited for before the last look's picture goes out ([`Kept`]), or, without
+/// one, the pump may send its own last picture again. By then a capture that
+/// has nothing has said that nothing changed.
 const LIVE_WITHIN: Duration = Duration::from_secs(3);
 
 /// What Windows says of the display of this process's session.
@@ -245,6 +251,17 @@ trait Host: Send {
     fn disprove(&self, off: u32);
 }
 
+/// The last picture that a look at a dark display took. It is never older than
+/// the pump's own last one. Its pixels are in memory of its own, so nothing of
+/// the capture is held through the dark, and its damage reads unknown: what
+/// changed was said against a frame that the pump never got.
+struct Kept {
+    /// The arm that took it. Another arm says nothing of what this one left
+    /// out.
+    rung: &'static str,
+    frame: Frame,
+}
+
 /// A dark display, as its capture is looked at.
 struct Dark {
     since: tokio::time::Instant,
@@ -252,6 +269,7 @@ struct Dark {
     /// The last look that counts: the arm that took it, and the picture's
     /// sample (`session_idle`'s grid of 9216 points, alpha not looked at).
     seen: Option<(&'static str, SurfaceKey, Vec<u64>)>,
+    kept: Option<Kept>,
 }
 
 impl Dark {
@@ -260,6 +278,7 @@ impl Dark {
             since: now,
             look_at: now,
             seen: None,
+            kept: None,
         }
     }
 
@@ -283,6 +302,13 @@ impl Dark {
     }
 }
 
+/// A display that is on again, until the capture's first live frame.
+struct Lit {
+    since: tokio::time::Instant,
+    /// Of the dark before it, and of no other.
+    kept: Option<Kept>,
+}
+
 /// A session's capture that hands out no frame while the display is off, and
 /// says what it waits for ([`ScreenCapture::waits_for`]): the pump then tells
 /// the viewer, and sends its last picture to nobody. The wait ends with the
@@ -294,8 +320,8 @@ pub(crate) struct DisplayGate {
     /// capture.
     host: Box<dyn Host>,
     dark: Option<Dark>,
-    /// The dark ended then, and no live frame has come yet.
-    lit: Option<tokio::time::Instant>,
+    /// The dark ended, and no live frame has come yet.
+    lit: Option<Lit>,
 }
 
 impl DisplayGate {
@@ -326,22 +352,29 @@ impl DisplayGate {
             return Ok(None);
         }
         dark.look_at = now + LOOK_EVERY;
-        let frame = match self.inner.next_frame().await {
-            Ok(Some(frame)) => frame,
+        let mut frame = match self.inner.next_frame().await {
+            Ok(Some(frame)) => match frame.in_memory() {
+                Some(frame) => frame,
+                // A black one stands in its place, which is no picture.
+                None => return Ok(None),
+            },
             Ok(None) => return Ok(None),
             Err(e) => {
                 tracing::debug!(%e, "capture: a look at the dark display failed (#5632)");
                 return Ok(None);
             }
         };
-        if !dark.changes(self.inner.rung(), &frame, now) {
+        frame.damage = Damage::Unknown;
+        let rung = self.inner.rung();
+        if !dark.changes(rung, &frame, now) {
+            dark.kept = Some(Kept { rung, frame });
             return Ok(None);
         }
         self.host.disprove(off);
         self.dark = None;
         tracing::info!(
             backend = self.inner.backend(),
-            rung = self.inner.rung(),
+            rung,
             "capture: Windows says that the display is off, but the picture changes; the frames go on, and this \"off\" is not believed again (#5632)"
         );
         Ok(Some(frame))
@@ -354,16 +387,44 @@ impl ScreenCapture for DisplayGate {
         if let Some(off) = self.host.off() {
             return self.in_the_dark(off).await;
         }
-        if self.dark.take().is_some() {
-            self.lit = Some(tokio::time::Instant::now());
-            tracing::info!("capture: the display is no longer dark (#5632)");
+        if let Some(dark) = self.dark.take() {
+            self.lit = Some(Lit {
+                since: tokio::time::Instant::now(),
+                kept: dark.kept,
+            });
+            tracing::info!(
+                rung = self.inner.rung(),
+                "capture: the display is no longer dark (#5632)"
+            );
         }
-        let got = self.inner.next_frame().await;
-        if let Some(since) = self.lit
-            && (matches!(got, Ok(Some(_))) || since.elapsed() >= LIVE_WITHIN)
-        {
-            self.lit = None;
+        let mut got = self.inner.next_frame().await;
+        let Some(lit) = &mut self.lit else {
+            return got;
+        };
+        let (rung, after) = (self.inner.rung(), lit.since.elapsed());
+        match &mut got {
+            Ok(Some(live)) => {
+                // What it says has changed since may be since a look's frame.
+                live.damage = Damage::Unknown;
+                tracing::info!(
+                    rung,
+                    after_ms = after.as_millis() as u64,
+                    "capture: the first live frame after the dark (#5632)"
+                );
+            }
+            _ if after < LIVE_WITHIN => return got,
+            Ok(None) => {
+                if let Some(kept) = lit.kept.take().filter(|kept| kept.rung == rung) {
+                    tracing::info!(
+                        rung,
+                        "capture: nothing has changed since the last look at the dark display; its picture goes out (#5632)"
+                    );
+                    got = Ok(Some(kept.frame));
+                }
+            }
+            Err(_) => {}
         }
+        self.lit = None;
         got
     }
 
@@ -751,6 +812,9 @@ mod tests {
         /// What its pixels are made of.
         picture: u8,
         frame: bool,
+        /// A frame on the next ask alone, as Desktop Duplication has one when
+        /// something changed.
+        once: bool,
         fails: bool,
         rung: &'static str,
         size: (u32, u32),
@@ -768,15 +832,17 @@ mod tests {
                 anyhow::bail!("the duplication is refused");
             }
             let (width, height) = s.size;
-            Ok(s.frame.then(|| Frame {
+            let once = std::mem::take(&mut s.once);
+            Ok((s.frame || once).then(|| Frame {
                 width,
                 height,
                 stride: width * 4,
                 pixel_format: PixelFormat::Bgra,
                 data: vec![s.picture; (width * height * 4) as usize].into(),
-                monotonic_us: 0,
+                monotonic_us: u64::from(s.asked),
                 monitor: 0,
-                damage: Damage::Unknown,
+                // "Nothing changed", against the frame before it.
+                damage: Damage::Tracked(Vec::new()),
                 source: None,
             }))
         }
@@ -820,6 +886,7 @@ mod tests {
                 asked: 0,
                 picture: 7,
                 frame: true,
+                once: false,
                 fails: false,
                 rung: "gdi",
                 size: (128, 72),
@@ -844,11 +911,46 @@ mod tests {
             while tokio::time::Instant::now() < until {
                 if self.gate.next_frame().await.expect("no error").is_some() {
                     frames += 1;
-                } else if self.words.screen() == Screen::Off {
+                } else if self.words.off().is_some() {
                     assert_eq!(self.gate.waits_for(), Some(WaitFor::DisplayWake));
                 }
             }
             frames
+        }
+
+        /// A dark display under Desktop Duplication: the pump has the picture
+        /// from before, and the capture is silent.
+        async fn silent_dark() -> Self {
+            let mut r = Self::new(ON);
+            r.screen().rung = "dxgi-direct";
+            assert!(r.gate.next_frame().await.expect("no error").is_some());
+            r.screen().frame = false;
+            r.words.say(OFF);
+            assert_eq!(r.frames_in(0.5).await, 0);
+            r
+        }
+
+        /// A look takes the one new picture there is.
+        async fn a_look_takes(&mut self, picture: u8) {
+            {
+                let mut s = self.screen();
+                (s.picture, s.once) = (picture, true);
+            }
+            assert_eq!(self.frames_in(1.2).await, 0);
+            assert!(!self.screen().once, "a look took it");
+        }
+
+        /// The next frame, and how long it took, as a pump meets it: no empty
+        /// before it may let the pump send its own last picture again.
+        async fn next_picture(&mut self) -> (Frame, Duration) {
+            let from = tokio::time::Instant::now();
+            while from.elapsed() < Duration::from_secs(60) {
+                if let Some(frame) = self.gate.next_frame().await.expect("no error") {
+                    return (frame, from.elapsed());
+                }
+                assert_eq!(self.gate.waits_for(), Some(WaitFor::DisplayWake));
+            }
+            panic!("no picture in a minute");
         }
     }
 
@@ -985,6 +1087,124 @@ mod tests {
             let _ = r.gate.next_frame().await;
         }
         assert_eq!(r.gate.waits_for(), None, "a still screen is not a dark one");
+    }
+
+    /// Desktop Duplication is silent in the dark and has one picture as Windows
+    /// composes again. A look takes it before the word "on" is here, and the
+    /// screen then stands still. That picture goes out, whole, and the pump's
+    /// own last one, from before the dark, is not what the viewer is left with.
+    /// So in the dark's first seconds, which prove nothing, as later.
+    ///
+    /// Red: the last look's frame not kept, as before this cell.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_picture_that_only_a_look_took_goes_out() {
+        for dark_for in [0.0, 6.0] {
+            let mut r = Rig::silent_dark().await;
+            assert_eq!(r.frames_in(dark_for).await, 0);
+            r.a_look_takes(8).await;
+            let took = u64::from(r.screen().asked);
+            r.words.say(ON);
+            let (frame, after) = r.next_picture().await;
+            assert_eq!(frame.cpu()[0], 8, "the new one, dark for {dark_for} s");
+            assert!(frame.monotonic_us <= took, "with its own time");
+            assert!(
+                matches!(frame.damage, Damage::Unknown),
+                "no partial change of a picture that the pump never got"
+            );
+            assert!(after >= LIVE_WITHIN && after < LIVE_WITHIN + Duration::from_millis(100));
+            assert_eq!(r.gate.waits_for(), None);
+            assert_eq!(r.frames_in(60.0).await, 0, "once");
+        }
+    }
+
+    /// A live frame is newer than what a look took: that one never goes out.
+    /// And what the live one says has changed since may be since the look's.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_frame_comes_before_what_a_look_took() {
+        for after in [0.0, 1.0] {
+            let mut r = Rig::silent_dark().await;
+            r.a_look_takes(8).await;
+            r.words.say(ON);
+            let _ = r.gate.next_frame().await;
+            assert_eq!(r.frames_in(after).await, 0);
+            {
+                let mut s = r.screen();
+                (s.picture, s.once) = (9, true);
+            }
+            let (frame, _) = r.next_picture().await;
+            assert_eq!(frame.cpu()[0], 9);
+            assert!(matches!(frame.damage, Damage::Unknown));
+            assert_eq!(r.gate.waits_for(), None);
+            assert_eq!(r.frames_in(60.0).await, 0, "the look's never comes");
+            r.screen().once = true;
+            let (frame, _) = r.next_picture().await;
+            assert!(
+                matches!(frame.damage, Damage::Tracked(_)),
+                "the frames after it are the capture's own"
+            );
+        }
+    }
+
+    /// What a look took belongs to its own dark: the next one begins with
+    /// nothing, whether a live frame came between them or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_dark_begins_with_nothing_kept() {
+        for live_between in [false, true] {
+            let mut r = Rig::silent_dark().await;
+            r.a_look_takes(8).await;
+            r.words.say(ON);
+            r.screen().once = live_between;
+            assert_eq!(r.frames_in(1.0).await, u32::from(live_between));
+            r.words.say(OFF);
+            assert_eq!(r.frames_in(6.0).await, 0);
+            r.words.say(ON);
+            assert_eq!(r.frames_in(60.0).await, 0, "live between: {live_between}");
+            assert_eq!(r.gate.waits_for(), None);
+        }
+    }
+
+    /// The newest look's picture is the one, whatever its size. Another arm
+    /// than the one that took it gives none: what that arm has not said is not
+    /// known.
+    #[tokio::test(start_paused = true)]
+    async fn what_goes_out_is_the_newest_look_s_and_of_the_same_arm() {
+        let mut r = Rig::silent_dark().await;
+        r.a_look_takes(8).await;
+        r.screen().size = (256, 72);
+        r.a_look_takes(9).await;
+        // A look that fails takes nothing away.
+        r.screen().fails = true;
+        assert_eq!(r.frames_in(1.2).await, 0);
+        r.screen().fails = false;
+        r.words.say(ON);
+        let (frame, _) = r.next_picture().await;
+        assert_eq!((frame.width, frame.cpu()[0]), (256, 9));
+
+        let mut r = Rig::silent_dark().await;
+        r.a_look_takes(8).await;
+        r.words.say(ON);
+        r.screen().rung = "gdi";
+        assert_eq!(r.frames_in(60.0).await, 0, "another arm");
+        assert_eq!(r.gate.waits_for(), None);
+    }
+
+    /// An "off" that a changing picture proved wrong leaves nothing kept: the
+    /// frame that proved it goes out, whole, and the rest is the capture's.
+    #[tokio::test(start_paused = true)]
+    async fn a_proof_leaves_nothing_kept() {
+        let mut r = Rig::silent_dark().await;
+        assert_eq!(r.frames_in(4.0).await, 0);
+        r.a_look_takes(8).await;
+        {
+            let mut s = r.screen();
+            (s.picture, s.once) = (9, true);
+        }
+        let (frame, _) = r.next_picture().await;
+        assert_eq!(frame.cpu()[0], 9);
+        assert!(matches!(frame.damage, Damage::Unknown));
+        assert_eq!(r.frames_in(60.0).await, 0);
+        r.words.say(ON);
+        assert_eq!(r.frames_in(60.0).await, 0);
     }
 
     /// Nothing heard of the display, or a dimmed one: as before.

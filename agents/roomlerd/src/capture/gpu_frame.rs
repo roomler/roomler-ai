@@ -259,6 +259,8 @@ struct Inner {
     width: u32,
     height: u32,
     cpu: OnceLock<Vec<u8>>,
+    /// The readback failed, and `cpu` is the black frame.
+    lost: AtomicBool,
     pool: Option<Arc<Mutex<Shared>>>,
 }
 
@@ -309,6 +311,7 @@ impl GpuFrame {
             ) {
                 Ok(bytes) => bytes,
                 Err(e) => {
+                    self.0.lost.store(true, Ordering::Release);
                     static WARNED: AtomicBool = AtomicBool::new(false);
                     if !WARNED.swap(true, Ordering::Relaxed) {
                         tracing::warn!(error = %e, "FR-118: a GPU frame's readback failed — delivering a black frame");
@@ -317,6 +320,13 @@ impl GpuFrame {
                 }
             }
         })
+    }
+
+    /// #5632 — whether [`Self::cpu`] is the picture, not the black frame of a
+    /// readback that failed. Reads back, as `cpu` does.
+    pub fn read_back(&self) -> bool {
+        self.cpu();
+        !self.0.lost.load(Ordering::Acquire)
     }
 }
 
@@ -461,6 +471,7 @@ impl TexturePool {
             width,
             height,
             cpu: OnceLock::new(),
+            lost: AtomicBool::new(false),
             pool: Some(Arc::clone(&self.shared)),
         }))
     }
@@ -799,6 +810,21 @@ mod tests {
         );
         drop(other);
         assert_eq!(pool.free_count(), 1);
+    }
+
+    /// #5632 — a readback that failed says so, beside its black frame of the
+    /// right size: one wider than D3D11 makes a texture, so that the staging
+    /// copy is refused.
+    #[test]
+    fn a_readback_that_failed_is_told_from_a_picture() {
+        let pool = TexturePool::new(&warp()).unwrap();
+        let (frame, _) = gpu_frame(&pool, 8, 4);
+        assert!(frame.read_back());
+        let refused = pool.frame(frame.texture().clone(), 20_000, 4);
+        assert!(!refused.read_back());
+        assert!(!refused.clone().read_back(), "the clones share the answer");
+        assert_eq!(refused.cpu().len(), 20_000 * 4 * 4);
+        assert!(refused.cpu().iter().all(|b| *b == 0));
     }
 
     /// The pool turned the device's multithread protection on, and a frame
