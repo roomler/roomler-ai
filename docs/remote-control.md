@@ -11882,7 +11882,7 @@ choice, and none of them takes the graceful path that marks a run clean:
 
 | The end | Exit | Where | In `run_end` |
 |---|---|---|---|
-| The server removed or refused the device (`rc:goodbye` with `AgentDeleted` or `PolicyRejected`) | 7 | [`signaling.rs:1917`](../agents/roomlerd/src/signaling.rs#L1917) | `exit_removed` |
+| The server removed or refused the device (`rc:goodbye` with `AgentDeleted` or `PolicyRejected`), and the daemon serves no other organization ([multi-org.md](multi-org.md#the-primary-organization-refuses-the-device-5646)) | 7 | [`signaling.rs:1973`](../agents/roomlerd/src/signaling.rs#L1973) | `exit_removed` |
 | A third displacement by another process using this `agent_id`, with `ws_replaced_exit = true` | 7 | [`signaling.rs:1992`](../agents/roomlerd/src/signaling.rs#L1992) | `exit_duel_lost` |
 | macOS asked the app to quit and the delegate let AppKit exit: a log-out's quit from `loginwindow`, or a quit with no supervisor | 0 | [`indicator/mac.rs:558`](../agents/roomlerd/src/indicator/mac.rs#L558) | `mark_quit_by_macos` |
 

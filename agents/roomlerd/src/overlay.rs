@@ -674,6 +674,13 @@ pub async fn end_org(tenant: &str) {
 /// SOCKS fronts it aborted, as [`release_netstack`] does.
 fn release_org(org_key: &str) -> Vec<tokio::task::JoinHandle<()>> {
     release_per_org_tun(org_key);
+    // #5646 — the primary's server refused it, and the daemon stays for the others.
+    if PRIMARY_TENANT_ID
+        .get()
+        .is_some_and(|primary| primary == org_key)
+    {
+        release_systun();
+    }
     release_netstack(org_key)
 }
 
@@ -815,6 +822,22 @@ fn release_per_org_tun(org_key: &str) {
 }
 #[cfg(not(feature = "overlay-l3"))]
 fn release_per_org_tun(_org_key: &str) {}
+
+/// #5646 — [`release_per_org_tun`] for the device of [`systun_tun_factory`], which
+/// is the primary's. Kept, it would hold the address and the routes of an
+/// organization that removed this device, with nobody reading what goes there.
+#[cfg(feature = "overlay-l3")]
+fn release_systun() {
+    let held = SYSTUN_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if held.is_some() {
+        info!("overlay: released the primary organization's TUN device");
+    }
+}
+#[cfg(not(feature = "overlay-l3"))]
+fn release_systun() {}
 
 /// Multi-org — one netstack handle channel PER ORG.
 ///

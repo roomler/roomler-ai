@@ -260,6 +260,8 @@ pub mod preflight;
 /// FR-108 — is someone using this screen? The idle clock, less the machine's
 /// own input, for display match.
 pub mod presence;
+/// #5646 — the primary organization refuses this device, and the daemon stays for the others.
+pub mod primary_refused;
 /// FR-99 P1b — privacy mode: the owner's gate, the `privacy-*` words, and the
 /// session's `privacy` channel that puts the overlay's curtain up.
 pub mod privacy;
