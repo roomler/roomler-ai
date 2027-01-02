@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use super::{
-    Arm, CAPPED, FIXED, SCREEN, TargetResolution, a_session_follows_the_lock, on_gpu_frames, screen,
+    Arm, CAPPED, FIXED, TargetResolution, a_session_follows_the_lock, on_gpu_frames, screen,
 };
 use crate::capture::gpu_frame::{TexturePool, device_on_vendor};
 use crate::capture::{Frame, FrameData};

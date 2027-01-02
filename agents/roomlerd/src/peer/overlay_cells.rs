@@ -334,5 +334,8 @@ fn the_overlay_is_served_by_the_encoder_of_its_frame() {
     }
 }
 
+// `#[cfg(test)]` stands last, though this file is a test module: the walk over
+// every capture (`capture::pace`'s cells) reads it on the line above.
 #[cfg(all(feature = "ffmpeg-encoder", feature = "recording"))]
+#[cfg(test)]
 mod real_encoder;

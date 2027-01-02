@@ -41,8 +41,8 @@ use crate::capture::ScreenCapture;
 use crate::encode::controller::{OpenerGrace, RateLaw, SessionController, Stepped};
 use crate::encode::plan::{Plan, PlanCell, PlanKnobs};
 use crate::encode::stage::{
-    DcSinkPort, DropWhy, EVENT_DEPTH, EncodeStage, Encoded, FrameSource, GateSkip, Parts,
-    StageWindow, Taken, WINDOW_EVERY,
+    DcSinkPort, DropWhy, EVENT_DEPTH, EncodeStage, Encoded, GateSkip, Parts, StageWindow,
+    WINDOW_EVERY,
 };
 use crate::encode::stage_vp9::{VpxOpener, VpxSession, VpxTelemetry};
 use crate::media_sink::DcSink;
@@ -1028,6 +1028,7 @@ mod two_clocks;
 mod tests {
     use super::*;
     use crate::capture::{Frame, FrameData};
+    use crate::encode::stage::{FrameSource, Taken};
 
     /// A source that hands one frame, then nothing.
     struct One(Option<Frame>);

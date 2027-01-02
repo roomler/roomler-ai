@@ -684,8 +684,8 @@ warm-up before `EncodeStage::spawn`).
 
 #### The lock overlay on the FFmpeg path (SPC-42)
 
-Every pump has the lock overlay, by the one gate, `lock_overlay::over`. The FFmpeg data-channel
-pump takes it as follows:
+Every pump of a signed-in person's worker has the lock overlay, by the one gate,
+`lock_overlay::over`. The FFmpeg data-channel pump takes it as follows:
 
 | | Its own loop | On the encode stage |
 |---|---|---|

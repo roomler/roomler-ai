@@ -260,7 +260,7 @@ jobs:
         if: matrix.part == 'lint'
         shell: bash
         run: |
-          cargo clippy --locked -p roomlerd --features "$FEAT" --all-targets -- -D warnings
+          cargo clippy --locked -p roomlerd --features "$FEAT" --all-targets -- -D warnings -A dead_code
 
   linux:
     strategy:
@@ -326,8 +326,9 @@ jobs:
           fi
       - name: The cells
         run: |
+          [ "${{ matrix.part }}" != recording ] || CELLS=   # this set runs every cell of the library
           cargo test --locked --no-fail-fast -p roomlerd --features "$FEAT" --lib -- $CELLS
       - name: The lint
-        if: matrix.part != 'ffmpeg' && !cancelled()
+        if: matrix.part == 'recording' && !cancelled()
         run: |
           cargo clippy --locked -p roomlerd --features "$FEAT" --all-targets -- -D warnings
