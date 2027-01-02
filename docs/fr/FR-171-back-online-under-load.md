@@ -298,6 +298,7 @@ merges before 2027-01-04.
 | 6 | the exit code is the word, the 2 s, the list of those leaving. Before it, in a pull request of its own on top of step 3: the new daemon's status can be read while the old worker still has the local pipe, also when that one never leaves | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third; `roomler status` beside a pipe that stays held | `early_start_after_secs = 0` | canary, last |
 | 9 | the start asks no other Windows service for what the dial does not need, and leaves a firewall rule that stands | a registration that is never answered; a rule that stands; a check over the functions a start runs through | none: no answer is given up that the dial needs | with the release |
 | 10 | the service asks the security service for no access list at its start: one function in `agent-core` builds each from a constant list, and the text stays its definition | each list built equals the one Windows makes of its text, entry by entry; then the lab's rows, to show that the wait is gone and has not moved | none | with the release, after 9 |
+| 11 | a start that Windows gave up on, error 1053, is tried again by a task of Task Scheduler that hears that one event; the package makes and removes it | its definition from the service's own name; one that is switched off stays off over an update; another account's is not written over; then the real package on hosted runners: install, update, repair, uninstall, and real failed starts under load, red on the release before | disable the task: an update leaves it so | canary first: security software sees a new task that runs as SYSTEM |
 | 7 | docs | — | — | — |
 | 8 | a start dials the address its server answered at before, beside a lookup that takes over 2 s | a silent DNS server in a network namespace, with a server that proves its name; another machine and a refusal at the old address; an exit node set | the file can be deleted; it is written again at the next connection | with the release |
 
@@ -347,6 +348,10 @@ Each is read on a real Windows computer with a system install, and each red read
 - [ ] **AC11 (step 9), the firewall rule stays.** On AC6's computer, with the load, the service is stopped and started five
   times. After each start and again a minute after the load's end, exactly one `Roomler UDP-In (roomlerd)` rule stands, and
   the service's log says `is already current; netsh did not run`. On the release before, the rule is gone when the load ends.
+- [ ] **AC12 (step 11), a start that Windows gave up on.** On AC6's computer, with programs at High priority until Windows
+  writes event 7000 with error 1053, and for 90 s more: the service runs again within 3 minutes of the load's end, and
+  nobody started it. On the release before, it is still stopped 5 minutes after. The same after a start of the computer
+  under that load.
 - [ ] **AC9 (step 7). Docs.** Updated in house style with diagrams, and linked from `docs/README.md`: how a worker ends
   and the next one starts, and what a person can set, in `docs/installation.md`.
 - [ ] **AC10 (step 8), the server by its name.** Eight busy programs at AboveNormal priority on a test computer whose

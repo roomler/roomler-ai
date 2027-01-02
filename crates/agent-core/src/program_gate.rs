@@ -66,6 +66,10 @@ const HAND_ON: &[(&str, &str)] = &[
         "kept_for_the_start",
     ),
     (
+        "agents/roomlerd/src/win_service/start_again.rs",
+        "ended_within",
+    ),
+    (
         "agents/roomlerd/src/win_service/supervisor.rs",
         "keep_to_start",
     ),

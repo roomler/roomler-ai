@@ -508,7 +508,7 @@ pub use win::*;
 mod win {
     use super::*;
     use std::process::Output;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex, MutexGuard};
     use std::time::Duration;
 
     use crate::start::Again;
@@ -630,8 +630,44 @@ mod win {
     /// between its delete and its add, or of a version before #5584 at the update.
     const LOOKS_AGAIN: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(9 * 60)];
 
-    /// Whether the one thread of [`ensure_udp_in_allow_where_missing`] is there.
-    static AT_WORK: AtomicBool = AtomicBool::new(false);
+    /// What the one thread of [`ensure_udp_in_allow_where_missing`] does.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Does {
+        /// There is none.
+        Nothing,
+        /// It looks, or a `netsh` of its runs.
+        Work,
+        /// It waits for its next try or look.
+        Wait,
+    }
+
+    static THREAD: (Mutex<Does>, Condvar) = (Mutex::new(Does::Nothing), Condvar::new());
+
+    fn thread_does() -> MutexGuard<'static, Does> {
+        THREAD.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A caller comes. `true`: there was no thread, and this caller starts it. One that
+    /// waits goes on at once, for one try; while one works, that try is this caller's too.
+    fn starts_the_thread() -> bool {
+        let mut does = thread_does();
+        let was = std::mem::replace(&mut *does, Does::Work);
+        if was == Does::Wait {
+            THREAD.1.notify_all();
+        }
+        was == Does::Nothing
+    }
+
+    /// The thread waits for `long`, or until a caller comes ([`starts_the_thread`]).
+    fn wait_or_a_caller(long: Duration) {
+        let mut does = thread_does();
+        *does = Does::Wait;
+        let long = crate::start::a_wait(long);
+        let waited = THREAD
+            .1
+            .wait_timeout_while(does, long, |does| *does == Does::Wait);
+        *waited.unwrap_or_else(|e| e.into_inner()).0 = Does::Work;
+    }
 
     /// See to it that exactly our rule stands ([`calls_due`]), and wait `waits` for it at
     /// most. `None`: it stands, and nobody has to wait.
@@ -640,7 +676,7 @@ mod win {
     /// one. It runs one `netsh` at a time and waits for the end of each, however long a
     /// busy computer takes (#5584). Two beside each other could land in any order, and
     /// the delete of one try took out the rule of the next. Only the caller stops
-    /// waiting.
+    /// waiting. One that comes while the thread waits for its next try has it try at once.
     pub fn ensure_udp_in_allow_where_missing(
         rule: &UdpInAllowRule,
         waits: Duration,
@@ -652,23 +688,25 @@ mod win {
         if due.is_empty() && by == AskedBy::Overlay {
             return None;
         }
-        if AT_WORK.swap(true, Ordering::SeqCst) {
+        if !starts_the_thread() {
             return missing.then_some(EnsureOutcome::UnderWay);
         }
-        let (says, heard) = std::sync::mpsc::channel();
+        // It holds nothing: what the thread says is taken by this caller, or the thread is
+        // told that nobody takes it, also where this caller has just stopped listening.
+        let (says, heard) = std::sync::mpsc::sync_channel(0);
         let (ours, asks) = (rule.clone(), waits.saturating_sub(NOT_STARTED_IS_HEARD));
-        let begun = crate::start::later("roomler-winfw", move |waits| {
-            until_it_stands(&ours, asks, by, waits, |made| {
+        let begun = crate::start::later("roomler-winfw", move |_| {
+            until_it_stands(&ours, asks, by, wait_or_a_caller, |made| {
                 // Where nobody waits any more, this is who says it.
                 if let Err(unheard) = says.send(made) {
                     let (rule, made) = (&ours.name, unheard.0);
                     tracing::info!(%rule, ?made, "firewall: the inbound-UDP rule, behind the start");
                 }
             });
-            AT_WORK.store(false, Ordering::SeqCst);
+            *thread_does() = Does::Nothing;
         });
         if !begun {
-            AT_WORK.store(false, Ordering::SeqCst);
+            *thread_does() = Does::Nothing;
             let no_thread = std::io::Error::other("no thread for it");
             return missing.then_some(EnsureOutcome::Failed(RunError::Spawn(no_thread)));
         }
@@ -680,9 +718,10 @@ mod win {
     }
 
     /// [`make`] until exactly our rule stands. The next try comes after twice as long each
-    /// time ([`Again`]), with no end to that: soon where a busy computer had its `netsh`
-    /// in use, and once in some days where it never runs. `says` hears of each add that
-    /// worked and of each try that did not.
+    /// time ([`Again`]): soon where a busy computer had its `netsh` in use. For the service
+    /// there is no end to that, so once in some days where `netsh` never runs. A worker,
+    /// whose adapters come and go, waits [`Again::MOST`] at most. `says` hears of each add
+    /// that worked and of each try that did not.
     fn until_it_stands(
         rule: &UdpInAllowRule,
         asks: Duration,
@@ -691,9 +730,9 @@ mod win {
         says: impl Fn(EnsureOutcome),
     ) {
         let mut again = Again::default();
-        let mut looks = match by {
-            AskedBy::Service => LOOKS_AGAIN.iter(),
-            AskedBy::Overlay => [].iter(),
+        let (mut looks, most) = match by {
+            AskedBy::Service => (LOOKS_AGAIN.iter(), Duration::MAX),
+            AskedBy::Overlay => ([].iter(), Again::MOST),
         };
         loop {
             let wait = match make(rule, asks, &says) {
@@ -706,7 +745,7 @@ mod win {
                 }
                 Err(not_made) => {
                     says(not_made);
-                    Some(again.not_started(std::time::Instant::now(), Duration::MAX))
+                    Some(again.not_started(std::time::Instant::now(), most))
                 }
             };
             let Some(wait) = wait else {
@@ -789,7 +828,7 @@ mod win {
         use std::cell::RefCell;
         use std::collections::VecDeque;
         use std::process::Command;
-        use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+        use std::sync::Arc;
 
         const OURS: &str = r"C:\x\roomlerd.exe";
         const OLD: &str = r"D:\before\roomlerd.exe";
@@ -806,9 +845,14 @@ mod win {
         }
 
         fn at_rest() {
+            comes_to(Does::Nothing);
+        }
+
+        /// Until the thread does `what`.
+        fn comes_to(what: Does) {
             let from = std::time::Instant::now();
-            while AT_WORK.load(Ordering::SeqCst) {
-                assert!(from.elapsed() < Duration::from_secs(10), "still at work");
+            while *thread_does() != what {
+                assert!(from.elapsed() < Duration::from_secs(10), "not yet {what:?}");
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -936,12 +980,17 @@ mod win {
             /// A start, and how long it waited.
             fn start(&self) -> (Option<EnsureOutcome>, Duration) {
                 let from = std::time::Instant::now();
-                let made = WAITS.sync_scope(Duration::from_millis(1), || {
-                    STAND_IN.sync_scope(self.netsh(), || {
-                        ensure_udp_in_allow_where_missing(&rule(), BOUND, AskedBy::Service)
-                    })
-                });
+                let made = self.asked(AskedBy::Service, Duration::from_millis(1), BOUND);
                 (made, from.elapsed())
+            }
+
+            /// A caller that waits for `bound`. Each wait of the thread is `each`.
+            fn asked(&self, by: AskedBy, each: Duration, bound: Duration) -> Option<EnsureOutcome> {
+                WAITS.sync_scope(each, || {
+                    STAND_IN.sync_scope(self.netsh(), || {
+                        ensure_udp_in_allow_where_missing(&rule(), bound, by)
+                    })
+                })
             }
 
             /// The thread's own work on this thread: how long it waited each time, in
@@ -1093,6 +1142,61 @@ mod win {
                 }
             });
             assert!(firewall.now().ran.is_empty());
+        }
+
+        /// A worker's tries never come further apart than some minutes.
+        #[test]
+        fn a_workers_next_try_is_never_days_away() {
+            let firewall = Firewall::with(&[], &[Goes::NotStarted; 12]);
+            let (waited, _) = firewall.tries(AskedBy::Overlay, |_, _| {});
+            let at_most = |wait: u64| wait.min(300);
+            let wanted: Vec<u64> = pace(12).into_iter().map(at_most).collect();
+            assert_eq!(waited, wanted);
+            assert_eq!(firewall.now().stored, [stored(OURS, "")]);
+        }
+
+        /// The next adapter comes up while the thread waits for its next try, here for an
+        /// hour: it tries at once, and for two callers with one `netsh`.
+        #[test]
+        fn a_new_caller_ends_the_wait_for_one_try() {
+            let _one = one();
+            let firewall = Firewall::with(&[], &[Goes::NotStarted, Goes::Late]);
+            let hour = Duration::from_secs(60 * 60);
+            let asks = || firewall.asked(AskedBy::Overlay, hour, Duration::from_secs(20));
+            let first = asks();
+            let not_run = matches!(first, Some(EnsureOutcome::Failed(RunError::Spawn(_))));
+            assert!(not_run, "{first:?}");
+            comes_to(Does::Wait);
+            for caller in ["second", "third"] {
+                let made = asks();
+                assert!(matches!(made, Some(EnsureOutcome::UnderWay)), "{made:?}");
+                let tried = firewall.comes(Duration::from_secs(5), |now| now.begun == 2);
+                assert!(tried, "no try for the {caller}");
+            }
+            let beside = firewall.comes(Duration::from_millis(200), |now| now.begun > 2);
+            assert!(!beside, "another one runs beside it");
+            firewall.load_ends();
+            assert_eq!(firewall.now().stored, [stored(OURS, "")]);
+            assert_eq!(firewall.now().begun, 2);
+        }
+
+        /// A caller takes one answer and goes. What comes right behind it, here that the old
+        /// rule's delete was refused, is in the log each time.
+        #[test]
+        fn what_no_caller_hears_is_in_the_log() {
+            let _one = one();
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+            let _scope = roomler_log_capture::set_default(subscriber);
+            for round in 1..=50 {
+                let firewall = Firewall::with(&[stored(OLD, "")], &[Goes::Runs, Goes::Refused]);
+                let long = Duration::from_secs(20);
+                let made = firewall.asked(AskedBy::Overlay, Duration::from_millis(1), long);
+                assert!(matches!(made, Some(EnsureOutcome::Installed)), "{made:?}");
+                at_rest();
+                let told = log.text().matches("Refused").count();
+                assert_eq!(told, round, "the refusal is told nowhere");
+            }
         }
 
         /// A worker may have no rights, and it asks again at its next adapter.
