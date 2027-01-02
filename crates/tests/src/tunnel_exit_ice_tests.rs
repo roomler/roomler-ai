@@ -2,11 +2,12 @@
 // Copyright (C) 2026 G ROX EOOD
 //! #5578 — the exit of a `webrtc-dc-v1` session gets the session's ICE servers.
 //!
-//! The opener gets them in `rc:tunnel.opened`. Its exit gets the same list with
-//! the session's first `rc:tunnel.sdp.offer`, where the org's tunnel policies
-//! admit the opener toward it, and the offer goes out without the list
-//! otherwise. Here over real sockets: a device and a tunnel client open, and the
-//! frames are read where the exit reads them.
+//! The opener gets them in `rc:tunnel.opened`. Its exit gets the same servers,
+//! with an account of its own at the relay, in the session's first
+//! `rc:tunnel.sdp.offer`, where the org's tunnel policies admit the opener
+//! toward it, and the offer goes out without them otherwise. Here over real
+//! sockets: a device and a tunnel client open, and the frames are read where the
+//! exit reads them.
 
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
@@ -15,7 +16,7 @@ use crate::tunnel_tests::{
     connect_agent_ws, enroll_agent, enroll_tunnel_client_with_token, read_until, wait_agent_online,
 };
 use bson::{DateTime, doc, oid::ObjectId};
-use roomler_ai_remote_control::models::TunnelPolicy;
+use roomler_ai_remote_control::{models::TunnelPolicy, turn_creds::TurnConfig};
 use serde_json::{Value, json};
 
 /// A relay configured, with a secret made at runtime.
@@ -88,11 +89,45 @@ async fn heard(exit: &mut Ws, sdp: &str) -> Option<Value> {
     heard.get("ice_servers").cloned()
 }
 
-/// Both kinds of opener, a device and a tunnel client: the exit gets the very
-/// list its opener got, charged to the org, with the first offer, and a second
-/// offer of the session carries none.
+/// The account in a list of ICE servers: its name without the time it ends, and
+/// that time. Its password is the one that belongs to the name, as the relay
+/// finds it from its secret.
+fn account(app: &TestApp, list: &Value) -> (String, u64) {
+    let name = list[1]["username"].as_str().expect("a relay's account");
+    let (ends, who) = name.split_once(':').expect("<time>:<who>");
+    let ends: u64 = ends.parse().expect("the time it ends");
+    let relay = TurnConfig {
+        urls: vec![],
+        workers: vec![],
+        shared_secret: app.settings.turn.shared_secret.clone().expect("a secret"),
+        ttl_secs: 0,
+    };
+    // The signer takes a lifetime and reads the clock itself: asked again where
+    // the second turned in between.
+    let signed = loop {
+        let now = DateTime::now().timestamp_millis() as u64 / 1000;
+        let made = relay.issue_with_ttl(who, (ends - now) as u32);
+        if made.username.as_deref() == Some(name) {
+            break made.credential;
+        }
+    };
+    assert_eq!(list[1]["credential"].as_str(), signed.as_deref(), "{name}");
+    (who.to_string(), ends)
+}
+
+/// `list` without its accounts: the servers alone.
+fn servers(list: &Value) -> Vec<Value> {
+    let list = list.as_array().expect("a list");
+    list.iter().map(|s| s["urls"].clone()).collect()
+}
+
+/// Both kinds of opener, a device and a tunnel client: with the first offer the
+/// exit gets the servers its opener got, and an account of its own. Each account
+/// has its own password, both are charged to the org and end at the same time,
+/// and the exit's name has nothing of the session in it. A second offer of the
+/// session carries none.
 #[tokio::test]
-async fn the_first_offer_brings_the_exit_its_openers_own_list_and_a_second_one_none() {
+async fn the_first_offer_brings_the_exit_an_account_of_its_own_and_a_second_one_none() {
     let app = TestApp::spawn_with_settings(relay_on).await;
     let org = app.seed_tenant("t5578-list").await;
     let (exit_id, mut exit) = device(&app, &org, "mach-5578-exit").await;
@@ -104,16 +139,22 @@ async fn the_first_offer_brings_the_exit_its_openers_own_list_and_a_second_one_n
 
     for (who, mut ws) in [("device", from_a_device), ("client", from_a_client)] {
         let opened = open(&mut ws, &exit_id).await;
-        let own = &opened["ice_servers"];
-        let account = own[1]["username"].as_str().expect("a relay's account");
-        assert!(
-            account.ends_with(&format!(":org-{}", org.tenant_id)),
-            "{account}"
-        );
-        for (sdp, want) in [("first", Some(own.clone())), ("second", None)] {
-            send(&mut ws, offer(&opened["session_id"], sdp)).await;
-            assert_eq!(heard(&mut exit, sdp).await, want, "{who}'s {sdp} offer");
-        }
+        let session = opened["session_id"].as_str().unwrap();
+        send(&mut ws, offer(&opened["session_id"], "first")).await;
+        let list = heard(&mut exit, "first").await.expect("a list");
+        assert_eq!(servers(&list), servers(&opened["ice_servers"]), "{who}");
+
+        let (openers, openers_end) = account(&app, &opened["ice_servers"]);
+        let (exits, exits_end) = account(&app, &list);
+        let charged = format!(":org-{}", org.tenant_id);
+        assert_eq!(openers, format!("{session}{charged}"), "{who}");
+        let own = exits.strip_suffix(&charged).expect("charged to the org");
+        assert!(ObjectId::parse_str(own).is_ok(), "{exits}");
+        assert_ne!(own, session, "{who}: an account each");
+        assert!(exits_end.abs_diff(openers_end) <= 1, "{who}: one lifetime");
+
+        send(&mut ws, offer(&opened["session_id"], "second")).await;
+        assert_eq!(heard(&mut exit, "second").await, None, "{who}");
     }
 }
 
@@ -222,8 +263,6 @@ async fn an_offer_for_anothers_session_reaches_no_exit_and_takes_nothing() {
     send(&mut another, offer(&opened["session_id"], "foreign")).await;
     open(&mut another, &exit_id).await;
     send(&mut ws, offer(&opened["session_id"], "own")).await;
-    assert_eq!(
-        heard(&mut exit, "own").await.as_ref(),
-        Some(&opened["ice_servers"])
-    );
+    let list = heard(&mut exit, "own").await.expect("a list");
+    assert_eq!(servers(&list), servers(&opened["ice_servers"]));
 }

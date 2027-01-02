@@ -1338,20 +1338,24 @@ async fn handle_tunnel_open(
     // both peers derive identical, session-scoped creds.
     // FR-115 P4b — charged to the tunnel's org, so coturn's statistics name it.
     //
-    // #5578 — one list a session, whatever it runs on: the opener gets it in
-    // the `TunnelOpened` below, and the exit of a quic-v1 session in its setup.
-    // The exit of a webrtc-dc-v1 session gets it with the first SDP offer.
-    let ice_servers = roomler_ai_remote_control::turn_creds::ice_servers_for(
-        &roomler_ai_remote_control::turn_creds::charged(
-            &tunnel_session_id.to_hex(),
-            &orig.tenant_id.to_hex(),
-        ),
-        // Region-keyed map; `None` = default region until the agent's
-        // relay_home is threaded through (probe reports, PR3).
-        state.turn_map.cfg_for(None),
-    );
+    let ice_servers_under = |account: ObjectId| {
+        roomler_ai_remote_control::turn_creds::ice_servers_for(
+            &roomler_ai_remote_control::turn_creds::charged(
+                &account.to_hex(),
+                &orig.tenant_id.to_hex(),
+            ),
+            // Region-keyed map; `None` = default region until the agent's
+            // relay_home is threaded through (probe reports, PR3).
+            state.turn_map.cfg_for(None),
+        )
+    };
+    // The opener gets this in the `TunnelOpened` below, and the exit of a
+    // quic-v1 session in its setup.
+    let ice_servers = ice_servers_under(tunnel_session_id);
+    // #5578 — the exit of a webrtc-dc-v1 session gets the same servers with the
+    // first SDP offer, with an account of its own.
     if quic_auth_token.is_none() {
-        new_session.exit_ice = ExitIce::new(ice_servers.clone());
+        new_session.exit_ice = ExitIce::new(ice_servers_under(ObjectId::new()));
     }
 
     // For quic-v1, tell the agent to stand up its endpoint + authorize

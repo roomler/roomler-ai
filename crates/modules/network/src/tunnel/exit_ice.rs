@@ -2,12 +2,12 @@
 // Copyright (C) 2026 G ROX EOOD
 //! #5578 — the ICE servers the exit of a `webrtc-dc-v1` session gathers with.
 //!
-//! The server makes one list per session, when the session is opened: a STUN
-//! server, and a relay with an account charged to the org where a relay is
-//! configured. The opener gets it in `rc:tunnel.opened`. Its exit gets the same
-//! one here, in the session's first `rc:tunnel.sdp.offer`. Without it the exit
-//! has the addresses of its own interfaces to offer and nothing else, so two
-//! devices behind two routers meet only over the mesh.
+//! The server makes them when the session is opened: a STUN server, and a relay
+//! with an account charged to the org where a relay is configured. The opener
+//! gets them in `rc:tunnel.opened`. Its exit gets the same servers here, in the
+//! session's first `rc:tunnel.sdp.offer`, with an account of its own. Without
+//! them the exit has the addresses of its own interfaces to offer and nothing
+//! else, so two devices behind two routers meet only over the mesh.
 //!
 //! - **Once a session.** The first offer takes the list, whatever comes of it,
 //!   and a repeated offer carries none, so that no offer makes an exit hold more

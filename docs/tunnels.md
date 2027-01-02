@@ -224,10 +224,10 @@ gone, on the one ordered queue both take:
 
 ### An exit gathers with its session's ICE servers (#5578)
 
-The server makes one list of ICE servers per session, when the session is opened: a STUN server, and the
-relay with an account charged to the org where a relay is configured. The client gets it in
-`rc:tunnel.opened`. The exit of a `webrtc-dc-v1` session gets the same list with the session's first
-`rc:tunnel.sdp.offer`, in `ice_servers`, as the exit of a `quic-v1` session gets it in `rc:tunnel.quic.setup`.
+The server makes a session's ICE servers when the session is opened: a STUN server, and the relay with an
+account charged to the org where a relay is configured. The client gets them in `rc:tunnel.opened`. The exit of
+a `webrtc-dc-v1` session gets the same servers, with an account of its own, in `ice_servers` of the session's
+first `rc:tunnel.sdp.offer`. The exit of a `quic-v1` session gets the client's list in `rc:tunnel.quic.setup`.
 
 | The exit offers the client | Before #5578 | Since |
 |---|---|---|
@@ -244,7 +244,7 @@ sequenceDiagram
     participant S as server
     participant X as exit
     C->>S: rc:tunnel.open
-    Note over S: makes the session's list, and keeps it for the exit
+    Note over S: makes a list for each end, and keeps the exit's
     S->>C: rc:tunnel.opened {ice_servers}
     C->>S: rc:tunnel.sdp.offer
     Note over S: the first offer, and a tunnel policy admits the opener toward this exit
@@ -294,9 +294,10 @@ sequenceDiagram
   with an account of its own.
 - **The exit gives its places back when it closes the session's peer.** Where the relay does not hear it, a
   place stays held until its lifetime ends, by default 10 minutes after its last refresh.
-- **One account a session, for both of its ends**, short-lived and charged to the org, as for `quic-v1`. Its
-  password stands in no log line. Its name, which is the time it ends, the session and the org, stands in the
-  library's warning where a relay gives no place (`agent_gather.rs:1138`).
+- **Each end has an account of its own**, equally short-lived, and both are charged to the org. The client's
+  account is named after the session, as before, and the exit's after an id of its own. No password stands in a
+  log line. The name, which is the time the account ends, that id and the org, stands in the library's warning
+  where a relay gives no place (`agent_gather.rs:1138`).
 - **Both ends of the change are needed.** An older server sends no list and an older exit does not read one.
   Either way the session is the one of before.
 
@@ -304,7 +305,7 @@ sequenceDiagram
 |---|---|
 | `tunnel::peer::ice_tests` in roomlerd | against a STUN and TURN server on loopback: what the exit offers, what it asks of the relay and how, that it waits for no server, the refused list, a session over the exit's relay alone, one without a list on the exit's own addresses, the places a session holds, no port and no place left after a close, also one in the middle of the gathering, and no line at any level with the relay account's password |
 | `tunnel::exit_ice::tests` in the network module | once a session, the policies one by one, and a read that fails or never answers |
-| `tunnel_exit_ice_tests` in `crates/tests` | the same over real sockets: the exit gets its opener's very list, charged to the org |
+| `tunnel_exit_ice_tests` in `crates/tests` | the same over real sockets: the exit gets its opener's servers, and an account of its own with its own password, charged to the org |
 | `a_far_ends_relay_never_goes_ahead_of_the_mesh_and_its_public_address_does` in the vendored webrtc-ice | the order of the paths, whichever answers first |
 
 ### An address a packet brought first waits as what it is signalled as (#5480)
