@@ -1905,8 +1905,8 @@ pub(crate) async fn release_and_go_on(
     // the event so every OTHER pod tells the sockets it holds — the
     // self-echo is filtered at the subscriber, a duplicate removes at a
     // client is an idempotent no-op, and a pod with no sockets tells
-    // nobody. Joins never need this: an upsert rides the joiner's own
-    // tenant-affine WS.
+    // nobody. Who joined, left or changed is announced by the teller
+    // itself (`teller::announce`, #5600).
     roomler_ai_mod_fleet::ctrl::publish_rc_ctrl(
         state,
         "overlay_removes",
@@ -1997,9 +1997,8 @@ pub(crate) enum Delivery {
     Sent,
     /// No socket for the node on this pod: the device is offline (its row
     /// stays in the network, so every pass comes to it), or its socket is on
-    /// the other pod. What that one has to read at once it hears of as an event
-    /// (`overlay_removes`, #1186, `overlay_changed`); an upsert waits for the
-    /// node's next join or that pod's own refresh.
+    /// the other pod. That one hears of what it has to read as an event
+    /// (`overlay_removes`, #1186, `overlay_changed`, `overlay_nodes`, #5600).
     NotHere,
     /// A socket on this pod that did not take the push, its queue full: a
     /// live node missed this message, and what a pass had for it is told again

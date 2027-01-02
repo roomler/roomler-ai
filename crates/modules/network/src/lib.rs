@@ -127,6 +127,8 @@ pub struct NetworkState {
     pub network_reads: Arc<NetworkReads>,
     /// What the devices of each network are told about each other, in one order.
     pub teller: teller::Teller,
+    /// What the other pods have to hear of the devices on this one.
+    pub(crate) announcer: teller::Announcer,
     /// Connection-lifetime WS outbound channels for **tunnel-client**
     /// overlay nodes, keyed by `tunnel_client_id` (agent nodes are reached
     /// via the Hub's `send_to_agent`). Used by the overlay broker to fan
@@ -340,6 +342,7 @@ impl Module for NetworkState {
             overlay_policies: Arc::new(OverlayPolicyDao::new(db)),
             network_reads: Arc::new(NetworkReads::new(db)),
             teller: teller::Teller::new(settings.database.max_pool_size),
+            announcer: teller::Announcer::default(),
             overlay_nodes_by_id: Arc::new(DashMap::new()),
             derp_registry: Arc::new(DashMap::new()),
             derp_acl: Arc::new(DashMap::new()),

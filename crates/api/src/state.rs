@@ -400,7 +400,7 @@ impl AppState {
                                 // there is something to read about a network.
                                 if matches!(
                                     ctrl.get("evt").and_then(|v| v.as_str()),
-                                    Some("overlay_removes" | "overlay_changed")
+                                    Some("overlay_removes" | "overlay_changed" | "overlay_nodes")
                                 ) {
                                     ctrl_modules.apply_overlay_ctrl(ctrl);
                                     continue;

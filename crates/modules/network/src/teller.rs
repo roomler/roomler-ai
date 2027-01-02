@@ -43,7 +43,8 @@
 //! (`overlay_told_again`).
 //!
 //! **On two pods.** Each pod tells the sockets it has. What they share is the
-//! primary, and an event says that there is something to read
+//! primary, and an event says that there is something to read: who changed
+//! ([`announce`]), who was removed, or that the rules were edited
 //! ([`apply_ctrl`]). Where events may have been missed, every network with
 //! devices here is read, once in [`Limits::missed`] at most
 //! ([`events_missed`]).
@@ -69,7 +70,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::NetworkState;
 
+mod announce;
 mod pass;
+
+pub(crate) use announce::Announcer;
 
 /// One network, as everything here is keyed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -486,6 +490,16 @@ impl Teller {
             desk.since.get_or_insert_with(Instant::now);
             desk.came.notify_one();
         });
+    }
+
+    /// Hand in what another pod announced. Where no device of the network is, there is
+    /// nobody to tell, and nothing is read: a device that joins here later has its list
+    /// from a reading that begins after this.
+    fn heard<W: Work>(&self, work: &W, net: Net, news: impl FnOnce(&mut News)) {
+        let told_here = self.desks().contains_key(&net);
+        if told_here {
+            self.hand_in(work, net, news);
+        }
     }
 
     fn at_the_desk<W: Work>(&self, work: &W, net: Net, put: impl FnOnce(&mut Desk)) {
@@ -932,6 +946,7 @@ pub(crate) fn joined(state: &NetworkState, node: &OverlayNode) {
         news.spoke.insert(id);
         news.rules = true;
     });
+    announce::say(state, node, true, true);
 }
 
 /// `node` said something about itself, an address for one.
@@ -941,6 +956,7 @@ pub(crate) fn said(state: &NetworkState, node: &OverlayNode) {
         news.changed.insert(id);
         news.spoke.insert(id);
     });
+    announce::say(state, node, true, false);
 }
 
 /// `node`'s row changed and the node did not say it: its name, its routes, its
@@ -951,6 +967,7 @@ pub(crate) fn changed(state: &NetworkState, node: &OverlayNode) {
         news.changed.insert(id);
         news.rules = true;
     });
+    announce::say(state, node, false, true);
 }
 
 /// `node` has left the network for good.
@@ -1021,6 +1038,10 @@ pub fn apply_ctrl(state: &NetworkState, ctrl: &serde_json::Value) {
             });
         }
         Some("overlay_changed") => state.teller.hand_in(state, net, News::all),
+        Some(announce::EVENT) if state.settings.overlay.announce => {
+            let notice = announce::Notice::of(ctrl);
+            state.teller.heard(state, net, |news| notice.put_in(news));
+        }
         _ => {}
     }
 }
