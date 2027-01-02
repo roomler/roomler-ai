@@ -2424,6 +2424,7 @@ jobs:
   #     in LOCKSTEP with every agent release: FR-84 S1.)
   # ---------------------------------------------------------------------------
   build-windows-companions:
+    if: false
     name: Build desktop companion EXE (Windows x86_64)
     needs: validate-version
     runs-on: windows-latest
