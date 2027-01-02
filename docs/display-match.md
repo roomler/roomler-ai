@@ -60,7 +60,7 @@ sequenceDiagram
 [`display_match.rs:1358`](../agents/roomlerd/src/display_match.rs#L1358) `may_switch` is the decision, pure and
 unit-tested. [`display_match.rs:1403`](../agents/roomlerd/src/display_match.rs#L1403) `request_for` runs it,
 switches, and logs rc.191's lines ("switched host display mode", "could not switch mode") as before. The
-control-channel arm sends the answer ([`peer.rs:11903`](../agents/roomlerd/src/peer.rs#L11903)).
+control-channel arm sends the answer ([`peer.rs:11911`](../agents/roomlerd/src/peer.rs#L11911)).
 
 ### The answers
 

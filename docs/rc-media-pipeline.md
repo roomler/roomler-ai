@@ -90,6 +90,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | D34 (FR-167) | One clock wherever a stage paces the capture, at every rate: R12's handover moves to a path of its own, which `high_refresh` stands on and brings; a capture opened for a stage's pace that reaches a pump's own loop is let go there (§12) | #5040 | the agent release after its merge | `one_clock`, which stands on `capture_wait` and `capture_stage` | off |
 | D36 (FR-167) | A data channel's SCTP packet sized for the smallest relayed path: at most 1,188 B, counted as it marshals, so a full DATA packet crosses a 1,280 B IPv6 path through TURN (#5043; `docs/remote-control.md` §11.25) | #5043's fix PR | the agent release after its merge | `dc_packet`, which stands on nothing | on, after its lab canary on the PR's build |
 | D37 (FR-167) | On a relayed path, R7's park also waits out the frame on the wire, so no frame waits encoded behind a slow send; nothing dropped, no key frame asked (§9) | this decision's PR (#4958's lead) | the agent release after its merge | `fresh_park`, which stands on `dc_sink` | off |
+| D35a (FR-167) | The viewer's frame-rate cap paces the capture, instead of dropping whole frames after it. Each viewer's own reports step it as they arrive, and it finds a limit by trying (§12) | #5551's PR | the agent release after its merge | `viewer_pace`, which stands on nothing | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -120,10 +121,10 @@ default. Two keys of the device's config move a session between the two, as list
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  fourteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` and
+  fifteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` and
   D37's `fresh_park` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
-  (§14) and R10's `cell_table` (§15) are seven of the eleven built and off.
+  (§14), R10's `cell_table` (§15) and D35a's `viewer_pace` (§12) are eight of the twelve built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
   and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
   PR it also lists `new`: every path the session runs on its new code, the defaults included.
@@ -144,6 +145,7 @@ default. Two keys of the device's config move a session between the two, as list
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 | `cell_table` | R10, first part (FR-167 D33) | the hello, the pick, the RTP bind and the RTP open read the cell table's rows, with no Media Foundation row (§15) | off; it stands on `encode_stage`, so a canary takes it only with the stage and the three under it; and a session runs it only when the last hello was rendered from the rows too, else `refused` names `cell_table:hello` | the request's pick, `rtp_track_codec`'s patch and `open_for_codec`'s cascades, Media Foundation included |
 | `dc_packet` | FR-167 D36 (#5043) | the data channels' SCTP packet at 1,188 B, every DATA packet counted with its headers and padding (`rc_transport::Policy::for_paths`; `docs/remote-control.md` §11.25) | **on**; pushable back, since it only takes the new size away. The session's `rc ICE: overlay` line names it, `sctp_packet=1188` (0 on the old code) | webrtc-sctp's own 1,228 B packet and its upstream count, byte for byte, whose full packet no 1,280 B IPv6 path through TURN carries |
+| `viewer_pace` | FR-167 D35a (#5551) | the viewer's frame-rate cap is the rate the capture runs at, on both data-channel loops, with a capture stage and without (§12) | off; it stands on nothing, so its canary is its name alone | rc.188's skip: every second, third… frame dropped after the capture, so a cap of 50 at 60 sends 30 |
 
 The enum names three more (`sctp_rto`, `rtp_sink`, `recording_door`,
 `media_paths.rs:37-76`): R14's, which is dropped (FR-167 §8), and R11's and R11b's, which are
@@ -740,7 +742,7 @@ flowchart TD
   on a subset of them, so a list that names neither resolves as before D34, its refusals
   included; the one difference is `one_clock` among the paths a legacy `capture_wait` or
   `capture_stage` implies. The cell `every_list_without_one_clock_resolves_as_before_d34` holds
-  every subset of the other fourteen names to a model of the old resolve, under this build and
+  every even subset of the other seventeen names to a model of the old resolve, under this build and
   under two that flip `high_refresh`'s default (alone, and with the three under it).
 
 **A capture with no clock never reaches a pump's own loop** (#5034's review m2). Before D34 only a
@@ -839,6 +841,194 @@ a second one proves that it fails on each form of a way out with no count: a one
 out or of another stage (`the_exit_cell_fails_on_each_uncounted_way_out`). What it does not cover:
 the VP9 pump, the RTP pump, and R8's encode stage, whose three uncounted exits are R8's
 (#5003). Detail: [remote-control.md §11.13](remote-control.md#1113-what-a-session-did-and-each-window-of-it-fr-135-r0).
+
+### The viewer's cap paces the capture: `viewer_pace` (FR-167 D35a, #5551)
+
+Once a second the browser says how many frames it decoded and whether it fell behind, and the
+agent keeps a cap from it. Without this path the pump turns the cap into a whole number and drops
+that share of its frames after the capture (`encode::viewer_rate`, rc.188). With it the capture is
+asked at the cap itself and nothing is dropped behind it.
+
+| The capture | The viewer's cap | Sent without the path | Sent with it |
+|---|---|---|---|
+| 60 | 50 | 30 | 50 |
+| 120 | 96 | 60 | 96 |
+
+```mermaid
+flowchart LR
+  V["rc:decodestat,<br/>one a second from each viewer"] -->|"as it arrives"| C["that viewer's own cap<br/>viewer_pace::Pace"]
+  Q["the age and the queue<br/>on the link"] -->|"once a window"| D["the link's part, rc.188's divisor<br/>ViewerRateController"]
+  C --> M["the lowest one<br/>RateGovernor::follow_viewers"]
+  D --> M
+  M -->|"a capture stage"| S["the stage's cadence<br/>Stage::viewer_cap"]
+  M -->|"no stage"| P["the pump holds its asks<br/>ViewerPace::ask_at"]
+  S --> K["the capture, at the cap"]
+  P --> K
+  K --> E["the encode:<br/>every frame captured"]
+```
+
+- **Two seams, one rate.** A stage takes the cap as one more limit on its cadence, beside the
+  pump's own pace; the lowest holds. With no stage the pump waits for the cap's tick before it
+  asks. The backend's own gate cannot take the cap: SYSTEM's DXGI arm and the portal have none that
+  takes a rate, and at 60 and under the others count whole milliseconds. It stays at the session's
+  rate, above the cap, where it holds nothing back.
+- **A new cap restarts nothing.** The grid moves in place, so no frame is lost and none come in a
+  burst. A cap moves once a report at most, and a move of one frame a second is passed on.
+- **Each viewer's cap is stepped by that viewer's reports, once each, as they arrive**
+  (`ViewerFeedback::store_report`), and not by the pump's own window. The page closes its second on
+  its own clock and the pump on another, so a report was up to a second old by phase alone when the
+  window read it, and a second with no report in it looked like a clean one. Several viewers of a
+  stream step apart, each on its own clock, and the lowest cap counts.
+
+What one report does to the cap:
+
+| The report | The cap | Why |
+|---|---|---|
+| Behind | half the rate | room for the backlog, whatever the limit is |
+| Behind at half too | a sixteenth under what the viewer decoded, and no lower than `ROOMLERD_VIEWER_RATE_MIN_FPS` sends | half was too much |
+| Behind, and the first one after the cap moved | stays | it covers time before the move, and its `struggling` two windows. The next one covers none of it, if it is less than a second under way |
+| Keeps up, and took three quarters of the cap | back to the rate | the backlog is gone |
+| Keeps up with less, twice in a row | back to the rate | the screen is still. It says nothing about the viewer |
+| Keeps up with less, 300 times in a row, under a limit | the full rate, on trial | the limit is old |
+| None came | stays | a silent viewer has not said that it keeps up |
+
+**What a viewer decodes while it drops frames is no measure of what it can take.** The web page drops
+a frame at 67 ms of backlog and then waits for a key frame, so in the window that says so it decodes
+half its limit or less. So no limit is read from such a number; it is found by trying:
+
+| The viewer falls behind | Taken for | What follows |
+|---|---|---|
+| before three reports took this rate | a limit | the cap comes to rest at half the rate, and tries upwards from there |
+| at a rate that had held for three | a stutter: a garbage collection, another tab, a busy laptop | the rate stays. Of the wait for the next try a quarter is left, and with none left the limit is forgotten |
+| as a movement opens after a still screen, at the full rate | a slow start: the decoder wakes, a large key frame comes | the rate stays. The fourth such movement in a row is a limit; a report between them that the viewer got every frame ends the row |
+| as a movement opens, at a rest | a stutter | it was offered no more than it takes |
+| in a try above the rest | the limit it was | the rest goes down a sixteenth and the wait doubles, up to 48 reports |
+| on trial at the full rate, after a long still screen | the old limit; as a movement opens, perhaps a slow start | nothing that was known changes. The slow start gets one more trial |
+| for its link, not its decoder | no limit | rc.188's cut, window for window, since a queue has to drain |
+
+A try comes after as many reports that took the rest as the wait says. It goes up by the gap to the
+full rate over the wait, and by a sixteenth at least, so a limit that is sure is tried in small steps.
+A try that holds for three reports is the new rest, and the next step is twice as large. Seconds of
+a still screen count for none of this, so over short bursts of movement a wait lasts minutes.
+
+**A limit does not outlive five still minutes.** After 300 reports in a row that did not take the cap, it
+goes to the full rate at once, on trial. Three reports that take it end the limit. If it fails, the rest,
+the wait and what of it had passed stand as they were, and a try that was under way starts anew. A trial
+that fails as a movement opens may have met no more than a slow start: the decoder wakes, or a large key
+frame comes. It gets one more, with the still screen after that movement. One that fails later in a movement
+gets none, and two are all until the next long pause. So a limit that is still there costs one or two short
+spells after such a pause and sinks no further. It is a count and no clock: a still screen has its report
+each second too, since the last frame is sent again (`IDLE_KEEPALIVE`). While the capture waits, as with the
+display off, no report comes and the count stands.
+
+The old climb could not stay: it came back to the full rate about every six windows, which behind the
+skip cost 30 frames a second, and with each step in the picture puts a viewer good for 50 of 60 over its
+limit in a fifth of its windows or more (`the_climb_as_it_was_hunts_once_each_step_reaches_the_picture`).
+
+**What a real browser showed** (#5553, 2027-01-01): a throwaway lab on hosted runners, a real daemon and a
+headless Chrome, off and on in the same build. The encoder is x264 behind a VA-API stand-in, the
+viewer's limit is made in front of the browser's decoder, and the page is #5612's in both arms, since on
+the page before it one slow key frame stuck either arm (1.9 frames a second). Two passes an arm, four of
+parts 4 and 5 at 120; the lowest and the highest stand here.
+
+| The viewer | A second | Off | On |
+|---|---|---|---|
+| Good for 50 of 60 | sent | 31.0 to 33.0 | 45.8 to 48.0 |
+| Good for 96 of 120 | sent | 69.7 to 71.8 | 87.2 |
+| Stuck for 2 s in every 20 | sent, over ten minutes | 47.9 to 48.0 | 56.1 to 56.2 |
+| Five seconds of motion a minute, slow in the first two, at 60 | decoded in motion | 13.4 | 30.9 to 31.0 |
+| The same at 120 | decoded in motion | 17.1 to 18.9 | 61.7 to 62.4 |
+| The same with a video in a corner, at 60 | decoded in motion | 12.3 to 13.6 | 29.9 to 30.7 |
+| The same at 120 | decoded in motion | 17.7 to 21.1 | 62.1 to 63.3 |
+| Good for 20 of 60, in motion without a pause | decoded; seconds that struggled | 9.6; 31 % | 17.9; 3 % |
+| The same with its reports 500 and 900 ms late | decoded; seconds that struggled | 9.7 to 9.9; 34 to 35 % | 17.5 to 17.8; 4 to 5 % |
+| One key frame of 120 ms, at 60 | decoded | 56.9 | 58.3 |
+
+**What the lab did not run.** It had one form: the FFmpeg data-channel pump in H.264, one viewer, a direct
+path, no capture stage and no encode stage. Every other form is held by cells alone. And five of its rows,
+the one stuck for 2 s and the four with short movements, would also be met by a path that never caps.
+They show that this cap does less harm than today's. That it is a good one is shown by the rows of a viewer
+with a limit. On the cells' page, decoded a second and the windows that struggled:
+
+| The viewer | Off | On | On, never a cap |
+|---|---|---|---|
+| Stuck for 2 s in every 20 | 43.8 | 53.0 | 54.8 |
+| Five seconds of motion a minute, at 60 and at 120 | 14.3 and 19.6 | 32.2 and 63.0 | 39.7 and 77.2 |
+| The same with a video in a corner | 13.2 and 17.2 | 32.5 and 63.4 | 39.7 and 77.3 |
+| Good for 50 of 60 | 26.4; 22 % | 45.8; 2 % | 39.7; 100 % |
+| Good for 96 of 120 | 56.2; 19 % | 84.2; 2 % | 73.9; 100 % |
+| Good for 20 of 60 | 10.8; 32 % | 17.6; 4 % | 11.3; 100 % |
+
+**Where it can be worse than off.** These come from a model of the page, over 1,148 viewers it was not
+shaped on. Its figures for the lab's own cases are within 3 frames a second of the means above. The lab
+did not read these.
+
+- **Movements of 2 to 3 s with a slow start, most at 120 and above.** 37 of the 1,148 viewers decoded over
+  1 frame a second less than off, by 10.6 at the worst, and 28 of them are such movements: the cut for the
+  slow start falls into the one good second.
+- **A viewer with a limit, in movements of seconds.** In 75 of the 1,148 over 5 points more of the windows
+  struggled than off, 33 points at the worst. 60 of them decoded as much as off or more: a limit is found by
+  trying, and a movement of a few seconds can be the try.
+- **The half minute after a limit has ended.** Off is back at the full rate in 5 to 8 s; the path tries its
+  way up, 27 s in the middle and 61 s at most. These are seconds of motion.
+- **Work after a pause of less than five minutes.** The old limit is still there and its wait counts motion
+  only, so in movements of 2 s it can hold for minutes. After a longer pause it does not: a viewer good for 20
+  of 60 for a minute, then ten still minutes, then 2 s of scrolling in every 10 with nothing slow any more,
+  got 18.5, 19.0 and 36.5 frames a second in the first three minutes of it, and gets 60 now, as off
+  (`a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it`). Where the first of those movements is
+  slow for 1.5 s it gets 59.0 in the first minute, as off, and 60 after it
+  (`a_slow_start_after_a_long_pause_does_not_bring_the_old_limit_back`).
+- **A limit that is still there after such a pause** costs a failed trial, a spell of 2 to 3 s, and one more
+  where the work after the pause has pauses too. In the mean of seven viewers, frames a second decoded in
+  motion and windows that struggle, against no trial at all: a single movement of seconds after each pause,
+  11 fewer, 33 at the worst, and 20 points more; a minute of short movements, 5 fewer and 8 points more, half
+  of it for the second trial; a minute without a pause, 1 fewer and 2 points more. All three stay better than
+  off in the mean. The worst against off is a viewer good for 96 of 120 in single movements of 2 s: 2.6
+  frames under it.
+- **An old limit, and a slow start of every movement after the pause.** In movements of 2 s that are slow for
+  their first second no trial holds, and the limit goes by the ordinary tries alone. Once good for 20 of 60,
+  the viewer sees 18.5 to 20.8 a second in the first three minutes against 28.4 to 30.2 off; once good for 50
+  of 120, 45.1 and 45.7 in the second and third against 60.0 and 57.6, where it was 49.9 and 52.3 without the
+  trials. In movements of 5 s it sees more than off from the second minute on.
+- **A deep limit that comes and goes by the half minute**, in motion without a pause. On the cells' page a
+  viewer good for 20 of 60 in 60 s of every 120 sees 25.2 a second against 32.7 off; good for 50 of 120, 54.9
+  against 66.8. Fewer of its windows struggle.
+- **A viewer of a shared stream that falls silent** holds the stream at its last cap, where off is back in 5
+  to 9 s. A dead path is let go after about 4 s, and a cap under a third of the rate spills that viewer
+  after 10 windows. At a third or more nothing ends it while its session lives. No ordinary way for a live
+  page to fall silent is known.
+- **A limit that wavers by a quarter of itself** struggles in 10 to 12 % of its windows, where a fixed one
+  does in 3 to 5 %.
+- **A slow key frame** needs #5612's page on either arm. Without it the viewer stays at 2 frames a second.
+- **A floor set by hand** (`ROOMLERD_VIEWER_RATE_MIN_FPS`) over what the viewer takes leaves it struggling,
+  as it does off.
+
+So nobody turns it on, not as a canary either, before the same pairs are read on real hardware with a viewer
+whose own decoder is the limit. At least one pair needs a capture stage, and #5612's page has to be on the
+server by then.
+
+- **The spill gate** reads each viewer's cap as the divisor that would send it.
+- **FR-119's trial takes no frame the cap spaced.** Its gaps are the viewer's, and the verdict is
+  kept as a fact about the host.
+- **The keepalive waits for two frames of the paced capture**, where that is longer than its 60 ms
+  (a cap under 34), or a moving screen would be sent twice.
+- **A key frame** was never dropped by the skip, and now no frame is.
+- **The encoder stays built for the session's rate**, so a frame gets the bits it got before.
+
+| | |
+|---|---|
+| Turn it on | `rc_media_canary=viewer_pace`; `rc_media_legacy=viewer_pace` sends it back |
+| In the log | `FR-167 D35a: the viewer's cap paces the capture`, with `from_fps`, `to_fps`, `own_cap_fps`, `followers_cap_fps` and `staged`, only when the rate moves |
+| On the cap's own line | `skip_divisor=1`, and `frames_skipped_decode` standing still. The line ends in `viewer-rate fps cap` in each loop, and comes only in a window where the cap moved, the viewer or its link struggled, or a drain began |
+| On the heartbeat | the `viewer` slot of `frames_unencoded` at 0. #5036's sum still closes |
+| Off | every cap, skip, frame and log line as before (`off_every_cap_every_skip_and_every_frame_is_as_before`) |
+
+The cells are `encode::viewer_pace_cells`, which takes each rule apart on short rows of reports and runs
+the pump's clock against model viewers; `encode::viewer_pace_page_cells`, which runs a whole session
+against the page's worker on a clock of its own, in the lab's scenes; and `capture::stage`'s
+`a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else` and
+`a_cap_is_the_stage_s_clock_alone_and_its_end_is_heard_at_once`. Its pair in the field, off and on, is owed: a
+person's devices and a real decoder that is too slow, which the lab stands in for.
 
 ---
 
@@ -1717,6 +1907,8 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/signaling.rs` | R10's offer and hello: `binding_at_the_offer`, `picks_for_the_offer`, `Announcer`, `Announced` |
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`; D34: `Open::paced_by_stage` on `one_clock`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold, read by D31's one predicate: `shares_with`; FR-167 D32's hold at every capture (re)open: `hold_at_open`, `OneWalk`, `dc_reopen`, `dc_restage`, `Panel`; R17's: `lands_with`; R12's cadence grid: `PaceGrid` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture`; R12's let-go where no stage runs, `no_stage`, and D34's at a pump's own loop, `at_own_loop`; the frames a take replaced and a reopen drained (#5036): `Staged`, `Took`, `Stage::take_drained` |
+| `agents/roomlerd/src/encode/viewer_pace.rs` | D35a: one viewer's cap, `Pace`, with its `report` and `at`; the capture's pace, `ViewerPace`, with its `follow`, `ask_at`, `keepalive` and `under` |
+| `agents/roomlerd/src/encode/viewer_rate.rs` | rc.188's cap: `ViewerRateController`, on `viewer_pace` the link's part alone; what a viewer reports, `ViewerFeedback`, whose `store_report` steps D35a's cap and whose `cap` reads it |
 | `agents/roomlerd/src/media_window.rs` | R0's window: `MediaWindow`, `WindowReport`; the frames captured and not encoded (#5036): `Unencoded`, `unencoded`, `dropped`, `avg_ms` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |

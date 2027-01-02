@@ -488,6 +488,9 @@ impl ShellState {
                 "FR-135 R8: FR-59 P6, the measured pipe contradicts the learned ceiling — abandoning it"
             );
         }
+        // FR-167 D35a — `viewer_pace`: the lowest cap paces the capture stage.
+        let (viewers, stage) = (|fps| pipeline.pace_viewers(fps), Some(&self.capture));
+        governor.follow_viewers(report, viewers, target_fps, stage);
         let Some(vw) = viewer_window else {
             return;
         };

@@ -42,7 +42,8 @@ use super::aimd::{AimdController, Cause, Causes, CeilingSource, Congestion, Floo
 use super::encode_pressure::{DownscaleTier, EncodePressure};
 use super::goodput::{GoodputEstimator, GoodputSink};
 use super::pipe::{Basis, MeasuredBy, PathNumber, PathView};
-use super::viewer_rate::{self, ViewerRateController};
+use super::viewer_pace::ViewerPace;
+use super::viewer_rate::{self, ViewerFeedback, ViewerRateController};
 
 /// A bitrate target the pump must apply to the live encoder
 /// (`enc.set_bitrate(bps)`). Emitted at most once per underlying
@@ -318,6 +319,9 @@ pub struct RateGovernor {
     skip_divisor: u32,
     skip_counter: u32,
     frames_skipped_decode: u64,
+    /// FR-167 D35a — `viewer_pace`: the cap paces the capture, and
+    /// `skip_divisor` stays 1.
+    viewer_pace: ViewerPace,
     // Loop 2b (FR-15) — constrained-transport age feedback.
     age_loop: viewer_rate::AgeLoop,
     /// Last viewer age (window avg, learned floor) for the heartbeat.
@@ -624,6 +628,7 @@ impl RateGovernor {
             skip_divisor: 1,
             skip_counter: 0,
             frames_skipped_decode: 0,
+            viewer_pace: ViewerPace::default(),
             age_loop: viewer_rate::AgeLoop::new(),
             last_viewer_age: None,
             last_viewer_arrival: None,
@@ -696,6 +701,74 @@ impl RateGovernor {
             governor.belief.remember(seed_bps, now);
         }
         governor
+    }
+
+    /// FR-167 D35a (#5551) — on the media path `viewer_pace`, the viewers' cap
+    /// paces the capture and no frame is skipped for it (`encode::viewer_pace`).
+    /// Off it, each of the calls below answers what the pump would do anyway.
+    pub fn with_viewer_pace(
+        mut self,
+        paths: &crate::media_paths::MediaPaths,
+        session_id: bson::oid::ObjectId,
+    ) -> Self {
+        if paths.is_new(crate::media_paths::MediaPath::ViewerPace) {
+            self.viewer_pace = ViewerPace::of(session_id);
+        }
+        self
+    }
+
+    /// Each pass that took a frame, after [`Self::tick_viewer_window`]: the lowest of
+    /// this viewer's cap, the link's and the followers' (`Pipeline::pace_viewers`,
+    /// which is read on the path only) paces the capture, through its stage where it
+    /// has one, else through [`Self::ask_at`]. A viewer's cap moves as its report
+    /// arrives (`viewer_pace::Pace`); the link's once a window, by the divisor.
+    pub fn follow_viewers(
+        &mut self,
+        viewer: &ViewerFeedback,
+        followers: impl FnOnce(u32) -> Option<u32>,
+        capture_fps: u32,
+        stage: Option<&crate::capture::stage::Stage>,
+    ) {
+        if !self.viewer_pace.on() {
+            return;
+        }
+        let floor = self.viewer_rate.floor();
+        let decoder = floor.map_or(capture_fps, |floor| viewer.cap(capture_fps, floor));
+        let caps = (decoder, capture_fps / self.viewer_rate.divisor());
+        let followers = || followers(capture_fps);
+        let staged = stage.is_some();
+        let rate = self
+            .viewer_pace
+            .follow(caps, followers, capture_fps, staged);
+        if let Some(stage) = stage {
+            stage.viewer_cap(rate);
+        }
+    }
+
+    /// [`ViewerPace::ask_at`].
+    pub fn ask_at(&self, due: Option<Instant>, now: Instant) -> Option<Instant> {
+        self.viewer_pace.ask_at(due, now)
+    }
+
+    /// [`ViewerPace::took`].
+    pub fn took_frame(&mut self, at: Instant) {
+        self.viewer_pace.took(at);
+    }
+
+    /// The viewers' cap spaces the frames now, so their gaps say nothing about
+    /// this host (FR-119's trial takes none of them).
+    pub fn viewer_paced(&self) -> bool {
+        self.viewer_pace.rate().is_some()
+    }
+
+    /// [`ViewerPace::keepalive`].
+    pub fn viewer_keepalive(&self, base: Duration) -> Duration {
+        self.viewer_pace.keepalive(base)
+    }
+
+    /// The pump's own pace for its grid ([`ViewerPace::under`]).
+    pub fn grid(&self, paced: Option<u32>) -> Option<u32> {
+        self.viewer_pace.under(paced)
     }
 
     /// FR-59 P8 — the remembered rate this session opened at, when the pair
@@ -1947,13 +2020,24 @@ impl RateGovernor {
         // as FR-15's age excess does: an instant, re-open-free byte cut
         // through machinery that already exists.
         let link_over = link_acts && verdict.congested && offered;
+        // FR-167 D35a — on `viewer_pace` the viewer's decoder has a cap of its own,
+        // which its report has stepped by now (`viewer_pace::Pace`).
+        let by_decoder = struggling && !self.viewer_pace.on();
         let own_div = self.viewer_rate.observe(
             reported_fps,
-            struggling || age_over || link_over,
+            by_decoder || age_over || link_over,
             target_fps,
         );
-        let new_div = own_div.max(fold_followers(own_div));
-        let changed = new_div != self.skip_divisor;
+        let paced = self.viewer_pace.window(target_fps / own_div);
+        let own_div = paced.map_or(own_div, |(cap, _)| target_fps.div_ceil(cap));
+        let mut new_div = own_div.max(fold_followers(own_div));
+        let mut changed = new_div != self.skip_divisor;
+        // The cap paces the capture (`follow_viewers`): nothing is left to skip behind
+        // it, and what moved is the cap.
+        if let Some((_, moved)) = paced {
+            new_div = 1;
+            changed = moved;
+        }
         self.skip_divisor = new_div;
         // Feed the AIMD a congestion sample and STOP — deliberately no
         // `take_move` here: consuming the move would mark it applied
@@ -2083,7 +2167,7 @@ impl RateGovernor {
         Some(ViewerWindow {
             reported_fps,
             struggling,
-            cap_fps: self.viewer_rate.cap_fps(),
+            cap_fps: paced.map_or(self.viewer_rate.cap_fps(), |(cap, _)| cap),
             skip_divisor: new_div,
             changed,
             age_ms,
@@ -2529,13 +2613,15 @@ impl RateGovernor {
     /// the least it is charged where it waited at the gate (`encode::charge`):
     /// while the budget acts, its capture interval at the rate it runs at
     /// (FR-112's paced rate while in force, else `target_fps`) times the skip
-    /// divisor. `None` while the budget does not act: the pts is today's.
+    /// divisor, or, on `viewer_pace`, at the viewers' cap where that is lower.
+    /// `None` while the budget does not act: the pts is today's.
     #[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
     pub fn charge_interval(&self, target_fps: u32) -> Option<Duration> {
         if !self.budget_acts() {
             return None;
         }
         let fps = self.paced_software_fps().unwrap_or(target_fps).max(1);
+        let fps = self.viewer_pace.rate().map_or(fps, |cap| cap.min(fps));
         let interval = 1_000_000 / u64::from(fps);
         Some(Duration::from_micros(
             interval.saturating_mul(u64::from(self.skip_divisor.max(1))),
@@ -8485,6 +8571,21 @@ mod tests {
             Some(Duration::from_micros(25_000)),
             "the paced rate"
         );
+    }
+
+    /// FR-167 D35a (#5551) — on `viewer_pace` the capture's interval is the viewers'
+    /// cap's while that is lower, and the charge is bounded by it.
+    #[test]
+    fn on_viewer_pace_the_charge_is_bounded_by_the_capped_interval() {
+        let paths = crate::encode::viewer_pace_cells::paths("viewer_pace");
+        let mut g = gov(Instant::now()).with_viewer_pace(&paths, bson::oid::ObjectId::new());
+        g.note_path_rate(acting(1_500_000, true, 200));
+        let viewer = ViewerFeedback::new();
+        for (cap, us) in [(None, 33_333), (Some(20), 50_000), (None, 33_333)] {
+            g.follow_viewers(&viewer, |_| cap, 30, None);
+            let interval = Some(Duration::from_micros(us));
+            assert_eq!(g.charge_interval(30), interval, "{cap:?}");
+        }
     }
 
     /// FR-148 D51 — the kill switch. `off` and `shadow` are today's paths byte

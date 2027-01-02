@@ -886,7 +886,8 @@ pub(super) async fn run(s: Session) {
         0,
         None,
         Instant::now(),
-    );
+    )
+    .with_viewer_pace(&media_paths, session_id);
     let frames_sent = Arc::new(AtomicU64::new(0));
     let bytes_written = Arc::new(AtomicU64::new(0));
     let send_errors = Arc::new(AtomicU64::new(0));

@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all seventeen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all eighteen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -92,6 +92,11 @@ pub enum MediaPath {
     /// code: `dc_sink`'s park, which ends once nothing is queued, one frame
     /// still on the wire.
     FreshPark,
+    /// FR-167 D35a (#5551) — the viewers' frame-rate cap paces the capture
+    /// (`encode::viewer_pace`), on both DataChannel loops, with a capture stage
+    /// and without. Old code: rc.188's divisor, which drops every second, third…
+    /// frame after the capture, so a cap of 50 at 60 sends 30.
+    ViewerPace,
 }
 
 use MediaPath::*;
@@ -100,7 +105,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 17] = [
+    pub const ALL: [MediaPath; 18] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -118,6 +123,7 @@ impl MediaPath {
         CopyReadback,
         DcPacket,
         FreshPark,
+        ViewerPace,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -140,6 +146,7 @@ impl MediaPath {
             CopyReadback => "copy_readback",
             DcPacket => "dc_packet",
             FreshPark => "fresh_park",
+            ViewerPace => "viewer_pace",
         }
     }
 
@@ -189,7 +196,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for fifteen more.
+    /// which has room for fourteen more after `viewer_pace`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -295,6 +302,14 @@ impl Rules {
     /// sink is unsent (`crate::media_sink::DcSink::wire_empty`). It stands on
     /// `dc_sink`, so its canary is `rc_media_canary=dc_sink,fresh_park`, and
     /// `rc_media_legacy=dc_sink` sends it back too. Nothing stands on it.
+    ///
+    /// FR-167 D35a (#5551) — `viewer_pace` is built and off by default: the
+    /// viewers' cap paces the capture, with no divisor and no skip after it. A
+    /// device turns it on with `rc_media_canary=viewer_pace`. It stands on
+    /// nothing and nothing stands on it: a session with a capture stage paces
+    /// the stage's cadence and one without holds its own asks, and a session on
+    /// `capture_stage` can run without a stage (R4a holds a Mac back, and a
+    /// stage may not start).
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -309,7 +324,8 @@ impl Rules {
             | CrossAdapter.bit()
             | CopyReadback.bit()
             | DcPacket.bit()
-            | FreshPark.bit(),
+            | FreshPark.bit()
+            | ViewerPace.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit(),
     };
 }
@@ -775,6 +791,14 @@ mod tests {
 
     const EVERY: u32 = (1 << MediaPath::ALL.len()) - 1;
 
+    /// The lists the two walks below take: those with an even number of names.
+    /// Any seventeen of the eighteen are in them in every combination, for half
+    /// the lists. Not on more threads: the tests beside them pace links in real
+    /// time.
+    fn even_lists() -> impl Iterator<Item = u32> {
+        (0..=EVERY).filter(|mask| mask.count_ones() % 2 == 0)
+    }
+
     fn subset(mask: u32) -> Vec<MediaPath> {
         MediaPath::ALL
             .into_iter()
@@ -782,7 +806,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is seventeen whole names, each one way round, and none is a
+    /// The vocabulary is eighteen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -1026,6 +1050,68 @@ mod tests {
         assert_eq!(s.canary, vec![DcSink]);
         assert_eq!(s.refused_wire(), vec!["fresh_park:legacy"]);
         assert!(s.implied.is_empty(), "nothing stands on fresh_park");
+    }
+
+    /// FR-167 D35a (#5551) — the viewer's cap pacing the capture is a media path,
+    /// `viewer_pace`: built, off by default, on by a canary that names it whole,
+    /// and sent back by `rc_media_legacy`. It stands on nothing and nothing
+    /// stands on it, so either key moves it alone. An agent before it knows no
+    /// such name: it reports the entry unknown and runs its defaults, which is
+    /// what this test read on that agent's code.
+    #[test]
+    fn viewer_pace_is_built_and_off_and_moves_alone() {
+        let asked = parse(Some("viewer_pace"));
+        assert_eq!(asked.unknown, Vec::<String>::new(), "a path of this build");
+        let pace = asked.paths[0];
+        assert!(MediaPath::ALL.contains(&pace) && pace.wire() == "viewer_pace");
+        assert!(pace.built() && !pace.new_by_default());
+        let d = MediaPaths::default();
+        assert!(!d.is_new(pace) && !d.new_wire().contains(&"viewer_pace"));
+        for not_it in ["viewer", "pace", "viewer_pace_v2", "VIEWER_PACE"] {
+            assert_eq!(MediaPath::from_wire(not_it), None, "{not_it}");
+        }
+        assert_eq!(pace.requires().count(), 0);
+        assert!(pace.needed_by().is_empty());
+
+        let on = resolve(&Entries::default(), &asked);
+        assert!(on.is_new(pace) && on.canary() == [pace] && on.any_key());
+        assert!(on.refused_wire().is_empty() && on.brought.is_empty());
+        assert!(on.new_wire().contains(&"viewer_pace"));
+
+        let killed = resolve(&asked, &asked);
+        assert!(!killed.is_new(pace) && killed.canary().is_empty());
+        assert_eq!(killed.refused_wire(), vec!["viewer_pace:legacy"]);
+        assert_eq!(killed.legacy_wire(), vec!["viewer_pace"]);
+        for p in MediaPath::ALL.into_iter().filter(|p| *p != pace) {
+            assert_eq!(on.is_new(p), d.is_new(p), "{p}: the canary moves it alone");
+            assert_eq!(killed.is_new(p), d.is_new(p), "{p}: so does the kill");
+        }
+    }
+
+    /// Every name of this build is known wherever a list of names is kept: the
+    /// check a push and `roomler config set` go through takes it, alone and with
+    /// all the others; what passed reads back as the paths; the plan's `new`
+    /// names it on a session that runs it; and a path with new code has its row
+    /// in the document's table (`docs/rc-media-pipeline.md` §2).
+    #[test]
+    fn every_name_is_known_wherever_a_list_of_names_is_kept() {
+        use roomler_ai_remote_control::models::check_media_path_list;
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/rc-media-pipeline.md");
+        let docs = std::fs::read_to_string(&docs).expect("the document");
+        let all_new = MediaPaths {
+            old: 0,
+            ..MediaPaths::default()
+        };
+        for p in MediaPath::ALL {
+            assert_eq!(check_media_path_list(p.wire()), Ok(()), "{p}");
+            assert!(all_new.new_wire().contains(&p.wire()), "{p}: the plan");
+            let row = format!("\n| `{p}` | ");
+            assert_eq!(docs.matches(&row).count(), usize::from(p.built()), "{p}");
+        }
+        let all = MediaPath::ALL.map(MediaPath::wire).join(",");
+        assert_eq!(check_media_path_list(&all), Ok(()));
+        assert_eq!(parse(Some(&all)).paths, MediaPath::ALL.to_vec());
     }
 
     /// FR-167 R5 PR 2 (#4987, the hub's condition 5) — `zero_copy_shared` is
@@ -1479,7 +1565,7 @@ mod tests {
     }
 
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
-    /// names no `one_clock` (every subset of the other sixteen as the canary
+    /// names no `one_clock` (every even subset of the other seventeen as the canary
     /// against no legacy, and as the legacy against no canary and against
     /// R12's canary) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths
@@ -1533,7 +1619,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         };
-        for mask in 0u32..=EVERY {
+        for mask in even_lists() {
             if mask & OneClock.bit() != 0 {
                 continue;
             }
@@ -1673,10 +1759,11 @@ mod tests {
     /// every path built and on, one where a path flips before the paths it
     /// stands on, and one where `high_refresh` flips with the three under it
     /// and `one_clock` does not, so it brings `one_clock` by its default,
-    /// FR-167 D34): every legacy subset of the seventeen, against no canary, each
-    /// single canary entry, and every canary subset against no legacy. About
-    /// twelve million sessions since D37's seventeenth name (5 builds × 131,072
-    /// subsets × 19 lists), each held to the rules.
+    /// FR-167 D34): every legacy subset of an even number of the eighteen
+    /// ([`even_lists`]), against no canary, each single canary entry, and every
+    /// such canary subset against no legacy. About thirteen million sessions
+    /// since D35a's eighteenth name (5 builds × 131,072 subsets × 20 lists),
+    /// each held to the rules.
     #[test]
     fn every_combination_keeps_the_rules() {
         let builds = [
@@ -1872,7 +1959,7 @@ mod tests {
                 }
             }
         };
-        for mask in 0u32..=EVERY {
+        for mask in even_lists() {
             let legacy = subset(mask);
             check(&legacy, &[]);
             for c in MediaPath::ALL {

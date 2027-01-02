@@ -408,8 +408,10 @@ impl ShellHooks for FfmpegHooks {
         }
         self.fps_step(st);
         // FR-119 P2b-2 — a trial judges every real frame that left the
-        // encoder, at its capture time and with its encode time.
+        // encoder, at its capture time and with its encode time; none that the
+        // viewers' cap spaced (FR-167 D35a), whose gaps say nothing of the host.
         if ev.real
+            && !st.controller.governor.viewer_paced()
             && let Some(state) = self.fps_state.as_mut()
             && let Some((class, verdict)) = state.frame(ev.capture_us, ev.encode_us)
         {

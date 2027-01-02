@@ -951,7 +951,7 @@ impl SessionController {
         };
         let stage = StageFields {
             target,
-            keepalive: IDLE_KEEPALIVE,
+            keepalive: self.governor.viewer_keepalive(IDLE_KEEPALIVE),
             chroma: if s.cell_444 {
                 ChromaFormat::Yuv444
             } else {
@@ -963,7 +963,7 @@ impl SessionController {
             drain_until: draining.then(|| self.governor.drain_until()).flatten(),
             rate_adopt_after: self.rate.adopt_after(self.constrained),
             gate_hold,
-            paced: self.law_paced_fps(s).is_some(),
+            paced: self.governor.grid(self.law_paced_fps(s)).is_some(),
             open_fps: s.target_fps,
             swap_fps: s.want_fps,
             replace_bps,
@@ -1293,6 +1293,77 @@ mod tests {
             }
         }
         (c, at, live)
+    }
+
+    /// FR-167 D35a (#5551) — the encode stage's plan with the viewer's cap at 12
+    /// of 60. Off, it is rc.188's divisor and the 60 ms keepalive. Under
+    /// `viewer_pace` the plan skips nothing, since the capture runs at the cap,
+    /// and the keepalive waits for two of its frames.
+    #[test]
+    fn under_viewer_pace_the_plan_skips_nothing_and_its_keepalive_waits() {
+        let planned = |canary: &str| {
+            let t0 = Instant::now();
+            let paths = crate::encode::viewer_pace_cells::paths(canary);
+            let gov = RateGovernor::new(60, 6, Default::default(), 0, None, t0)
+                .with_viewer_pace(&paths, bson::oid::ObjectId::new());
+            let mut c = SessionController::new(gov, knobs(), false, true, None);
+            let s = SessionFacts {
+                target_fps: 60,
+                want_fps: 60,
+                ..session()
+            };
+            let at = t0 + Duration::from_secs(1);
+            // A viewer that falls behind until no cap is lower.
+            let viewer = crate::encode::viewer_rate::ViewerFeedback::new();
+            for decoded in [22, 20, 5] {
+                c.governor.follow_viewers(&viewer, |_| None, 60, None);
+                viewer.store_report(crate::encode::viewer_rate::pack_report(decoded, true));
+            }
+            c.governor.follow_viewers(&viewer, |_| None, 60, None);
+            let says = || viewer.take_report();
+            let window =
+                c.governor
+                    .tick_viewer_window(at, 60, says, || 0, || 0, false, |own| own, 0);
+            assert_eq!(window.map(|w| w.cap_fps), Some(12));
+            let plan = c.produce(&s, dims(TargetResolution::Native), false, at);
+            (plan.stage.skip_divisor, plan.stage.keepalive)
+        };
+        assert_eq!(planned("none"), (5, IDLE_KEEPALIVE));
+        assert_eq!(planned("viewer_pace"), (1, Duration::from_secs(2) / 12));
+    }
+
+    /// FR-167 D35a (#5551) — one clock for the encode stage: its plan tells it to
+    /// keep a slow encoder's own pace, here 40 of 60, while the viewers' cap is not
+    /// lower, and to leave the clock to the capture while it is.
+    #[test]
+    fn under_viewer_pace_the_plan_s_pace_gives_way_to_a_lower_cap() {
+        let paced = |canary: &str, cap: Option<u32>| {
+            let t0 = Instant::now();
+            let paths = crate::encode::viewer_pace_cells::paths(canary);
+            let gov = RateGovernor::new(60, 6, Default::default(), 0, None, t0)
+                .with_viewer_pace(&paths, bson::oid::ObjectId::new());
+            let mut c = SessionController::new(gov, knobs(), false, true, None);
+            assert_eq!(c.governor.pace_software(25.0, 60), Some(40));
+            let viewer = crate::encode::viewer_rate::ViewerFeedback::new();
+            c.governor.follow_viewers(&viewer, |_| cap, 60, None);
+            let s = SessionFacts {
+                target_fps: 60,
+                want_fps: 60,
+                law: RateLaw::Vp9 {
+                    quality: 2,
+                    sw_tier: true,
+                    chroma444: false,
+                },
+                ..session()
+            };
+            let at = t0 + Duration::from_secs(1);
+            let plan = c.produce(&s, dims(TargetResolution::Native), false, at);
+            plan.stage.paced
+        };
+        assert!(paced("none", Some(20)), "off the path the pace stands");
+        assert!(paced("viewer_pace", None));
+        assert!(paced("viewer_pace", Some(50)), "the encoder's 40 is lower");
+        assert!(!paced("viewer_pace", Some(20)), "the viewers' 20 is lower");
     }
 
     /// Design §4 (FR-70 M3a.2's half left to M3b): a dims replacement the plan

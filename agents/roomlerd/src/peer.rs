@@ -4516,7 +4516,8 @@ async fn media_pump_vp9_444_dc(
         0,
         None,
         std::time::Instant::now(),
-    );
+    )
+    .with_viewer_pace(&media_paths, session_id);
     {
         let mut lane = lanes.lane(&video_bytes_dc, &pc, chunk_framing); // FR-148 P4b-3
         let frames_sent = frames_sent.clone();
@@ -4766,10 +4767,11 @@ async fn media_pump_vp9_444_dc(
         // at the rate it sustains instead of a ragged mix of 16 and 33 ms gaps.
         // Slots run from consumption, so an encode longer than the interval
         // degrades to the natural cadence, never a burst. Never below 30, the
-        // pace 0.4.141 ran at (`paced_software_fps`).
-        let paced = governor.paced_software_fps();
+        // pace 0.4.141 ran at (`paced_software_fps`). FR-167 D35a: nor sooner
+        // than the viewers' cap asks, on `viewer_pace`.
+        let paced = governor.grid(governor.paced_software_fps());
         let now = std::time::Instant::now();
-        if let Some(due) = pace_grid.ahead(paced, now) {
+        if let Some(due) = governor.ask_at(pace_grid.ahead(paced, now), now) {
             tokio::time::sleep(due - now).await;
         }
         pace_grid.took(paced, std::time::Instant::now());
@@ -4788,6 +4790,7 @@ async fn media_pump_vp9_444_dc(
                     w.on_real_frame();
                 }
                 last_capture_at = std::time::Instant::now();
+                governor.took_frame(last_capture_at);
                 capture_wait.on_frame();
                 empty_guard.on_frame();
                 // #3423 — and a viewer that joins from now on hears no stale notice.
@@ -4823,7 +4826,7 @@ async fn media_pump_vp9_444_dc(
                     tokio::task::yield_now().await;
                     continue;
                 }
-                if last_capture_at.elapsed() >= IDLE_KEEPALIVE {
+                if last_capture_at.elapsed() >= governor.viewer_keepalive(IDLE_KEEPALIVE) {
                     if let Some(ref f) = last_good_frame {
                         last_capture_at = std::time::Instant::now();
                         if let Some(w) = media_window.as_mut() {
@@ -5160,7 +5163,7 @@ async fn media_pump_vp9_444_dc(
         // viewer can decode. Keyframes are never skipped. P5 (in the fold
         // closure) — floor: fold every follower's decode report in, take
         // the max divisor, and step the spill gate (see media_share).
-        if let Some(vw) = governor.tick_viewer_window(
+        let viewer_window = governor.tick_viewer_window(
             std::time::Instant::now(),
             target_fps,
             || viewer_report.take_report(),
@@ -5176,11 +5179,16 @@ async fn media_pump_vp9_444_dc(
             constrained_transport,
             |own_div| pipeline.step_viewer_windows(own_div, target_fps),
             bytes_written.load(std::sync::atomic::Ordering::Relaxed),
-        ) && (vw.changed
-            || vw.struggling
-            || vw.age_over
-            || vw.link_congested
-            || vw.drain_for_ms.is_some())
+        );
+        // FR-167 D35a — on `viewer_pace` the lowest cap paces the capture, each pass.
+        let viewers = |fps| pipeline.pace_viewers(fps);
+        governor.follow_viewers(&viewer_report, viewers, target_fps, None);
+        if let Some(vw) = viewer_window
+            && (vw.changed
+                || vw.struggling
+                || vw.age_over
+                || vw.link_congested
+                || vw.drain_for_ms.is_some())
         {
             info!(
                 %session_id,
@@ -7657,7 +7665,8 @@ async fn media_pump_ffmpeg_dc(
         rate_hi_bps,
         &pair_memory.plan(),
         std::time::Instant::now(),
-    );
+    )
+    .with_viewer_pace(&media_paths, session_id);
     if let Some(seed_bps) = governor.open_seed_bps() {
         info!(
             %session_id,
@@ -8920,9 +8929,9 @@ async fn media_pump_ffmpeg_dc(
         if let Some(s) = stage.as_ref() {
             s.pace(governor.paced_fps());
         }
-        let paced = governor.paced_fps();
+        let paced = governor.grid(governor.paced_fps());
         let now = std::time::Instant::now();
-        if let Some(due) = pace_grid.ahead(paced, now) {
+        if let Some(due) = governor.ask_at(pace_grid.ahead(paced, now), now) {
             // FR-65 — at a paced 2 fps this is ~500 ms of a single pass.
             // Timed AND excluded from `work_us` (see `encode::stall`): it
             // is the loop idling on purpose, exactly like a capture wait,
@@ -8970,6 +8979,7 @@ async fn media_pump_ffmpeg_dc(
                 crate::session_idle::note_frame(&arc);
                 last_capture_at = std::time::Instant::now();
                 frame_captured_at = Some(last_capture_at);
+                governor.took_frame(last_capture_at);
                 capture_wait.on_frame();
                 empty_guard.on_frame();
                 // #3423 — and a viewer that joins from now on hears no stale notice.
@@ -9058,7 +9068,7 @@ async fn media_pump_ffmpeg_dc(
                     PassWatch::stop(t, &mut poll_us);
                     continue;
                 }
-                if last_capture_at.elapsed() >= IDLE_KEEPALIVE
+                if last_capture_at.elapsed() >= governor.viewer_keepalive(IDLE_KEEPALIVE)
                     && let Some(ref f) = last_good_frame
                 {
                     last_capture_at = std::time::Instant::now();
@@ -10017,16 +10027,10 @@ async fn media_pump_ffmpeg_dc(
             encoder_dims = None;
         }
 
-        // rc.188 — viewer-rate fps cap. Once a second, fold the browser's
-        // measured decode report (`rc:decodestat`: decoded fps + a struggling
-        // bit) into a send-fps cap and derive the frame-skip divisor; then drop
-        // (divisor-1) of every `divisor` delta frames so the agent stops sending
-        // faster than the viewer can decode (breaking the backlog→IDR→heavier-
-        // decode freeze spiral). Keyframes are never skipped. No-op at divisor 1.
-        // P5 (inside the fold closure) — the shared stream paces to the
-        // SLOWEST viewer: fold every follower's decode report in and take
-        // the max divisor. Also steps the spill gate (a sustained large
-        // deviation detaches the most deviant follower to its own encoder).
+        // rc.188 — the viewer-rate fps cap, once a second, from the browser's decode
+        // report: (divisor-1) of every `divisor` delta frames are dropped, or the cap
+        // paces the capture, each pass (`follow_viewers`). P5 — the shared stream runs
+        // at its SLOWEST viewer's (the fold closure, which steps the spill gate too).
         // FR-71 T1a — hand the governor this PASS's sender-side facts, every
         // pass, before it folds the viewer's report; it adds the passes up into
         // the window (FR-119 P2b-8), so the plane verdict reads both sides of
@@ -10104,6 +10108,8 @@ async fn media_pump_ffmpeg_dc(
             }
             pair_memory.window(&governor, constrained);
         }
+        let viewers = |fps| pipeline.pace_viewers(fps);
+        governor.follow_viewers(&viewer_report, viewers, target_fps, stage.as_ref());
         if let Some(vw) = viewer_window
             && (vw.changed
                 || vw.struggling
@@ -10465,10 +10471,12 @@ async fn media_pump_ffmpeg_dc(
         // FR-119 P2b-2 — a trial judges every real frame that left the
         // encoder, at its capture time and with its encode time: only an
         // encoder that cannot keep up fails it (a keepalive re-encode is no
-        // frame). The state has taken a verdict into account by the time it
+        // frame, and one the viewers' cap spaced says nothing of the host,
+        // FR-167 D35a). The state has taken a verdict into account by the time it
         // returns one; persisting it runs off the runtime, next to the probe
         // cache.
         if is_real_frame
+            && !governor.viewer_paced()
             && let Some(state) = fps_state.as_mut()
             && let Some((class, verdict)) = state.frame(frame.monotonic_us, frame_encode_us)
         {

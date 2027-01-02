@@ -22,18 +22,24 @@
 //! oscillate).
 //!
 //! The pump converts the cap into the existing frame-skip divisor
-//! (`ceil(capture_fps / cap_fps)`, keyframes never skipped), so the agent
-//! SETTLES at the viewer's real sustainable fps. During a sustained window-drag
-//! the viewer struggles every window → the cap holds → smooth reduced fps;
-//! motion stops → it recovers. Because the divisor quantises (caps 31..60 all
-//! map to 30 fps until the cap reaches capture_fps exactly), active use naturally
-//! parks at the reduced rate and only climbs back to full fps after a long idle.
+//! (`ceil(capture_fps / cap_fps)`, keyframes never skipped), so caps of 31 to 59
+//! all send 30 of 60. Since P6 made the climb fast, the cap does not settle
+//! against a viewer with a fixed limit: every six windows or so it is back at the
+//! full rate, the viewer struggles, and it falls again.
+//!
+//! FR-167 D35a — on the media path `viewer_pace` the cap paces the capture
+//! ([`super::viewer_pace`]), so each of its steps is in the picture. There a
+//! viewer's decoder has a cap of its own, stepped by its reports as they arrive
+//! ([`super::viewer_pace::Pace`]), and this controller keeps what it does for the
+//! link.
 //!
 //! Pure (no webrtc / capture / ffmpeg types) → unit-tests on the default
 //! `cargo test --lib`. The pump features are what USE it, hence the dead_code
 //! allow on the signalling-only build (mirrors `aimd` / `encode_pressure`).
 
 use tunnel_core::env::node_env;
+
+use super::viewer_pace::Pace;
 
 fn env_u32(suffix: &str, default: u32) -> u32 {
     node_env(suffix)
@@ -215,6 +221,11 @@ impl ViewerRateController {
     pub fn cap_fps(&self) -> u32 {
         self.cap_fps
     }
+
+    /// The lowest cap; `None` with the whole loop switched off (`VIEWER_RATE=0`).
+    pub fn floor(&self) -> Option<u32> {
+        self.enabled.then_some(self.min_fps)
+    }
 }
 
 /// Bit set in the packed report atomic when the viewer flagged a decode backlog
@@ -381,6 +392,8 @@ pub struct ViewerFeedback {
     /// transport.
     /// Read, never taken: it carries its own age.
     pub leg: crate::session_carrier::ViewerLeg,
+    /// FR-167 D35a — on `viewer_pace`, this viewer's own cap ([`Self::cap`]).
+    pace: std::sync::Mutex<Option<Pace>>,
 }
 
 impl ViewerFeedback {
@@ -388,10 +401,28 @@ impl ViewerFeedback {
         Self::default()
     }
 
-    /// Overwrite the decode report (see [`pack_report`]).
+    /// Overwrite the decode report (see [`pack_report`]). On `viewer_pace` it
+    /// steps this viewer's cap first, as it arrives.
     pub fn store_report(&self, packed: u32) {
+        if let Some(pace) = self.pace().as_mut() {
+            let (fps, struggling) = unpack_report(packed);
+            pace.report(fps, struggling);
+        }
         self.report
             .store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// FR-167 D35a (`viewer_pace`) — the most frames a second this viewer's
+    /// decoder is to get of a capture at `capture_fps`, no lower than `floor`. Its
+    /// reports step it from the first call on.
+    pub fn cap(&self, capture_fps: u32, floor: u32) -> u32 {
+        self.pace()
+            .get_or_insert_with(|| Pace::new(capture_fps, floor))
+            .at(capture_fps, floor)
+    }
+
+    fn pace(&self) -> std::sync::MutexGuard<'_, Option<Pace>> {
+        self.pace.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Consume the decode report, leaving "no signal" behind.
