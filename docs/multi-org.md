@@ -996,8 +996,8 @@ side now lets go of the other within seconds:
     (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:26`), so the
     spill comes 4 to 5 s after it. ICE reads `Disconnected` 5 s after the last
     packet it received, on a check loop that ticks every 200 ms, connected
-    too (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:354`,
-    `:807-810`): 5 to 5.2 s after the viewer's end, up to 1.2 s after the
+    too (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:360`,
+    `:835-838`): 5 to 5.2 s after the viewer's end, up to 1.2 s after the
     spill. A peer that falls inside the grace holds the session as above. One
     that stays `Connected` through it is on a path slow but alive, and gets the
     pump of its own that a spill is for, 2 s later than before.

@@ -45,7 +45,7 @@ indexed by `session_id`) — the only structured per-session record and the shad
    (`queue_max_age` 100 ms, `crates/tunnel-core/src/transport/derp.rs:64–77`). The rc.319
    interface filter (`peer.rs:362`, `is_overlay_iface` :9289) is a **no-op on Windows** — webrtc-util
    reports every adapter with name `""` (`webrtc-util-0.10.0/src/ifaces/ffi/windows/mod.rs:331–348`)
-   — and misses macOS `utunN`; srflx (`agent_gather.rs:852–886`) and remote candidates
+   — and misses macOS `utunN`; srflx (`agent_gather.rs:857–891`) and remote candidates
    (`peer.rs:1349–1399`) are never filtered; host↔host type-preference wins whenever it connects.
    #1237 is the same class: "any interface other than ours" (`tun.rs:2515–2560`).
 
@@ -229,13 +229,13 @@ before B2: done in #4061).
 `overlay_ice_candidates` (env `ROOMLERD_ICE_OVERLAY_CANDIDATES`; ON restores today):
 
 1. **Own-adapter `ip_filter` at gather** — `SettingEngine::set_ip_filter` next to `peer.rs:362`
-   (`vendored/webrtc/src/api/setting_engine/mod.rs:223–225`, evaluated per address in
+   (`vendored/webrtc/src/api/setting_engine/mod.rs:226–228`, evaluated per address in
    `webrtc-ice/src/util/mod.rs:190–193`) with the addresses **on our own adapters**, not a CIDR:
    `if_addrs::get_if_addrs()` filtered by `is_overlay_iface(name)` on Windows/Linux, plus LocalAPI
    `status().overlay_ip/ip6` (`localapi/src/lib.rs:201–205`) for macOS `utunN`. An ISP CGNAT
    address lives on the physical NIC and is never dropped — this retires the objection at
    `peer.rs:358–361`.
-2. **srflx**: the mapped address bypasses every filter (`agent_gather.rs:852–886`) — a 3-line
+2. **srflx**: the mapped address bypasses every filter (`agent_gather.rs:857–891`) — a 3-line
    addition to the already-forked webrtc-ice (`webrtc-ice.patch`, `--regen`) applying `ip_filter`
    to `xoraddr.ip` at :744, plus a belt at the signaling hop `peer.rs:762–778`.
 3. **Remote candidates** in `add_remote_candidate` (`peer.rs:2032–2102`), after mDNS resolution:

@@ -1900,7 +1900,7 @@ its relayed address, which is UDP whatever carries the allocation to the TURN se
 the pair alone cannot tell TURN over UDP from TURN over TCP or TLS. The vendored
 webrtc-ice stamps each relay candidate it gathers with its TURN URL's transport and
 scheme (`Candidate::relay_transport`, `crates/vendored/webrtc-ice/src/candidate/mod.rs:95`,
-stamped at `crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1166`), and the vendored
+stamped at `crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1177`), and the vendored
 webrtc hands the stamp over with the selected pair
 (`RTCIceCandidatePair::local_relay_transport`,
 `crates/vendored/webrtc/src/ice_transport/ice_candidate_pair.rs:58`), both on the read
@@ -1910,7 +1910,7 @@ the carrier line makes and on the pair the selection's change handler is given
 | The nominated pair's local candidate | `relay_transport` |
 |---|---|
 | a relay allocated over `turn:…?transport=udp` | `udp` |
-| a relay allocated over `turn:…?transport=tcp` | `tcp`. The fork gathers none today: it refuses the URL (`agent_gather.rs:1053`) |
+| a relay allocated over `turn:…?transport=tcp` | `tcp`. The fork gathers none today: it refuses the URL (`agent_gather.rs:1064`) |
 | a relay allocated over `turns:…?transport=tcp`, TLS over TCP (`tcp_turn_conn`) | `tls` |
 | host, srflx or prflx | `none`: no allocation of the agent's carries the pair, though the browser's relay may |
 | a relay without a stamp, a relay over a URL pair the fork does not gather (TURN over DTLS), or a type webrtc-rs could not name | `unknown`, never a guess |
@@ -5775,7 +5775,7 @@ due (`:1072-1077`).
 
 **What the read costs.** `RTCIceTransport::get_selected_candidate_pair`
 (`crates/vendored/webrtc/src/ice_transport/mod.rs:88`) locks the gatherer's agent slot, a tokio
-mutex, only to clone the agent's `Arc` (`crates/vendored/webrtc/src/ice_transport/ice_gatherer.rs:303-306`).
+mutex, only to clone the agent's `Arc` (`crates/vendored/webrtc/src/ice_transport/ice_gatherer.rs:305-308`).
 It then loads the selected pair from an `ArcSwapOption`
 (`crates/vendored/webrtc-ice/src/agent/agent_transport.rs:109-111`) and builds the pair from its
 two candidates' fields. It takes no lock the ICE agent holds, walks no stats and waits on no
