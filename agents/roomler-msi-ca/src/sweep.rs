@@ -484,7 +484,9 @@ mod tests {
         sweep(&pc, &plan(false));
         assert_eq!(*pc.entries.borrow(), machines);
         assert_eq!(*pc.looked.borrow(), Vec::<String>::new());
-        assert_eq!(pc.asked.borrow()[0].0, "HKLM");
+        let asked = pc.asked.borrow();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, "HKLM");
     }
 
     /// #5356 — after the machine's package is gone, nobody who is signed in has an entry of

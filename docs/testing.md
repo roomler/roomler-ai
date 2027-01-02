@@ -865,7 +865,8 @@ file back. The entry that starts the desktop app at the sign-in is watched throu
 **The desktop app after an uninstall (#5356).** The first step of the job `windows-held-files`,
 `scripts/installer-smoke/desktop-app.ps1`, puts a stand-in with the app's name into the folder of each package, runs
 it, and gives it an entry for the sign-in and a firewall rule. A repair has to leave all of it and an uninstall none,
-while another install's app, which runs from another folder, and its rule stay.
+while another install's app, which runs from another folder, and its rule stay. The entry of a removed install, which
+names the app in a folder where nothing of Roomler is left, goes with the whole-computer package.
 
 **An uninstall and a repair as a signed-in person (#5633, #5631, #5356).** The job `windows-signed-in` runs after the
 main Windows job. Its accounts are no administrators and have a session of their own, by Remote Desktop from the
