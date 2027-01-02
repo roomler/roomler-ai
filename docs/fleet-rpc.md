@@ -924,7 +924,7 @@ spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:853`).
 
 | # | Gate | Refusal | Rows written | Anchor |
 |---|---|---|---|---|
-| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4108` |
+| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4113` |
 | 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:946` |
 | 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:98`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:117`) | `:964` |
 | 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:101`), the bulk route's page | `too_many_targets` | one | `:980` |
@@ -1034,7 +1034,7 @@ only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the
 words on its system socket only: the person socket's `person_view` drops them
-from every row (`crates/localapi/src/lib.rs:4164`), so `roomler devices` run
+from every row (`crates/localapi/src/lib.rs:4169`), so `roomler devices` run
 by the person at a flagged device lists no peer's live work.
 
 ### Using it
@@ -1051,7 +1051,7 @@ the pin reads `refused (up_to_date): this device already runs …` (7d), and was
 sent nothing. The exit status is 1 unless every target was pushed, so a release
 script that pins the fleet reads `--json` and takes `up_to_date` as current, not
 as a failure. Targets go to the server as typed; a
-dashboard display name is not translated (`agents/roomler-cli/src/localclient.rs:1093`).
+dashboard display name is not translated (`agents/roomler-cli/src/localclient.rs:1104`).
 
 Turning it on:
 

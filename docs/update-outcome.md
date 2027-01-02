@@ -334,7 +334,7 @@ held and nothing made to fail, ends with the same service and nothing for the wa
 ## 4. The eight words
 
 The daemon reports the record as `NodeStatus.last_install`
-(`crates/localapi/src/lib.rs:510`), a `LastInstallStatus` (`:644`) whose
+(`crates/localapi/src/lib.rs:515`), a `LastInstallStatus` (`:649`) whose
 `status` is one of eight words — the six a record can hold, spelled exactly
 as the file and the watcher's `post-install verdict:` stdout line spell them so
 one grep finds all three surfaces (locked by
@@ -372,12 +372,12 @@ the devices page shows what it showed and `roomler status` on the device gives t
 checks do is in
 [installation.md](installation.md#a-program-that-holds-our-file-through-the-update-5122).
 
-The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:722`): the
+The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:727`): the
 watcher has 10 min on the installer and 10 more on a Windows wedge retry, and
 writes its verdict then. What follows is bounded too, 2 min settling the
 service and about 16 more when the install left none, or 10 when it left the
 wrong mode (§3), but the verdict is on disk before it, so no watcher writes one for an `InProgress` older than
-that (`never_reported`, `:732`).
+that (`never_reported`, `:737`).
 
 > ⚠️ **Three states must stay apart, and they do by construction.** A daemon
 > that predates the field sends no `last_install` key, and the CLI prints
@@ -468,8 +468,8 @@ $ roomler status
   status` (fleet RPC, `docs/fleet-rpc.md`), or `roomler status --json` and read
   `.last_install`. The line sits right under `version` — the record and the
   binary it produced, together — and is printed only when the daemon reports
-  the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2579`;
-  the sentence per word, `last_install_line`, `:3015`).
+  the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2596`;
+  the sentence per word, `last_install_line`, `:3032`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2618`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4896`). `journalctl -u

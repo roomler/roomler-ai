@@ -746,11 +746,11 @@ does instead:
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
-  ([`lib.rs:135`](../crates/localapi/src/lib.rs#L135)), parsed from
+  ([`lib.rs:140`](../crates/localapi/src/lib.rs#L140)), parsed from
   `firewall-cmd --info-zone` ([`hostfw.rs:45`](../crates/tunnel-core/src/overlay/hostfw.rs#L45))
   or `ufw status verbose` ([`hostfw.rs:130`](../crates/tunnel-core/src/overlay/hostfw.rs#L130)).
 - `roomler status` prints it only when the firewall limits what a mesh peer
-  reaches ([`localclient.rs:3272`](../agents/roomler-cli/src/localclient.rs#L3272)):
+  reaches ([`localclient.rs:3289`](../agents/roomler-cli/src/localclient.rs#L3289)):
 
   ```text
     host fw     firewalld has roomler0 in no zone, so the default zone public applies: mesh peers reach only dhcpv6-client, ssh here
@@ -2644,7 +2644,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
   `localapi_state.rs:615`, from `agents/roomlerd/src/app.rs:5729`); the
   constructor without one is test-only.
-- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1113`) is
+- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1118`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
   (`agents/roomlerd/src/signaling.rs:1152`); the server's last frame came at most
@@ -2664,7 +2664,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   so by its label the next org to take it was shown the left org's peers.
 - **What reads it.** `roomler peers` prints the rows as it always did, then one
   line per org whose socket is down and which columns are live
-  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3446`):
+  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3463`):
 
   ```
     control plane unreachable (lost 12m ago): peers listed from what this device's mesh still holds.

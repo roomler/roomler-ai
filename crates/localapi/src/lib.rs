@@ -48,6 +48,11 @@ pub use dns_health::{
     DnsProbeStatus, DnsUnreachedReason, LegacyDns,
 };
 
+// #3473 (FR-171) — the new daemon's status while another process still holds
+// the local pipe: the second pipe, and the look that asks it.
+mod held_pipe;
+pub use held_pipe::{StatusFound, find_status, held_words};
+
 /// How this node currently reaches a peer — the Tailscale-style connection
 /// type shown per device in the UI. `Tunnel` is the userspace SOCKS/forward
 /// path (used when a corp full-tunnel VPN captures the overlay's routes);
@@ -5116,7 +5121,19 @@ async fn serve_windows(
     shutdown: watch::Receiver<bool>,
     pipe_pool: u32,
 ) -> std::io::Result<()> {
-    serve_windows_at(LOCALAPI_PIPE_NAME, state, shutdown, pipe_pool).await
+    let second = Some(held_pipe::SecondPipe::of_the_daemon());
+    serve_windows_with(LOCALAPI_PIPE_NAME, state, shutdown, pipe_pool, second).await
+}
+
+/// [`serve_windows_with`] with no second pipe.
+#[cfg(all(windows, test))]
+pub(crate) async fn serve_windows_at(
+    pipe_name: &str,
+    state: Arc<dyn LocalApiState>,
+    shutdown: watch::Receiver<bool>,
+    pipe_pool: u32,
+) -> std::io::Result<()> {
+    serve_windows_with(pipe_name, state, shutdown, pipe_pool, None).await
 }
 
 /// #3473 — how soon a refused pipe name is asked for again, `refused` after the
@@ -5155,12 +5172,16 @@ const PIPE_BIND_LATER: std::time::Duration = std::time::Duration::from_secs(30);
 /// kill switch); with N, up to N clients can open back-to-back and each
 /// accept task re-creates its own instance after handing the connected one
 /// off.
+///
+/// While the name is another process's, the status is answered on `second`
+/// (`held_pipe.rs`, #3473).
 #[cfg(windows)]
-pub(crate) async fn serve_windows_at(
+pub(crate) async fn serve_windows_with(
     pipe_name: &str,
     state: Arc<dyn LocalApiState>,
     mut shutdown: watch::Receiver<bool>,
     pipe_pool: u32,
+    mut second: Option<held_pipe::SecondPipe>,
 ) -> std::io::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -5181,6 +5202,7 @@ pub(crate) async fn serve_windows_at(
     // SAFETY: `security.as_ptr()` stays valid for the lifetime of `security`,
     // which outlives every create call below.
     let mut refused: Option<tokio::time::Instant> = None;
+    let mut beside = None;
     let first = loop {
         match unsafe {
             ServerOptions::new()
@@ -5202,7 +5224,10 @@ pub(crate) async fn serve_windows_at(
                         "localapi: pipe bind failed — another process may hold the pipe; retrying {again}"
                     );
                 }
-                refused.get_or_insert_with(tokio::time::Instant::now);
+                let since = *refused.get_or_insert_with(tokio::time::Instant::now);
+                if let Some(second) = second.take_if(|s| s.is_due(since.elapsed())) {
+                    beside = Some(second.begin(state.clone()));
+                }
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => {
@@ -5213,6 +5238,10 @@ pub(crate) async fn serve_windows_at(
             }
         }
     };
+
+    // Only now, with the name in hand: a client that finds the second pipe
+    // gone asks this one again.
+    drop(beside);
 
     // The spare instances. Only the very first create above may claim
     // `first_pipe_instance`; these join the name the first one now owns. Each
@@ -7388,6 +7417,9 @@ pub enum RestartProbe {
     Gone,
     /// The endpoint exists but did not answer — busy, or mid-shutdown.
     Busy,
+    /// #3473 — a daemon answered, this process, and the local pipe is still
+    /// another one's: its status can be read, and nothing else.
+    Beside(DaemonInstance),
 }
 
 /// FR-84 D3 — what a waiting caller does after one probe.
@@ -7395,6 +7427,8 @@ pub enum RestartProbe {
 pub enum RestartStep {
     /// A NEW daemon answered (its pid, when it reports one).
     Back(Option<u32>),
+    /// #3473 — a NEW daemon runs, and does not have the local pipe yet.
+    Beside(Option<u32>),
     /// Keep polling.
     Wait,
     /// Nothing is running and the relaunch is ours: start the service, then
@@ -7419,32 +7453,23 @@ pub fn restart_step(
     start_due: bool,
 ) -> RestartStep {
     match probe {
-        RestartProbe::Up(answered) if answered == leaving => RestartStep::Wait,
+        RestartProbe::Up(answered) | RestartProbe::Beside(answered) if answered == leaving => {
+            RestartStep::Wait
+        }
         RestartProbe::Up(answered) => RestartStep::Back(answered.pid),
+        RestartProbe::Beside(answered) => RestartStep::Beside(answered.pid),
         RestartProbe::Gone if caller_starts && start_due => RestartStep::StartThenWait,
         RestartProbe::Gone | RestartProbe::Busy => RestartStep::Wait,
     }
 }
 
-/// Probe the LocalAPI endpoint once for [`restart_step`].
-pub async fn probe_restart() -> RestartProbe {
-    match connect().await {
-        Ok(mut client) => match client.status().await {
-            Ok(status) => RestartProbe::Up(DaemonInstance::of(&status)),
-            Err(_) => RestartProbe::Busy,
-        },
-        // No pipe (Windows), no socket file or nothing listening on it (unix,
-        // where an exited daemon can leave the file behind).
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            RestartProbe::Gone
-        }
-        Err(_) => RestartProbe::Busy,
-    }
+/// #3473 — a restart seen to its end by a caller that only reads the status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Restarted {
+    /// The new daemon's pid, when it reports one.
+    pub pid: Option<u32>,
+    /// It does not have the local pipe yet ([`held_words`]).
+    pub beside: bool,
 }
 
 /// FR-84 D3 — the caller's half of a restart the daemon accepted: poll until
@@ -7452,23 +7477,72 @@ pub async fn probe_restart() -> RestartProbe {
 /// way when the relaunch is the caller's (`caller_starts`, i.e. `restart_by:
 /// "caller"`). `Ok` carries the new daemon's pid; `Err` says what was seen by
 /// the deadline (and the last start failure, if any), worded for a person.
+///
+/// #3473 — a caller of this one goes on over the local pipe, so a new daemon
+/// that does not have it yet is waited for, to the same deadline.
+/// [`wait_for_restart_or_beside`] is for a caller that only reads the status.
 pub async fn wait_for_restart<F, Fut>(
     leaving: DaemonInstance,
     caller_starts: bool,
-    mut start: F,
+    start: F,
     within: std::time::Duration,
 ) -> Result<Option<u32>, String>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    let probe = held_pipe::probe;
+    wait_with(probe, leaving, caller_starts, start, within, false)
+        .await
+        .map(|back| back.pid)
+}
+
+/// #3473 — [`wait_for_restart`] that also ends when the new daemon runs while
+/// another process still holds the local pipe.
+pub async fn wait_for_restart_or_beside<F, Fut>(
+    leaving: DaemonInstance,
+    caller_starts: bool,
+    start: F,
+    within: std::time::Duration,
+) -> Result<Restarted, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let probe = held_pipe::probe;
+    wait_with(probe, leaving, caller_starts, start, within, true).await
+}
+
+/// The wait of both. `beside_will_do`: a new daemon without the local pipe ends
+/// it too. `probe` gets what is left of the wait, and may take all of it: a start
+/// is due or not by the time its answer is there.
+async fn wait_with<P, PF, F, Fut>(
+    probe: P,
+    leaving: DaemonInstance,
+    caller_starts: bool,
+    mut start: F,
+    within: std::time::Duration,
+    beside_will_do: bool,
+) -> Result<Restarted, String>
+where
+    P: Fn(std::time::Duration) -> PF,
+    PF: std::future::Future<Output = RestartProbe>,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut runs_beside: Option<Option<u32>> = None;
     let begun = tokio::time::Instant::now();
     let mut last_start: Option<tokio::time::Instant> = None;
     let mut start_error: Option<String> = None;
     loop {
+        let seen = probe(within.saturating_sub(begun.elapsed())).await;
         let due = last_start.is_none_or(|t| t.elapsed() >= RESTART_START_EVERY);
-        match restart_step(probe_restart().await, leaving, caller_starts, due) {
-            RestartStep::Back(pid) => return Ok(pid),
+        match restart_step(seen, leaving, caller_starts, due) {
+            RestartStep::Back(pid) => return Ok(Restarted { pid, beside: false }),
+            RestartStep::Beside(pid) if beside_will_do => {
+                return Ok(Restarted { pid, beside: true });
+            }
+            RestartStep::Beside(pid) => runs_beside = Some(pid),
             RestartStep::StartThenWait => {
                 last_start = Some(tokio::time::Instant::now());
                 start_error = start().await.err();
@@ -7476,6 +7550,9 @@ where
             RestartStep::Wait => {}
         }
         if begun.elapsed() >= within {
+            if let Some(pid) = runs_beside {
+                return Err(held_pipe::still_held_words(pid, within));
+            }
             return Err(match start_error {
                 Some(e) => format!(
                     "no new daemon answered within {} s; the last attempt to start it failed: {e}",
@@ -7484,7 +7561,8 @@ where
                 None => format!("no new daemon answered within {} s", within.as_secs()),
             });
         }
-        tokio::time::sleep(RESTART_POLL).await;
+        let rest = within.saturating_sub(begun.elapsed());
+        tokio::time::sleep(RESTART_POLL.min(rest)).await;
     }
 }
 

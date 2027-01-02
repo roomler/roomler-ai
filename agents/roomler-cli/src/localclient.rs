@@ -40,14 +40,25 @@ const DASH: &str = "—";
 /// `roomler status` — the local node's own state (id, version, mode, overlay
 /// IP, server connection). Renders [`NodeStatus`] ONLY: `status --json` is
 /// exactly that struct, never a peers fan-out.
+///
+/// #3473 — on Windows it is found beside a local pipe that another process still
+/// holds too (`localapi::find_status`), with a line on stderr that says so.
 pub async fn status(json: bool) -> Result<()> {
-    let mut client = localapi::connect().await.map_err(daemon_err)?;
-    let status = client.status().await.map_err(daemon_err)?;
+    let waits = || {
+        if !json {
+            eprintln!("still waiting for the daemon's answer");
+        }
+    };
+    let found = localapi::find_status(waits).await.map_err(daemon_err)?;
+    let status = &found.status;
     if json {
-        println!("{}", serde_json::to_string_pretty(&status)?);
+        println!("{}", serde_json::to_string_pretty(status)?);
     } else {
-        print_status(&status, system_half_of(&status).await);
+        print_status(status, system_half_of(status).await);
         print_other_daemon_hint(crate::other_daemon::Hint::Status).await;
+        if let Some(note) = found.note(now_ms()) {
+            eprintln!("note: {note}");
+        }
     }
     Ok(())
 }
@@ -1813,6 +1824,9 @@ const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// `roomlerd service start` along the way when the answer says the relaunch
 /// is ours (`restart_by: caller` — the Windows Scheduled Task).
 ///
+/// #3473 — a new daemon that answers beside a local pipe another process still
+/// holds is back too: it runs, and a line says what has to wait.
+///
 /// ⚠️ Through Fleet RPC (`roomler exec <host> -- roomler restart`) the daemon
 /// relaying the command is the one restarting, so the caller sees "no answer"
 /// even though it ran; `roomler exec <host> -- roomler status` afterwards
@@ -1875,13 +1889,16 @@ pub async fn restart(
         let exe = daemon_exe.clone();
         async move { start_daemon_service(exe).await }
     };
-    match localapi::wait_for_restart(leaving, caller_starts, start, wait).await {
-        Ok(pid) => {
+    match localapi::wait_for_restart_or_beside(leaving, caller_starts, start, wait).await {
+        Ok(back) => {
             println!(
                 "back: pid {} after {:.1} s",
-                pid.map_or_else(|| "?".to_string(), |p| p.to_string()),
+                back.pid.map_or_else(|| "?".to_string(), |p| p.to_string()),
                 started.elapsed().as_secs_f64()
             );
+            if back.beside {
+                println!("note: {}", localapi::held_words(None));
+            }
             Ok(())
         }
         Err(why) => bail!("{why} — check the service manager"),
