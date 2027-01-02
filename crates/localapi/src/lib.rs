@@ -527,6 +527,12 @@ pub struct NodeStatus {
     /// Collapsing any two of them recreates that bug one layer up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_install: Option<LastInstallStatus>,
+    /// #5554 — how the run before this one ended ([`LastRunEnd`]), as this daemon's
+    /// start read it. `None` is a daemon that cannot say: it predates the field, or
+    /// it keeps no note. A start that has nothing to go by says so itself
+    /// ([`LastRunEnd::UNKNOWN`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<LastRunEnd>,
     /// #3373 — what needs a person's attention, as THIS daemon holds it: the
     /// companion of a machine-wide install cannot rely on the daemon's file.
     /// Read from disk on every answer.
@@ -668,6 +674,71 @@ pub struct MacosGrants {
     /// Accessibility, read live: a grant shows here at once, and input works
     /// from the next event without a restart.
     pub accessibility: bool,
+}
+
+/// #5554 — how the daemon's run before this one ended.
+///
+/// Every account of the device may read the status, so the last command is named by
+/// its id and its time alone: who asked for it, and what it was, is in the
+/// organization's audit under that id.
+///
+/// | `how` | meaning |
+/// |---|---|
+/// | `unknown` | nothing here says: the first run of a release that keeps the note, or a note that is not of the run directly before |
+/// | `in-order` | it was asked to leave, or left by its own choice and said so |
+/// | `with-the-os` | the computer restarted under it |
+/// | `crash-record` | it did not end in order, and there is a crash record of it (`record`). ⚠️ From the service's ([`Self::SERVICE`]) a crash and a kill from outside look the same |
+/// | `no-word` | none of these. ⚠️ No cause is known, and none may be claimed: a kill from outside, a crash without a record and a computer out of memory look the same |
+///
+/// The times, the command and the record come with the last two alone.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastRunEnd {
+    /// One of the words above. A word a reader does not know is a newer daemon's.
+    pub how: String,
+    /// It lived until then at least, unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_unix: Option<u64>,
+    /// And was gone by then: this daemon's start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_unix: Option<u64>,
+    /// The last `roomler exec` command it was handed. An SSH session's is not one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<LastExec>,
+    /// What wrote the crash record: [`Self::STALL`], [`Self::PANIC`] or
+    /// [`Self::SERVICE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+}
+
+/// #5554 — a `roomler exec` command by its id, which the audit names it by too.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LastExec {
+    pub request_id: String,
+    /// When the daemon was handed it, unix seconds.
+    pub at_unix: u64,
+}
+
+impl LastRunEnd {
+    pub const UNKNOWN: &'static str = "unknown";
+    pub const IN_ORDER: &'static str = "in-order";
+    pub const WITH_THE_OS: &'static str = "with-the-os";
+    pub const CRASH_RECORD: &'static str = "crash-record";
+    pub const NO_WORD: &'static str = "no-word";
+
+    /// The daemon's watchdog found it standing still and ended it.
+    pub const STALL: &'static str = "stall";
+    /// A panic.
+    pub const PANIC: &'static str = "panic";
+    /// The service that runs it saw it exit with a failure.
+    pub const SERVICE: &'static str = "service";
+
+    /// `how` alone.
+    pub fn of(how: &str) -> Self {
+        Self {
+            how: how.to_string(),
+            ..Self::default()
+        }
+    }
 }
 
 /// FR-67 P3 — the post-install watcher's record of the most recent install
@@ -7889,6 +7960,7 @@ mod tests {
                 retired_env_present: Some(Vec::new()),
                 files_dir: None,
                 last_install: None,
+                last_run: None,
                 attention: None,
                 derp_inbound_drops: None,
                 follow_verdicts: None,
@@ -9154,6 +9226,41 @@ mod tests {
             assert_eq!(seen, Response::Status(Box::new(st.clone())));
         }
         assert!(person_may(&Request::Status));
+    }
+
+    /// #5554 — `NodeStatus.last_run` is additive both ways: a daemon before it sends
+    /// no key, and a client before it reads the rest. An account of the device reads
+    /// it, so it holds the command's id and time and has no place for a name.
+    #[test]
+    fn node_status_last_run_is_additive_and_names_nobody() {
+        let mut st = Mock.status();
+        let without = serde_json::to_string(&st).unwrap();
+        assert!(!without.contains("last_run"), "{without}");
+        let back: NodeStatus = serde_json::from_str(&without).unwrap();
+        assert_eq!(back.last_run, None, "no key = a daemon that cannot say");
+
+        st.last_run = Some(LastRunEnd {
+            from_unix: Some(1_798_703_447),
+            to_unix: Some(1_798_703_455),
+            exec: Some(LastExec {
+                request_id: "request-7".into(),
+                at_unix: 1_798_703_447,
+            }),
+            ..LastRunEnd::of(LastRunEnd::NO_WORD)
+        });
+        let with = serde_json::to_value(&st).unwrap();
+        assert_eq!(
+            with["last_run"],
+            serde_json::json!({
+                "how": "no-word",
+                "from_unix": 1_798_703_447,
+                "to_unix": 1_798_703_455,
+                "exec": {"request_id": "request-7", "at_unix": 1_798_703_447},
+            }),
+            "every key there is"
+        );
+        let back: NodeStatus = serde_json::from_value(with).unwrap();
+        assert_eq!(back, st);
     }
 
     /// FR-150 P1b — `daemon` is additive: a record without it parses and

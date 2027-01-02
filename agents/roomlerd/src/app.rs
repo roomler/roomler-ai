@@ -1678,6 +1678,8 @@ fn shut_down_runtime(rt: tokio::runtime::Runtime) {
         tracing::info!(elapsed_ms, "runtime shut down");
     }
     roomlerd::run_end::finish_clean_stop(ended);
+    // #5554 — every end that comes through `main` is the daemon's own, an error's too.
+    roomlerd::last_run::left();
 }
 
 /// What `#[tokio::main]` expanded to — a multi-thread runtime with every
@@ -5051,6 +5053,19 @@ async fn run_cmd(
                 roomlerd::run_end::open(config_path);
             }
         }
+    }
+    // #5554 — the bookkeeping above is about a run's first five minutes. Whether the
+    // last run ended without a word, however long it had run, is its own note's to
+    // say. Never on a view (FR-43 P3a), which writes nothing. Before the crash
+    // uploader below, which takes the records this reads.
+    if !unenrolled {
+        let seen = roomlerd::last_run::Seen {
+            now_unix,
+            boot: cfg.last_run_boot.clone(),
+            host_saw_no_crash: prior_end.is_some() || lock_held,
+            log_written_unix: logging::written_before_this_process(),
+        };
+        roomlerd::last_run::open(config_path, seen).await;
     }
     // FR-167 D23 — the crash guard of `rc_media_canary`, after the crash
     // bookkeeping: each session that ran a canary entry and had not ended

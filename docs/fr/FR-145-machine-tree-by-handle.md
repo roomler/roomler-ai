@@ -190,7 +190,7 @@ Notes on the calls:
 | a folder another account owns | moved aside by handle (`FileRenameInformation`, `RootDirectory` = the parent's handle) as `<name>.moved-<unix>`, and a sealed one made. Nothing in it is deleted or changes owner. One WARN names it | a `<name>.moved-<unix>` entry beside the new folder, its content still that account's |
 | a link (a junction or a symbolic link) | the link entry itself moved aside by handle, never followed, and a sealed folder made. One WARN | a `<name>.moved-<unix>` entry; whatever the link led to is untouched |
 | anything else that is not a folder: a plain file, a file link, a hard link (as built in P1, accepted 2026-11-12) | the entry moved aside by its own handle (opened with `FILE_OPEN_REPARSE_POINT` and `DELETE`), and a sealed folder made: a file link moves as itself, a hard link moves only that name. One WARN | a `<name>.moved-<unix>` entry, its content unchanged |
-| above the leaf: a link, or a folder that cannot be opened or whose final path is elsewhere | refused (`Why::Link`, `Why::Elsewhere`), with one throttled WARN, and the site does without: a crash record is not written; the logs take the fallback they take today when `service-logs` cannot be used (`logging.rs:235-258`, `fallback_log_dir` `:361-367`). The machine folder itself is FR-94's to repair, not a log writer's | the WARN line, which names the path |
+| above the leaf: a link, or a folder that cannot be opened or whose final path is elsewhere | refused (`Why::Link`, `Why::Elsewhere`), with one throttled WARN, and the site does without: a crash record is not written; the logs take the fallback they take today when `service-logs` cannot be used (`logging.rs:265-288`, `fallback_log_dir` `:392-398`). The machine folder itself is FR-94's to repair, not a log writer's | the WARN line, which names the path |
 
 ### P1: crash records
 
@@ -251,7 +251,7 @@ is by handle too. #3743's elevated tests already cover both.
 
 ### P2: service logs
 
-`open_log_appender` (`logging.rs:380`) gets, for a process with a `ServiceLogRole` on Windows (`logging.rs:101-122`:
+`open_log_appender` (`logging.rs:411`) gets, for a process with a `ServiceLogRole` on Windows (`logging.rs:101-122`:
 the service host, the SYSTEM worker, `netd`, the per-Machine package's steps), a `HeldRollingWriter` in place of
 `tracing_appender`'s `RollingFileAppender` (D3):
 
@@ -260,14 +260,14 @@ the service host, the SYSTEM worker, `netd`, the per-Machine package's steps), a
   reuse;
 - `impl std::io::Write`: when the UTC date has changed since the last write, it opens `<basename>.<YYYY-MM-DD>`
   with `append_file(.., Seal::Readable)`. Those are `tracing_appender`'s daily names, so `rolling_basenames`, the
-  prune and the log tail read them unchanged (`logging.rs:1159-1161`);
-- wrapped in `tracing_appender::non_blocking`, as today (`logging.rs:266`);
+  prune and the log tail read them unchanged (`logging.rs:1202-1204`);
+- wrapped in `tracing_appender::non_blocking`, as today (`logging.rs:297`);
 - a refusal takes today's fallback for an unusable `service-logs`, the reason logged first (#3073,
-  `logging.rs:235-258`).
+  `logging.rs:265-288`).
 
 | Site | Today | After |
 |---|---|---|
-| the prune (`logging.rs:1201-1216`) | `read_dir`, `remove_file(entry.path())` | `entries()`, the same name and age rule, `remove_file(name)` |
+| the prune (`logging.rs:1244-1259`) | `read_dir`, `remove_file(entry.path())` | `entries()`, the same name and age rule, `remove_file(name)` |
 | the panic file (`:1119-1140`) | `fs::write` | the hook keeps the `Arc<HeldPath>`: `write_file("panic-<pid>-<ts>.log", ..)` |
 | the stderr file (`:810-816`) | `OpenOptions`, create and append | `append_file(name, Seal::Readable)` |
 | the encoder caps cache (`agents/roomlerd/src/encode/caps_cache.rs:339-375`, its path `:183-187`) | `create_dir_all`, `fs::write(tmp)`, `fs::rename` | `write_file(FILE_NAME, ..)`; its readers read with `read_file` |
@@ -483,7 +483,7 @@ above).
 | the SystemContext attempt record (`agents/roomlerd/src/win_service/system_context_attempt.rs:160-164`, `:270-289`) | `create_dir_all(parent)`, `create_fresh(tmp)`, `seal_new_record`, `fs::rename` | `HeldPath` on the machine parent, `write_file(.., Seal::Readable)` |
 | the machine attention file (`crates/agent-core/src/notify.rs:123-166`, `:218-229`, `:315-319`, `:339-349`) | `create_dir_all`, `fs::write`, `remove_file` | `write_file` and `remove_file`, `Seal::Readable`; a person's own attention file in their profile is unchanged |
 | the companion's launch marker (`agents/roomlerd/src/companion/launch_once.rs:153-222`, `:248-277`, `:572`) | `create_dir_all`, `create_new`, `remove_file` | `write_file_new` (the first one wins, as `create_new` does today), `remove_file`, `Seal::Private` |
-| the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:75-79`, `:177-251`, `:256-287`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:8155`) reads through the same `HeldPath` (D4). Decided in P3a: the path stays, behind `HeldPath`; a worker running as SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since 0.3.0-rc.7) |
+| the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:75-79`, `:177-251`, `:256-287`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:8170`) reads through the same `HeldPath` (D4). Decided in P3a: the path stays, behind `HeldPath`; a worker running as SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since 0.3.0-rc.7) |
 | the machine config's saves (`crates/agent-core/src/config.rs:4365`, `:5185`, `:5987`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
 | the repair's and the adoption's opens (`machine_tree.rs:968-980`, `:1361-1427`) | `win::open` of the whole path | `HeldPath::walk` |
 | a save's close, keeping aside what was not the machine's (`crates/agent-core/src/machine_tree.rs:5353`) | `MoveFileExW` of two paths | P3b-1: `rename_entry_where_none_is` below the machine folder held by the keep-aside's own walk, which alone holds a folder or parent another account owns |
@@ -852,11 +852,11 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   what it held inside SYSTEM's folder.
 - **D3. The daily log.** Options: a writer of our own below the held folder; or `tracing_appender` kept, after a
   check at start. **Default: our own writer, `HeldRollingWriter`, in P2.** `tracing_appender` opens each day's file
-  by path at rotation (`logging.rs:252-257`), which a check at start does not cover.
+  by path at rotation (`logging.rs:282-287`), which a check at start does not cover.
 - **D4. The presence lock's folder**, which sits directly below `%ProgramData%`, outside the machine folder
   (`peer_presence.rs:75-79`). Options: keep its path, behind `HeldPath`; or move it below the machine folder.
   **Default: keep the path, behind `HeldPath`, in P3.** The leaf policy covers it, and moving it changes what its
-  reader reads (`app.rs:8155`) for no gain. Decided in P3a: the path stays, behind `HeldPath`; a worker running as
+  reader reads (`app.rs:8170`) for no gain. Decided in P3a: the path stays, behind `HeldPath`; a worker running as
   SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since
   0.3.0-rc.7).
 - **D5. File-transfer staging** (`agents/roomlerd/src/files.rs:1694-1696`). Options: in this FR; a design pass of
@@ -892,7 +892,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   P3b-3, Setup spending the enrollment token only on a machine tree its save will accept.
 - **D10. Who may read `crashes`.** Options: SYSTEM and Administrators alone (`Seal::Private`); Users read and list
   as well (`Seal::Readable`). **Default: Users read and list.** A worker that runs as the signed-in person
-  drains the supervisor's records from that folder (`app.rs:2708-2715`, `crash_recorder.rs:571`); without read
+  drains the supervisor's records from that folder (`app.rs:2710-2717`, `crash_recorder.rs:571`); without read
   those records would stay on the device. Only the write side closes.
 - **D11. The recorder's own writes inside `recordings`** (`agents/roomlerd/src/recording/recorder.rs`, `mp4.rs`,
   `export.rs`, `manager.rs`). Options: in this FR; a design pass of its own. **Default, taken on 2026-12-05: a design

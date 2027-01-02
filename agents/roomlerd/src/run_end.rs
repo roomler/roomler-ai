@@ -183,6 +183,8 @@ pub fn mark_deliberate_end(why: &str) -> Marked {
     if let Some(guard) = CANARY.get() {
         guard.clean_stop();
     }
+    // #5554 — and the run's note has its own word, whatever became of the mark.
+    crate::last_run::left();
     marked
 }
 
