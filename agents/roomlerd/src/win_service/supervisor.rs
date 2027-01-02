@@ -1884,6 +1884,8 @@ pub fn run(
     // The word the running worker was started with, for the one after a worker
     // that never ran ([`word_after`]).
     let mut handed: Option<&'static str> = None;
+    // #3473 — the workers this host has ended that are not gone yet.
+    let mut ended = ended::Ended::default();
     // #3799 — the crash sweep: its thread, the SID of the person whose worker
     // started last, and when that person's ledger was last swept.
     let crash_sweep = crash_sweep::CrashSweep::start();
@@ -2003,6 +2005,7 @@ pub fn run(
         }
 
         boot_ops.tick();
+        ended.look();
 
         // Track A stage 1 — the netd child's own reap/ladder/respawn,
         // fully independent of the session worker's.
@@ -2499,7 +2502,7 @@ pub fn run(
                     // Wait for reap so the next-iteration spawn doesn't
                     // race the instance lock — same rationale as the
                     // shutdown-path wait above.
-                    let _ = old.process.wait_for_exit(TERMINATE_WAIT);
+                    ended.see_out(old.process);
                 }
             }
             (SpawnDecision::Idle, _) if current.is_some() => {
@@ -2523,7 +2526,7 @@ pub fn run(
                     );
                     old.process.terminate();
                     prior_end = Some(ENDED_BY_HOST);
-                    let _ = old.process.wait_for_exit(TERMINATE_WAIT);
+                    ended.see_out(old.process);
                 }
             }
             // M3 A1 SYSTEM-context spawn arm. Fires when decide_spawn
@@ -2575,7 +2578,11 @@ pub fn run(
                 spawn_args.extend(pin_args.iter().map(String::as_str));
                 spawn_args.extend(end_args.iter().map(String::as_str));
                 crash_sweep::before_start(crash_sweep.as_ref()); // #3799
-                let res = (|| -> anyhow::Result<Option<OwnedProcess>> {
+                // #3473 — the worker before this one, if it is not gone.
+                let word = ended.word();
+                let env = word.as_deref();
+                let env = env.map(|word| ended::env_with(ended::own_env(), word));
+                let res = (|| -> anyhow::Result<Option<(OwnedProcess, bool)>> {
                     let Some(pid) = winlogon_token::find_winlogon_pid_in_session(sid)
                         .context("find_winlogon_pid_in_session")?
                     else {
@@ -2585,25 +2592,31 @@ pub fn run(
                         .context("open_winlogon_primary_token")?;
                     let until = Deadline::for_a_start();
                     ours.keep(until)?;
-                    let child = winlogon_token::spawn_system_in_session(
-                        &token,
-                        &worker_exe,
-                        &spawn_args,
-                        until,
-                    )
-                    .context("spawn_system_in_session")?;
+                    // One deadline for the two starts there can be: they start one file.
+                    let (child, told) = ended::start_told(env, |env| {
+                        winlogon_token::spawn_system_in_session(
+                            &token,
+                            &worker_exe,
+                            &spawn_args,
+                            env,
+                            until,
+                        )
+                        .context("spawn_system_in_session")
+                    })?;
                     let (process, thread, child_pid, _child_sid) = child.into_raw_parts();
-                    Ok(Some(OwnedProcess::from_raw_parts(
-                        process, thread, child_pid,
-                    )))
+                    let started = OwnedProcess::from_raw_parts(process, thread, child_pid);
+                    Ok(Some((started, told)))
                 })();
                 match res {
-                    Ok(Some(p)) => {
+                    Ok(Some((p, told))) => {
                         tracing::info!(
                             pid = p.pid,
                             session_id = sid,
                             "supervisor: spawned SYSTEM-context worker via winlogon-token"
                         );
+                        if let Some(leaving) = word.filter(|_| told) {
+                            tracing::info!(%leaving, "supervisor: told it whose end its mesh waits for");
+                        }
                         current = Some(ActiveWorker {
                             process: p,
                             session: sid,
@@ -2663,7 +2676,7 @@ pub fn run(
                     );
                     old.process.terminate();
                     prior_end = Some(ENDED_BY_HOST);
-                    let _ = old.process.wait_for_exit(TERMINATE_WAIT);
+                    ended.see_out(old.process);
                 }
             }
             _ => {}
@@ -3700,6 +3713,7 @@ pub(crate) fn merge_env_block(
 /// worker sent but may not delete, before every worker start and once a
 /// minute, on a thread of its own.
 mod crash_sweep;
+mod ended;
 mod our_program;
 
 #[cfg(test)]
@@ -3710,7 +3724,7 @@ mod tests {
     /// exercised in the field; this pins the emergency override parse).
     /// A process that runs ~30 s unless killed: `ping` sends one echo a second
     /// whatever answers, so the test never depends on the network.
-    fn long_runner() -> std::process::Child {
+    pub(super) fn long_runner() -> std::process::Child {
         std::process::Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
@@ -5368,7 +5382,7 @@ mod tests {
         exe
     }
 
-    fn own_token() -> OwnedHandle {
+    pub(super) fn own_token() -> OwnedHandle {
         use windows_sys::Win32::Security::{TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY};
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
         let access = TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY;
@@ -5421,7 +5435,7 @@ mod tests {
         ("spawn_system_in_session", |exe, until| {
             use crate::system_context::winlogon_token::{OwnedToken, spawn_system_in_session};
             let token = OwnedToken::new(own_token().into_raw()).unwrap();
-            let child = spawn_system_in_session(&token, exe, &STAYS, until)?;
+            let child = spawn_system_in_session(&token, exe, &STAYS, None, until)?;
             let (process, thread, pid, _) = child.into_raw_parts();
             Ok(OwnedProcess::from_raw_parts(process, thread, pid))
         }),

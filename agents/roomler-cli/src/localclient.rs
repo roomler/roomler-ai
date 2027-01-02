@@ -304,6 +304,10 @@ pub async fn peers(args: PeersArgs) -> Result<()> {
     for line in control_down_lines(named.iter().map(|n| n.peer), now) {
         println!("{line}");
     }
+    // #3473 — there is a reason for an empty table, and it is not that nobody is there.
+    if let Some(line) = status.as_ref().and_then(mesh_line) {
+        println!("{line}");
+    }
     // An org with no rows is only worth explaining when nothing was asked
     // for by name — a filter narrows the screen to what was named.
     if names.is_empty()
@@ -2738,6 +2742,13 @@ const WAITING_FOR_MACHINE_ENROLLMENT: &str = "no machine enrollment yet: the Roo
      runs this person's own enrollment as them, so the lock and sign-in screens cannot be \
      controlled. Run Roomler Setup, or `roomlerd enroll --machine-global` from an elevated prompt";
 
+/// #3473 — what the mesh waits for. Only while it does, so every other daemon's output is
+/// unchanged.
+fn mesh_line(s: &NodeStatus) -> Option<String> {
+    let wait = s.mesh_wait.as_ref()?;
+    Some(format!("  mesh        {}", wait.line()))
+}
+
 fn print_status(s: &NodeStatus, half: SystemHalf) {
     let mode = mode_label(s.mode, s.privileged);
     println!("{} {}", up_glyph(s.connected), s.name);
@@ -2791,6 +2802,9 @@ fn print_status(s: &NodeStatus, half: SystemHalf) {
     );
     if let Some(from) = lent {
         println!("  network     {}", network_from_line(from));
+    }
+    if let Some(line) = mesh_line(s) {
+        println!("{line}");
     }
     println!(
         "  server      {}",
@@ -4613,6 +4627,27 @@ mod tests {
             Some(
                 &"  join it with: roomlerd org overlay primary netstack   (then restart the daemon)"
                     .to_string()
+            )
+        );
+    }
+
+    /// #3473 — a mesh that waits is one line, and one that does not is none.
+    #[test]
+    fn a_mesh_that_waits_is_one_line() {
+        let status = |more: &str| -> NodeStatus {
+            serde_json::from_str(&format!(
+                r#"{{"node_id":"n","name":"node","version":"0.4.272","mode":"service",
+                    "connected":true{more}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(mesh_line(&status("")), None);
+        assert_eq!(
+            mesh_line(&status(r#","mesh_wait":{"pids":[4711],"secs":34}"#)).as_deref(),
+            Some(
+                "  mesh        waiting for 34 s: the previous Roomler process (4711) has not \
+                 ended and still has the network adapter. Remote desktop, terminal and commands \
+                 work."
             )
         );
     }

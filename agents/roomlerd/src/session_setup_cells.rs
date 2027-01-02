@@ -368,6 +368,20 @@ impl Device {
         Self::launch(server, ws, None, &[], |ctx| ctx.with_renewal(off))
     }
 
+    /// FR-171 — [`Self::toward`] a server that proves its name, with where the servers
+    /// answered before.
+    #[cfg(all(feature = "overlay-l3", target_os = "linux"))]
+    pub(crate) fn toward_over_tls(host: &str, last: crate::last_address::LastAddresses) -> Self {
+        let off = crate::token_renewal::Settings {
+            enabled: false,
+            ..Default::default()
+        };
+        let (server, ws) = (format!("https://{host}"), format!("wss://{host}/ws"));
+        Self::launch(server, ws, None, &[], |ctx| {
+            ctx.with_renewal(off).with_last_addresses(last)
+        })
+    }
+
     fn launch(
         server: String,
         ws: String,

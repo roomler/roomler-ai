@@ -336,7 +336,13 @@ impl OverlayRuntime {
                 continue;
             };
             let tries = relay_bq.in_flight.contains_key(&nid);
-            let Some(link) = r.link_of_a_mute(nid, &cfg, tries, now).await else {
+            let pinned = r.forced_derp_active(&nid);
+            let link = r.link_of_a_mute(nid, &cfg, tries, now).await;
+            if pinned && !r.forced_derp_active(&nid) {
+                // It told the server of the pin, whose copy the monitor has too.
+                self.shadow(|s| s.mon.on_forced_derp(&nid, Duration::ZERO, now));
+            }
+            let Some(link) = link else {
                 continue;
             };
             if tries {

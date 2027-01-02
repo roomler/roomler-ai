@@ -428,9 +428,179 @@ pub(crate) fn terminate_checked(pid: u32, wait: Duration, is_it: &dyn Fn(&Seen) 
     }
 }
 
+/// #5367 — the processes in `list` that end with a per-user task: the launchers, and the
+/// daemons they started. Not the launcher that started `own`, this process, which waits for
+/// it, and so not `own` either. No other program of ours is meant: an open `roomler` or the
+/// desktop app does not end with the task.
+fn with_the_task(list: &[Entry], own: u32) -> Vec<&Entry> {
+    let is = |entry: &Entry, name: &str| entry.name.to_ascii_lowercase().starts_with(name);
+    let starter = list.iter().find(|entry| entry.pid == own);
+    let starter = starter.map(|entry| entry.parent);
+    let launchers: Vec<&Entry> = list
+        .iter()
+        .filter(|entry| is(entry, "roomlerdw.exe") && Some(entry.pid) != starter)
+        .collect();
+    let started = |entry: &&Entry| launchers.iter().any(|by| by.pid == entry.parent);
+    let daemons = list
+        .iter()
+        .filter(|entry| is(entry, "roomlerd.exe"))
+        .filter(started);
+    launchers.iter().copied().chain(daemons).collect()
+}
+
+/// #5367 — the processes that end with a per-user task, each held open: the one waited for
+/// is the one that was found, whatever Windows gives its pid to later.
+#[derive(Default)]
+pub(crate) struct Leaving {
+    /// By the name each is listed under, with its pid. Never by its path, which has the
+    /// person's name in it.
+    held: Vec<(String, OwnedHandle)>,
+    /// How many of these names could not be read, another account's among them: they count
+    /// as not ours, and nobody waits for them.
+    pub(crate) unread: usize,
+}
+
+impl Leaving {
+    /// Those that run as `account` from a file in `folder`, also where that file has been
+    /// renamed since. Asked before the task is ended: a launcher that is gone no longer
+    /// says which daemon was its own.
+    pub(crate) fn with_the_task_of(account: &str, folder: &Path) -> Self {
+        let folder = normalize(folder);
+        let mut leaving = Self::default();
+        let list = snapshot().unwrap_or_default();
+        for entry in with_the_task(&list, std::process::id()) {
+            let h = match open(entry.pid, PROCESS_SYNCHRONIZE) {
+                Ok(h) => h,
+                // It has left already.
+                Err(ERROR_INVALID_PARAMETER) => continue,
+                Err(_) => {
+                    leaving.unread += 1;
+                    continue;
+                }
+            };
+            let seen = read(entry.pid, &entry.name, &h);
+            let from = seen.path().and_then(Path::parent);
+            let (Some(user), Some(from)) = (seen.user.as_deref(), from) else {
+                leaving.unread += 1;
+                continue;
+            };
+            if user.eq_ignore_ascii_case(account) && normalize(from) == folder {
+                let name = format!("{} ({})", entry.name, entry.pid);
+                leaving.held.push((name, h));
+            }
+        }
+        leaving
+    }
+
+    /// Wait up to `bound` in all for them to go. The names of those that still run then.
+    pub(crate) fn wait(&self, bound: Duration) -> Vec<&str> {
+        let until = std::time::Instant::now() + bound;
+        let runs = |h: &OwnedHandle| {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let ms = left.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+            // SAFETY: `h` is a live handle with SYNCHRONIZE; the wait is bounded.
+            unsafe { WaitForSingleObject(h.0, ms) != WAIT_OBJECT_0 }
+        };
+        let stay = self.held.iter().filter(|(_, h)| runs(h));
+        stay.map(|(name, _)| name.as_str()).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_takes_its_launcher_and_that_ones_daemon_and_not_this_step() {
+        let entry = |pid, parent, name: &str| Entry {
+            pid,
+            parent,
+            name: name.into(),
+        };
+        let list = [
+            entry(10, 1, "roomlerdw.exe.cda7ab65.old"),
+            entry(11, 10, "roomlerd.exe"),
+            // The daemon's own child, a daemon started by hand, and the app.
+            entry(12, 11, "roomlerd.exe"),
+            entry(13, 2, "roomlerd.exe"),
+            entry(14, 10, "roomler-desktop.exe"),
+            entry(15, 10, "roomler.exe"),
+            // This step, with the launcher that the installer started it through.
+            entry(20, 3, "RoomlerdW.exe"),
+            entry(21, 20, "roomlerd.exe"),
+        ];
+        let pids = |list: &[Entry], own| -> Vec<u32> {
+            let found = with_the_task(list, own);
+            found.iter().map(|entry| entry.pid).collect()
+        };
+        assert_eq!(pids(&list, 21), [10, 11]);
+        // The control: seen from elsewhere, that step is a launcher as any other.
+        assert_eq!(pids(&list, 99), [10, 20, 11, 21]);
+        // No daemon runs: the step finds nobody but itself, and waits for nobody.
+        assert!(pids(&list[6..], 21).is_empty());
+    }
+
+    /// Real processes: a launcher with its daemon, both copies of `cmd.exe` in a folder of
+    /// this test. They are waited for until they go and no longer than the bound, and
+    /// neither another account's nor another folder's are waited for at all.
+    #[test]
+    fn a_launcher_and_its_daemon_are_waited_for_until_they_go() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // By its long name: a runner's temp folder has a short one (`RUNNER~1`), and `cmd`
+        // may start the daemon by either.
+        let folder = dir.path().canonicalize().expect("the folder's long name");
+        let folder = PathBuf::from(normalize(&folder));
+        let system32 = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        for name in ["roomlerdw.exe", "roomlerd.exe"] {
+            let from = Path::new(&system32).join(r"System32\cmd.exe");
+            std::fs::copy(from, folder.join(name)).expect("copy cmd.exe");
+        }
+        let mut launcher = std::process::Command::new(folder.join("roomlerdw.exe"))
+            .args(["/c", r".\roomlerd.exe /c ping -n 30 127.0.0.1 > nul"])
+            .current_dir(&folder)
+            .spawn()
+            .expect("spawn the launcher");
+        let own = crate::win_token::own_user_sid().expect("this process's account");
+        let begun = std::time::Instant::now();
+        let leaving = loop {
+            let leaving = Leaving::with_the_task_of(&own, &folder);
+            if leaving.held.len() == 2 || begun.elapsed() > Duration::from_secs(10) {
+                break leaving;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let names: Vec<&str> = leaving.held.iter().map(|(name, _)| name.as_str()).collect();
+        let pids: Vec<u32> = names
+            .iter()
+            .filter_map(|name| name.split(['(', ')']).nth(1)?.parse().ok())
+            .collect();
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let others = [
+            Leaving::with_the_task_of("S-1-5-18", &folder),
+            Leaving::with_the_task_of(&own, elsewhere.path()),
+        ];
+        let others = others.map(|others| others.held.len());
+
+        let stay = leaving.wait(Duration::from_millis(200));
+        let ended = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                for pid in &pids {
+                    terminate_checked(*pid, Duration::from_secs(5), &|_| true);
+                }
+            });
+            leaving.wait(Duration::from_secs(20))
+        });
+        let _ = launcher.kill();
+        let _ = launcher.wait();
+
+        assert_eq!(pids.len(), 2, "the premise: both are found: {names:?}");
+        assert_eq!(names[0], format!("roomlerdw.exe ({})", launcher.id()));
+        assert!(names[1].starts_with("roomlerd.exe ("), "{names:?}");
+        assert_eq!(others, [0, 0], "another account's, another folder's");
+        assert_eq!(stay, names, "both still ran when the first wait ended");
+        assert!(ended.is_empty(), "{ended:?} still ran after their end");
+    }
 
     /// `find(exe)` once it names `pid`, or its last answer after 10 s.
     ///

@@ -94,12 +94,29 @@ word from that list. It counts if Windows calls it hardware:
 |---|---|---|---|
 | a guest's, on Hyper-V and Azure | `Microsoft Hyper-V Network Adapter` | yes | yes |
 | a part of the host's card that is handed to the guest (SR-IOV; older Amazon instance types) | `Intel(R) 82599 Virtual Function` | yes | yes |
-| a host's switch: WSL, Default Switch, Docker, one its owner made | `Hyper-V Virtual Ethernet Adapter` | no | no |
+| a host's switch that only its guests reach: WSL, Default Switch, Docker, one its owner made "internal" | `Hyper-V Virtual Ethernet Adapter` | no | no |
+| a host's switch that is bound to its network card ("external") | the same | no | yes |
 
-⚠️ **On a Windows host whose Hyper-V switch is bound to its network card, Windows
-moves the host's own address to that switch**, and the host tells no LAN address. The
-way out is `ROOMLERD_OVERLAY_LAN_IFACE_FILTER=0`, which leaves nothing out, or a
-switch that the host itself does not use.
+**On a host with an external switch Windows moves the host's own address from the card
+to that switch**, so that one is its LAN address (#5550). Names and the hardware bit do
+not tell the two kinds of switch apart. Windows' own table of what stands on what does
+(`GetIfStackTable`, `stands_on_a_card`):
+
+```mermaid
+flowchart LR
+    subgraph external
+      A["vEthernet (LAN)<br/>the host's address"] --> B["its switch"] --> C["the network card"]
+    end
+    subgraph internal
+      D["vEthernet (WSL)"] --> E["its switch"]
+    end
+```
+
+- It is read for an adapter of Hyper-V only. A VPN's adapter, a team or a bridge that
+  Windows does not call hardware stays out, whatever it stands on.
+- A second adapter of the host on an external switch is on the LAN too, and is told if it
+  has an address.
+- `ROOMLERD_OVERLAY_LAN_IFACE_FILTER=0` leaves nothing out.
 
 ### Which peer counts as on our LAN
 
@@ -159,7 +176,7 @@ already held the stale row, so a VPN reconnect does not cure it.
 
 That case is repaired, not reported
 (`crates/tunnel-core/src/overlay/lan_repair.rs:165`, run from the network-state
-sample before the capture probe at `netstate.rs:1161`):
+sample before the capture probe at `netstate.rs:1163`):
 
 ```mermaid
 flowchart TD

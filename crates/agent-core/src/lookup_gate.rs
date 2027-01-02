@@ -42,6 +42,7 @@ const MAY_LOOK_UP: &[&[&str]] = &[
     &["TcpStream", "connect"],
     &["connect_async"],
     &["connect_async_with_config"],
+    &["connect_async_tls_with_config"],
     &["Client", "new"],
     &["Client", "builder"],
     &["Client", "default"],
@@ -309,6 +310,10 @@ fn the_gate_sees_each_shape_of_a_lookup() {
         (
             "impl S { async fn g(&self) { connect_async(R).await; } }",
             "connect_async in g",
+        ),
+        (
+            "async fn f() { connect_async_tls_with_config(R, None, false, None).await; }",
+            "connect_async_tls_with_config in f",
         ),
         (
             "fn f() { reqwest::Client::builder(); }",

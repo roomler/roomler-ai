@@ -1696,11 +1696,14 @@ pub fn main() -> Result<()> {
             std::process::exit(code);
         }
     }
-    // #3702 — on the service account, the process's folder variables are the
-    // machine's and the service account's own, before this process has a
-    // second thread: the runtime below starts its workers.
+    // #3702 — on the service account, the process's folder variables are the machine's and that
+    // account's own, before this process has a second thread: the runtime below starts its workers.
     #[cfg(target_os = "windows")]
-    roomlerd::appdirs::pin_system_folders(roomlerd::win_token::own_user_sid().as_deref());
+    let on_the_service_account =
+        roomlerd::appdirs::pin_system_folders(roomlerd::win_token::own_user_sid().as_deref());
+    // #3473 — and who is still leaving: only the worker that the service starts as SYSTEM takes it.
+    #[cfg(target_os = "windows")]
+    tunnel_core::leaving::take_word(on_the_service_account);
     if let Some(code) = answer_stall_watch_cost() {
         std::process::exit(code);
     }
@@ -4836,6 +4839,12 @@ async fn run_cmd(
         tracing::warn!("virtual-desktop mode is Linux-only — ignoring on this platform");
     }
 
+    // #3473 — the mesh waits for a daemon before this one that is not gone yet, and
+    // the log says so. Nothing else of this start does. Asked for on a device with no
+    // mesh too: the ports are there without one.
+    let last_daemon = tunnel_core::leaving::gate();
+    tokio::spawn(last_daemon.tell());
+
     // FR-19 P1d — the org-relay reachability responder. Process-wide and
     // started once (one UDP socket), so deliberately NOT inside the per-org
     // `overlay::maybe_start`. Opt-in and default off: a device that has not
@@ -5056,6 +5065,13 @@ async fn run_cmd(
     if let Some(guard) = &canary_guard {
         roomlerd::run_end::share_canary_guard(guard);
     }
+    // FR-171 — where the servers answered before, for a start whose lookup takes long.
+    // Not on a view either: its server is this computer's own.
+    let last_addresses = if unenrolled {
+        Default::default()
+    } else {
+        roomlerd::last_address::LastAddresses::beside(config_path)
+    };
 
     // If the crash counter has tripped the rollback threshold AND we
     // have a known-good fallback to roll back TO that isn't this same
@@ -5347,6 +5363,7 @@ async fn run_cmd(
     // #4352 — the row this run starts as, kept for its stop: an ephemeral run
     // removes this row and no other, whatever the file names by then.
     let run_row = updater::RunRow::of(&cfg);
+    let org_addresses = last_addresses.clone();
     let org_ctx_for = move |org: &config::OrgEntry| {
         signaling::OrgCtx::secondary(
             &org.label,
@@ -5355,6 +5372,7 @@ async fn run_cmd(
         .with_renewal(token_renewal)
         .with_rekey(rekey_for())
         .with_key_orders(key_orders_for())
+        .with_last_addresses(org_addresses.clone())
     };
     let org_ctxs: Vec<signaling::OrgCtx> = org_partition
         .iter()
@@ -5588,7 +5606,9 @@ async fn run_cmd(
     // registry `NodeStatus.orgs` reads. A secondary's row holds the handles of
     // its loop (connected flag / terminal-error slot / OrgCtx), so the start of
     // a loop puts a row of its own in the place of the one from here.
-    let primary_ctx = signaling::OrgCtx::primary(primary_token.clone()).with_renewal(token_renewal);
+    let primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
+        .with_renewal(token_renewal)
+        .with_last_addresses(last_addresses.clone());
     let primary_ctx = if unenrolled {
         primary_ctx.unenrolled()
     } else {
@@ -6862,7 +6882,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
     if let Err(e) = environment::set_service_env_var(SYSTEM_CONTEXT_ENV_VAR, "1") {
         let hint = "Re-run from an elevated shell. If the failure persists, the SCM \
                     service may not exist yet — install the perMachine MSI first.";
-        let _ = attempt::record(&attempt::Attempt::failure(
+        attempt::record(&attempt::Attempt::failure(
             COMMAND,
             attempt::Stage::EnvVarWrite,
             &e.to_string(),
@@ -6877,7 +6897,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
     ));
 
     if no_restart {
-        let _ = attempt::record(&attempt::Attempt::ok(COMMAND));
+        attempt::record(&attempt::Attempt::ok(COMMAND));
         logging::answer(
             "--no-restart: skipping service restart. Run `roomlerd restart-service` to apply.",
         );
@@ -6891,7 +6911,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
                     `services.msc` window holds a handle on Roomler. Close \
                     any open services consoles and run `roomlerd restart-service` \
                     again.";
-        let _ = attempt::record(&attempt::Attempt::failure(
+        attempt::record(&attempt::Attempt::failure(
             COMMAND,
             attempt::Stage::ServiceRestart,
             &e.to_string(),
@@ -6899,7 +6919,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
         ));
         return Err(e).context("restarting Roomler");
     }
-    let _ = attempt::record(&attempt::Attempt::ok(COMMAND));
+    attempt::record(&attempt::Attempt::ok(COMMAND));
     logging::answer("Roomler restarted. SystemContext mode is active.");
     Ok(())
 }
@@ -6918,7 +6938,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
 
     if let Err(e) = environment::unset_service_env_var(SYSTEM_CONTEXT_ENV_VAR) {
         let hint = "Re-run from an elevated shell.";
-        let _ = attempt::record(&attempt::Attempt::failure(
+        attempt::record(&attempt::Attempt::failure(
             COMMAND,
             attempt::Stage::EnvVarWrite,
             &e.to_string(),
@@ -6933,7 +6953,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
     ));
 
     if no_restart {
-        let _ = attempt::record(&attempt::Attempt::ok(COMMAND));
+        attempt::record(&attempt::Attempt::ok(COMMAND));
         logging::answer(
             "--no-restart: skipping service restart. Run `roomlerd restart-service` to apply.",
         );
@@ -6944,7 +6964,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
     {
         let hint = "Env-var unset succeeded; service restart failed. Close any open \
                     `services.msc` consoles and run `roomlerd restart-service` again.";
-        let _ = attempt::record(&attempt::Attempt::failure(
+        attempt::record(&attempt::Attempt::failure(
             COMMAND,
             attempt::Stage::ServiceRestart,
             &e.to_string(),
@@ -6952,7 +6972,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
         ));
         return Err(e).context("restarting Roomler");
     }
-    let _ = attempt::record(&attempt::Attempt::ok(COMMAND));
+    attempt::record(&attempt::Attempt::ok(COMMAND));
     logging::answer("Roomler restarted. SystemContext mode is disabled.");
     Ok(())
 }
@@ -8963,6 +8983,33 @@ mod tests {
                 "<ServiceInstall",
             ] {
                 assert!(!wxs.contains(reason), "{reason}");
+            }
+        }
+    }
+
+    /// #5368, #5356 — both MSIs clear what is Roomler's after an uninstall, and only then:
+    /// not in an upgrade, whose removal of the old product has `REMOVE="ALL"` too, and as
+    /// a commit action, so that an uninstall that fails has taken nothing. The per-user
+    /// one does it as the person, never as the system.
+    #[test]
+    fn both_msis_clear_what_is_left_after_an_uninstall_alone() {
+        for (wxs, impersonate) in [
+            (include_str!("../wix-perMachine/main.wxs"), "no"),
+            (include_str!("../wix/main.wxs"), "yes"),
+        ] {
+            let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+            let sweep = format!(
+                "<CustomAction Id='SweepLeftovers' BinaryKey='RoomlerMsiCa' DllEntry='SweepLeftovers' \
+                 Execute='commit' Impersonate='{impersonate}' Return='ignore' />"
+            );
+            for want in [
+                "<CustomAction Id='PlanSweep' BinaryKey='RoomlerMsiCa' DllEntry='PlanSweep' \
+                 Execute='immediate' Return='ignore' />",
+                &sweep,
+                "<Custom Action='PlanSweep' After='InstallValidate'> REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE </Custom>",
+                "<Custom Action='SweepLeftovers' After='RemoveFiles'> REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE </Custom>",
+            ] {
+                assert_eq!(words.matches(want).count(), 1, "{want}");
             }
         }
     }

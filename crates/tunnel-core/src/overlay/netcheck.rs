@@ -43,6 +43,42 @@ pub const NETCHECK_INTERVAL: Duration = Duration::from_secs(20 * 60);
 /// control WS settle so the vector's inputs are real.
 pub const NETCHECK_STARTUP_DELAY: Duration = Duration::from_secs(45);
 
+/// #5321 — when [`DerpLook`] looks: a moment after a `/derp` that has not connected once
+/// since the start is read as down.
+const DERP_LOOK_AFTER: Duration =
+    super::relay_link::DERP_WS_DOWN_EVIDENCE.saturating_add(Duration::from_secs(5));
+
+/// #5321 — one more look at `/derp` after a start. A node counts its `/derp` as up until it
+/// has had [`DERP_WS_DOWN_EVIDENCE`](super::relay_link::DERP_WS_DOWN_EVIDENCE) to connect, and
+/// the first measurement comes before that. So where the network lets no `/derp` through, the
+/// server was told that it works, for as long as [`NETCHECK_INTERVAL`]. Once the time is
+/// over and the answer is another one, the node measures once more, and then goes on at its
+/// usual pace.
+pub(crate) struct DerpLook {
+    at: Option<Instant>,
+    /// What the last measurement said of `/derp`.
+    said: Option<bool>,
+}
+
+impl DerpLook {
+    pub(crate) fn after_start(start: Instant) -> Self {
+        let at = Some(start + DERP_LOOK_AFTER);
+        Self { at, said: None }
+    }
+
+    /// A measurement begins, and says this of `/derp`.
+    pub(crate) fn measured(&mut self, derp_ws_ok: bool) {
+        self.said = Some(derp_ws_ok);
+    }
+
+    /// Is it time to measure again? At most once. A measurement that is still to come reads
+    /// `/derp` as it is then, and needs no second one.
+    pub(crate) fn is_due(&mut self, now: Instant, derp_ws_ok: bool) -> bool {
+        self.at.take_if(|at| *at <= now).is_some()
+            && self.said.is_some_and(|said| said != derp_ws_ok)
+    }
+}
+
 /// Per-sample wait for the probe datagram to come back through the
 /// allocation, and the number of attempts. Three 2 s samples tolerate a
 /// slow corp permission bootstrap (field: 7-15 s TURNS bootstraps — the
@@ -225,6 +261,36 @@ pub async fn run_measurement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5321 — a node whose `/derp` never connects says so a moment after the time it has for
+    /// that, and not a whole interval later. Any other node measures no more than before.
+    #[test]
+    fn derp_is_looked_at_once_more_after_a_start() {
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let started = |said: Option<bool>| {
+            let mut look = DerpLook::after_start(t0);
+            if let Some(said) = said {
+                look.measured(said);
+            }
+            look
+        };
+
+        let mut look = started(Some(true));
+        assert!(!look.is_due(at(60), true), "it has had its time only now");
+        assert!(look.is_due(at(75), false), "/derp did not come");
+        look.measured(false);
+        assert!(!look.is_due(at(90), false));
+        assert!(!look.is_due(at(600), true), "one look a start");
+
+        assert!(!started(Some(true)).is_due(at(75), true), "it is as it was");
+        assert!(
+            started(Some(false)).is_due(at(75), true),
+            "it came after all"
+        );
+        // The first measurement waits for its credentials yet: it will read it right.
+        assert!(!started(None).is_due(at(75), false));
+    }
 
     /// The slot lifecycle: publish/current/invalidate, and change-detection
     /// (one process-wide slot — a single test avoids racing it).

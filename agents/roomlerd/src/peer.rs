@@ -513,8 +513,12 @@ impl AgentPeer {
         // they stand when ICE asks (#3359) and the derived-v6 ULA, never the whole CGNAT `/10`.
         // Remote candidates and ICE servers get the same rule below and in `add_remote_candidate`.
         // #4947: an IPv6 address only where Chrome would gather; none if `ice_host_ipv6` is off.
-        let host_v6 = tunnel_core::transport::host_v6::HostV6::now().await;
-        if let Some(filter) = rc_overlay.local_ip_filter(&host_v6) {
+        // #3473: and none on an adapter that the daemon before this one still has.
+        let (host_v6, still_theirs) = tokio::join!(
+            tunnel_core::transport::host_v6::HostV6::now(),
+            crate::rc_overlay::StillTheirs::now()
+        );
+        if let Some(filter) = still_theirs.out_of(rc_overlay.local_ip_filter(&host_v6)) {
             setting.set_ip_filter(filter);
         }
         // FR-148 P4 — the carrier rank, when its switch is on (`rc_overlay`).

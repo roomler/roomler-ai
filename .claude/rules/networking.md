@@ -103,10 +103,18 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 - ⚠️ **A lookup can last for ever, so nobody may wait for another one's without an end** (#5385). On Linux nothing ends a `getaddrinfo` whose question a server took over TCP and never answered: "one at a time for a name" kept a device away from its server until a restart.
   - What is left behind has a bound (`fresh_after`), for each holds a thread and a socket. A dial of a connection to a server asks through `resolve_to_dial` and `ask_to_dial`, whose bound is the loosest: it is the way back.
+  - The bound puts the next question off for minutes after hours of that, so a sign that the resolver answers (another network, an answer to any name) has one asked at once: `due_by_sign` (#5522). Whoever adds a way to ask or a kind of sign keeps its doubling, or a flapping network asks without a bound.
   - An older lookup that ends late never replaces a newer one's answer, and its failure puts nothing off.
 - ⚠️ **A name is looked up on a thread of its own (`crates/os-lookup`), never by `lookup_host`, a connect by name or reqwest's own resolver**: those run on the runtime's blocking pool, and a stop waits 3 s for it. `lookup_gate` (`crates/agent-core`) fails on a new one.
   - A name of the daemon's own goes through `lookup_own`, one that somebody gave it through `lookup_given`, and an HTTP client comes from `crate::http_client::builder` or `roomler_node_core::http::builder`.
   - Left out, with its numbers in the doc: WebRTC's own lookups of its STUN and TURN names.
+- ⚠️ **The address of before (`last_address.rs`, FR-171) is dialled only where TLS proves the server's name**, and only an open websocket makes it count: whoever is at that address now may say anything.
+  - `ctl_dns` learns it (`reached`), so the control connection, `/derp` and the list of what an exit's default route leaves out have ONE source. A second store of the server's address would let them differ.
+  - That list is asked for by the host and port that is dialled, never by `:443`.
+- ⚠️ **That list follows the names at every pass of the exit's gate** (`ExitRoutingState::servers`): new addresses in first, those that left out last, 30 min after their last use (`SERVER_ADDRESS_KEPT`), and at most 16, of one answer too.
+  - ⚠️ An address that only a lookup named never holds the exit back and never takes it down. The gate asks for the start's list, for what a connection stands on, and for the relays' addresses (`must`).
+  - A new connection to a server that lasts holds `ws_connect::stands` for as long as it is open. Without it an exit's route takes over its address under it.
+  - ⚠️ A private address from a lookup asked through the exit is left out on purpose: it means a machine on the exit's side, and a pin to the uplink would keep the control connection away for good.
 
 #### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
 
