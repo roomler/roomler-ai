@@ -777,6 +777,20 @@ impl AgentDao {
             .await
     }
 
+    /// #5600 — whether the row names `conn_id` as the connection that wrote its
+    /// hello, read on the primary: `false` once a newer hello, on any pod, has
+    /// replaced it, and for a row that this connection's hello never reached.
+    pub async fn row_names_conn(&self, agent_id: ObjectId, conn_id: &str) -> DaoResult<bool> {
+        let row = self
+            .on_the_primary
+            .collection()
+            .clone_with_type::<Document>()
+            .find_one(doc! { "_id": agent_id, "conn_id": conn_id })
+            .projection(doc! { "_id": 1 })
+            .await?;
+        Ok(row.is_some())
+    }
+
     /// #2552 — a connection's teardown: `Offline`, but only while the row
     /// still names `conn_id`, the connection that wrote its hello. A newer
     /// hello (a fast reconnect, on this pod or another) has written its own

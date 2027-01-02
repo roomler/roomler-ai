@@ -195,7 +195,7 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3856`,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3855`,
   called at `:655`). A removed or missing owner row or an archived org
   releases the node through the one writer above, and the join sends nothing.
   An org that cannot be read admits, as at the start.
@@ -327,6 +327,25 @@ one the last heartbeat on its row decides, and where that is too old, whether th
 its socket has renewed the device's presence record in Redis (#5600, `heard_by_another_pod`,
 `crates/modules/network/src/network_view.rs:74`). So a time in which no heartbeat could be written
 does not make a connected device look away, on whichever pod it is.
+
+**The devices on another pod** are told by that pod, so it has to hear that there is something to
+read. What it hears comes on Redis and holds ids only, and it reads the database itself:
+
+| Event | When | The other pod reads |
+|---|---|---|
+| `overlay_nodes` (#5600, `crates/modules/network/src/teller/announce.rs`) | a device joined, left, changed or said an address, and its row is written | the network, once for all that came within 500 ms; nothing where no device of the network is |
+| `overlay_removes` (#1186) | a device was removed | the network, once |
+| `overlay_changed` | an access rule was edited | the whole network |
+
+Ids that Redis did not take wait and are tried again, 30 s apart at most. More than 1,000 of one
+network become one word: read all of it. A pod from before #5600 drops `overlay_nodes`, and its
+devices hear of a join with their own next message. `overlay.announce`
+(`ROOMLER__OVERLAY__ANNOUNCE`, on by default) turns off what a pod sends and what it hears of it.
+
+A device can be connected to one pod while another still holds its older connection, as after a
+change of its network. When that one ends, no leave is written if the device's row names a newer
+connection and another pod holds the device's presence record (`has_a_newer_connection`,
+`crates/modules/network/src/agent_socket.rs:298`).
 
 Where events of the other pod may have been missed, every network with devices here is read and
 told. That is done once in ten seconds at most, for all networks together, and what is missed in
@@ -972,7 +991,7 @@ to the server's Ping: one every 30 s, three in each deadline, so a late or a los
 never ends it. A node since rc.293 sends one every 25 s on its own as well, and gives a
 dead link up on its side after 80 s, before the server's 90 s. The integration tests
 run the keepalive at 1 s through `rc.derp_ping_every`, a `serde(skip)` field
-(`crates/config/src/settings.rs:1258`): no environment variable or file can set it, so
+(`crates/config/src/settings.rs:1269`): no environment variable or file can set it, so
 a deployment always runs 30 s and 90 s.
 
 **The regional relays.** `crates/derp-relay` runs the same keepalive and the same
@@ -1504,7 +1523,7 @@ them when the rule is compiled
 One reading of the network has the roles of all its owners (`NetworkReads::roles_held`,
 `crates/services/src/dao/network_reads.rs`), and the netmaps, the deltas and the DERP allow
 table are made from it. An org-relay decision and a relay request read the org's role ids for
-their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2501`). In both, a role
+their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2500`). In both, a role
 the org has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are

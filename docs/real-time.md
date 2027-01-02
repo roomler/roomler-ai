@@ -1693,7 +1693,7 @@ first Ping one period in, and say why in their own two lines
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
   rows of the device sockets it holds, on the primary in one query
-  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1745`),
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1759`),
   and each entry takes its verdict (`verdict`,
   `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
   the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
@@ -1706,7 +1706,7 @@ first Ping one period in, and say why in their own two lines
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
   writes match only a row a registration admits, live and not quarantined
-  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1793`): the hello's, the
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1807`): the hello's, the
   teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
   none of them changes the `status` of a removed or a quarantined row; the heartbeat
   writes its other fields on such a row as on any other. `rc.row_liveness_check`
@@ -2348,8 +2348,8 @@ The cancel arm's own line, `agent connection cancelled by Hub; exiting read-loop
 | `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1490`) |
 | `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1518`) |
 | `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1533`) |
-| `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (FR-155 P1c: `generation_check::run`, `crates/modules/fleet/src/generation_check.rs:105`, with `rc.row_liveness_check` off, and the round's `after_read`, `:277`, with it on, #4704). Nothing is sent to the device first |
-| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:442`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1394`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)). A pod's round ends a connection the same way, told unless `rc.removal_goodbye` is off, once it reads the device's row removed, or once two of its reads in a row miss the row (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704, [above](#connection-hygiene)) |
+| `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:294`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (FR-155 P1c: `generation_check::run`, `crates/modules/fleet/src/generation_check.rs:105`, with `rc.row_liveness_check` off, and the round's `after_read`, `:277`, with it on, #4704). Nothing is sent to the device first |
+| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:442`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1394`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:85`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)). A pod's round ends a connection the same way, told unless `rc.removal_goodbye` is off, once it reads the device's row removed, or once two of its reads in a row miss the row (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704, [above](#connection-hygiene)) |
 | `quarantined` | a pod's round read the device's row quarantined, and 5 s (`REMOVED_CLOSE_WITHIN`) have passed since it took this connection out of the hub (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704). The device was told the upgrade's `rc:goodbye AgentDeleted`, and the teardown closes the socket with the upgrade's close frame 4003 `agent_deleted` (`close_queue`, `crates/modules/fleet/src/socket.rs:2374`) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
@@ -2425,7 +2425,7 @@ says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
 `crates/remote_control/src/models.rs:1269`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
 `crates/remote_control/src/signaling.rs:2792`; the send, `socket.rs:414`). The level is
-the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1181`), one
+the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1192`), one
 word of `Level` (`crates/remote_control/src/handover.rs:21`):
 
 | The hello says `ws-handover` | `rc.control_ws_handover` | The device is told |
@@ -2520,7 +2520,7 @@ those lines were one DEBUG line per item: two for each request, one for each pee
 overlay fan-out, one for each inserted row and one for each WS message sent or received.
 Since #4402 they write at TRACE, except a request's finished line for a 4xx, a 5xx or an
 answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a pass over a network writes one
-`overlay: delta fanned out` line with its counts (`crates/modules/network/src/teller.rs:632`).
+`overlay: delta fanned out` line with its counts (`crates/modules/network/src/teller.rs:646`).
 The other part of the size was colour codes. The server coloured every line whatever its output
 was, and in the first hour after that change the codes were 41 % of the busier pod's bytes. It
 now colours only when stdout is a terminal and `NO_COLOR` is unset or empty
@@ -2596,10 +2596,10 @@ stateDiagram-v2
   device's is `ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default and never under 4. A tunnel
   client's is `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT`: unset by default, which counts its
   sockets against no number, and never under 8 (`WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR`,
-  `crates/config/src/settings.rs:1870`), since each forward and SOCKS5 process holds a
+  `crates/config/src/settings.rs:1881`), since each forward and SOCKS5 process holds a
   socket and they all dial again at once after a roll. A device's on the relay is
   `ROOMLER__WS__SOCKET_BUDGET_RELAY`: unset by default, and never under 4
-  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1882`). At `shadow` the
+  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1893`). At `shadow` the
   number decides which sockets the record marks. At `act` it decides which are ended:
   for each socket over the number, the oldest that still waits, and never the one just
   let in.
@@ -2809,7 +2809,7 @@ stateDiagram-v2
   a bound for any page.
 - **The ceiling is a number of seats** (`ROOMLER__WS__SOCKET_BUDGET_PERSON`, unset by
   default and never under 8: `person_seats_at_most`,
-  `crates/config/src/settings.rs:1920`). With no number, nothing is held against one.
+  `crates/config/src/settings.rs:1931`). With no number, nothing is held against one.
 - **At `act`, one page more than the ceiling is let in**, and the seat open longest that
   carries no call and no session ends for it (`idle_seat`,
   `crates/core/src/ws/budget.rs:406`). Its page reads the line

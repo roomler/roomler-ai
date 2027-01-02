@@ -548,11 +548,22 @@ pub struct OverlaySettings {
     ///
     /// Env: `ROOMLER__OVERLAY__MULTI_BLOCK_ENABLED`.
     pub multi_block_enabled: bool,
+    /// #5600 — tell the other pods which devices of an overlay network joined,
+    /// left or changed here, so that the devices they hold hear of it within a
+    /// few seconds. Default **true**; a pod from before the setting ignores what
+    /// it is told. `false` is the kill switch: this pod announces nothing and
+    /// drops what it hears, and a device on another pod then hears of a join with
+    /// its own next message, up to 20 minutes later. A removal and an edit of the
+    /// access rules are announced either way.
+    /// Env: `ROOMLER__OVERLAY__ANNOUNCE`.
+    #[serde(default = "default_true")]
+    pub announce: bool,
 }
 
 impl Default for OverlaySettings {
     fn default() -> Self {
         Self {
+            announce: true,
             blocks_enabled: true,
             block_prefix: 22,
             // rc.301 shipped the P2a forward-compat set (prefix-aware
@@ -2117,6 +2128,7 @@ impl Settings {
             .set_default("stats.enabled", true)?
             .set_default("stats.platform_admins", None::<String>)?
             .set_default("stats.geoip_mmdb", None::<String>)?
+            .set_default("overlay.announce", true)?
             .set_default("overlay.blocks_enabled", true)?
             .set_default("overlay.block_prefix", 22)?
             .set_default("overlay.multi_block_enabled", false)?

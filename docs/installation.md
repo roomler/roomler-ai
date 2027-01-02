@@ -6316,7 +6316,7 @@ The device's word for the push (`UpdateWaitWord`,
 | one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2469` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2900` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1512`) |
-| the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1249` |
+| the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1260` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
 | the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1370` |
 

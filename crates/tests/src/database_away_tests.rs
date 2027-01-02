@@ -403,5 +403,9 @@ async fn a_peer_on_the_other_server_is_not_told_that_a_connected_device_is_away(
     }
     let (_, peer) = &mut sockets[0];
     says_an_address(peer, "198.51.100.3:41641").await;
-    assert_eq!(told(brings(peer).await), [false], "it has left");
+    // Two words can say it: the leave that the first device's server announces (#5600),
+    // and the rows that come back with the peer's own address.
+    let said = told(brings(peer).await);
+    assert!(!said.is_empty(), "nobody said that it has left");
+    assert!(said.iter().all(|there| !there), "it has left: {said:?}");
 }

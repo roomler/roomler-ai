@@ -359,7 +359,7 @@ admitted ends with it, on every pod.** The spec is
 | a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:67`; the request, `crates/modules/remote/src/controller.rs:927`; the resume, `:1250` |
 | the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 whatever its state and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:79`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:52` |
 | a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1591` |
-| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3468` |
+| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3467` |
 | a tunnel client, on every path that asks | admitted only while its owner is a member of its org, read at each call | `tunnel_admission::admission`, `crates/modules/network/src/tunnel_admission.rs:91` ([below](#a-tunnel-client-ends-with-its-owners-membership)) |
 
 - **Read where it decides, with no switch.** Each gate reads the membership at its
@@ -424,9 +424,9 @@ admitted ends with it, on every pod.** The spec is
   `exec_request`; an SSH grant's: `ssh_grant`; a forward's flow: `session`, `flow`,
   `proto` and `dst`), `cause` (`member_removed`, `right_removed` or `recheck`) and
   `why`.
-- **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1296`, default
+- **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1307`, default
   `true`) turns off the ends of sessions at a change and the re-check, and
-  `rc.device_access_ends` (`:1325`, default `true`) those of Fleet RPC calls, roomler
+  `rc.device_access_ends` (`:1336`, default `true`) those of Fleet RPC calls, roomler
   SSH sessions and tunnel forwards' flows; neither turns off a gate's rule.
 - **The devices a removed person owns stay in the org**, their rows unchanged
   (FR-163 D3): removing one stays a device manager's decision.
