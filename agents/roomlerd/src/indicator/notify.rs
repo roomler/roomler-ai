@@ -39,6 +39,11 @@
 //!   its close the helper reads the server's signals until the server says
 //!   the notification closed, for half a second from the daemon's close at
 //!   most, or a moment after a `Notify` that answered later than that.
+//! - **Whose session.** A question's notification goes to the person the
+//!   desktop app would ask ([`crate::companion::asked_session`], #5431): for a
+//!   system daemon the one at this machine's own screen, for a per-user one its
+//!   own person. With a login screen there, nobody is asked. The being-viewed
+//!   notice goes where it always went, into the session that is shown.
 //! - **A helper the daemon gives up on** (no "up" within 5 s) is let go the
 //!   same way, and killed only if it is still there 1 s later (#3886): a
 //!   notification it did post, its line late, comes down with it. It posts
@@ -324,6 +329,8 @@ mod parent {
         DISCONNECT, Request, Said, consent_answer, consent_request, enabled, parse,
         viewing_enabled, viewing_request,
     };
+    use crate::capture::portal::helper::{SpawnError, helper_session};
+    use crate::companion::GraphicalSession;
     use crate::indicator::{ConsentSender, PromptView};
     use bson::oid::ObjectId;
     use std::collections::HashMap;
@@ -443,6 +450,7 @@ mod parent {
             let stdin = launch(
                 &consent_request(view, now),
                 "prompt",
+                session_of_a_question,
                 on_said,
                 on_end,
                 still_wanted,
@@ -521,6 +529,83 @@ mod parent {
         }
     }
 
+    /// #5431 — whose session a consent question's notification is posted in, for
+    /// a daemon of `euid`: the person the desktop app would ask
+    /// ([`crate::companion::asked_session`]), or why nobody is there to ask.
+    fn session_of_a_question(euid: u32) -> Result<GraphicalSession, SpawnError> {
+        crate::companion::asked_session_within(euid)
+            .map_err(|none| SpawnError::Other(none.words().to_owned()))
+    }
+
+    /// #5431 — whose session a question's notification is posted in.
+    #[cfg(test)]
+    mod asked_tests {
+        use super::{SpawnError, session_of_a_question};
+        use crate::companion::GraphicalSession;
+        use crate::companion::session_walk_stand_in::{StandIn, ana, blocking};
+        use std::sync::{Arc, Mutex};
+
+        /// A question's notification is for the person whom the app would ask:
+        /// for a system daemon the one at the screen, for a per-user daemon its
+        /// own person.
+        ///
+        /// Red before #5431: at the login screen it was tried in the login
+        /// screen's own session.
+        #[test]
+        fn a_questions_notification_goes_to_the_person_who_is_asked() {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let stood = StandIn::new({
+                let asked = asked.clone();
+                move |uid, persons_only| {
+                    asked.lock().unwrap().push((uid, persons_only));
+                    Ok(if persons_only {
+                        ana()
+                    } else {
+                        GraphicalSession {
+                            uid: 120,
+                            name: "gdm".into(),
+                            ..ana()
+                        }
+                    })
+                }
+            });
+            for euid in [0, ana().uid] {
+                let session = blocking(&stood, || session_of_a_question(euid));
+                assert_eq!(session.ok(), Some(ana()), "a daemon of uid {euid}");
+            }
+            assert_eq!(
+                *asked.lock().unwrap(),
+                [(None, true), (Some(ana().uid), true)]
+            );
+        }
+
+        /// At the login screen with nobody signed in it is posted nowhere, and
+        /// the log gets logind's own words.
+        ///
+        /// Red before #5431: it was tried in the login screen's own session.
+        #[test]
+        fn a_questions_notification_goes_nowhere_with_nobody_there() {
+            const WHY: &str = "nobody is signed in at this machine's screen (the login screen is \
+                               showing, session c1)";
+            let stood = StandIn::new(|_, persons_only| {
+                if persons_only {
+                    return Err(WHY.into());
+                }
+                Ok(GraphicalSession {
+                    uid: 120,
+                    name: "gdm".into(),
+                    ..ana()
+                })
+            });
+            for euid in [0, 1000] {
+                match blocking(&stood, || session_of_a_question(euid)) {
+                    Err(SpawnError::Other(why)) => assert_eq!(why, WHY),
+                    other => panic!("a daemon of uid {euid}: {other:?}"),
+                }
+            }
+        }
+    }
+
     /// Post `req` from inside the person's session and wait, at most
     /// [`SHOW_BUDGET`], for it to be up. What the person then does goes to
     /// `on_said`, on the reader's own thread, and `on_end` runs once the helper
@@ -533,17 +618,18 @@ mod parent {
     fn launch(
         req: &Request,
         what: &str,
+        session_of: impl Fn(u32) -> Result<GraphicalSession, SpawnError>,
         on_said: impl FnMut(&Said) + Send + 'static,
         on_end: impl FnOnce() + Send + 'static,
         still_wanted: impl Fn() -> bool,
     ) -> Result<std::process::ChildStdin, String> {
-        use crate::capture::portal::helper::{SpawnError, helper_session, spawn_child_in};
+        use crate::capture::portal::helper::spawn_child_in;
         if !still_wanted() {
             return Err(WITHDRAWN.into());
         }
         // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
         let euid = unsafe { libc::geteuid() };
-        let spawned = helper_session(euid).and_then(|session| {
+        let spawned = session_of(euid).and_then(|session| {
             if !still_wanted() {
                 return Err(SpawnError::Other(WITHDRAWN.into()));
             }
@@ -964,9 +1050,10 @@ mod parent {
         };
         // Its session's end is read after the show (`Viewing::Pending`
         // below), so the show itself is always wanted.
-        let posted =
-            tokio::task::spawn_blocking(move || launch(&req, "viewing", on_said, on_end, || true))
-                .await;
+        let posted = tokio::task::spawn_blocking(move || {
+            launch(&req, "viewing", helper_session, on_said, on_end, || true)
+        })
+        .await;
         match posted {
             Ok(Ok(stdin)) => {
                 tracing::info!(

@@ -1,6 +1,6 @@
 # FR-147: On a Mac, a root step of ours does nothing inside a person's home — what changes there is done by a process of that person
 
-**Issue:** [#3834](https://github.com/gjovanov/roomler-ai/issues/3834) · **Status:** claimed 2026-11-13. P1's first half, the person's child `roomlerd one-row-home <verb>`, landed as #3838 (`0a6fd3f95`, 2026-11-15): inert, nothing calls it until root's side does. The operator ruled D1 to D7 as recommended on 2026-11-19; D8 stays open. Root's side, P1's second pull request (#4050), makes the child live from the release that carries it; its lab cells (C1 to C15) read that release's candidate before its tag. P2 cannot work as designed (a person cannot rename a folder root owns), so P2, C16 and AC6 are blocked on D8
+**Issue:** [#3834](https://github.com/gjovanov/roomler-ai/issues/3834) · **Status:** claimed 2026-11-13. P1's first half, the person's child `roomlerd one-row-home <verb>`, landed as #3838 (`0a6fd3f95`, 2026-11-15): inert, nothing calls it until root's side does. The operator ruled D1 to D7 as recommended on 2026-11-19, and D8 on 2026-12-23: no automatic reclaim, and a refusal under `sudo`. Root's side, P1's second pull request (#4050), makes the child live from the release that carries it; its lab cells (C1 to C15) read that release's candidate before its tag. P2, C16 and AC6 fall away with that ruling; the refusal is P3's ("The refusal under `sudo`")
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) P3c (`sudo roomlerd one-row`, released in 0.4.200), #3825 (a root command's folders come from its own account), #3846 (the screen worker's give-up names an administrator's `sudo` command, where #3825's line had the person run `mv`)
 **Related:** #3802 (its first criterion), #3763, #3702
 
@@ -26,7 +26,7 @@ until the supervisor gave up. After this FR:
 - **`sudo roomlerd one-row --revert` puts back a Mac converted by any release**, including those converted by
   every release before the one that carries root's side, whose copies sit in the person's folder.
 - **A folder that root made** is put back today by an administrator's command (#3846); whether it comes back without
-  one is D8, because P2 as designed cannot work. The other root writes under a home are each moved to the person's
+  one was D8, and the operator ruled that it does not. The other root writes under a home are each moved to the person's
   process or removed (P3).
 
 ## Evidence
@@ -615,10 +615,14 @@ For `one-row`, the first maker of the person's folder is always the person's own
 
 ### P2: the folder comes back without a pasted line
 
-**P2 cannot work as designed, and waits on D8.** Its verb has the person's child rename `<F>`, a folder that root
+**P2 is not built: the operator ruled on 2026-12-23 that nothing reclaims such a folder by itself (D8).** An
+administrator does it, with the command #3846 prints, and since #3834's refusal no command typed with `sudo` makes a
+new one. The design below is kept as it was written.
+
+It could not work as designed either. Its verb has the person's child rename `<F>`, a folder that root
 owns, and on macOS a person can never rename or move a directory another account owns (Evidence, the correction
-under #3825). Only an administrator can, which is the command #3846 prints. The design below is kept as it was
-written. It is not a plan until D8 is decided: drop the automatic reclaim, or have root do it another way.
+under #3825). Read on 2026-12-31 on hosted runners: that holds on macOS 15.8.3, and macOS 26.7.3 does let a person
+move a folder of root's out of a folder of their own. The ruling does not rest on it.
 
 The verb `reclaim-folder`, which the root daemon's supervisor runs through `spawn_person` when the console person's
 folder is not theirs: before it starts the screen worker, not after five fast exits.
@@ -645,7 +649,7 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 |---|---|---|
 | `crates/agent-core/src/logging.rs:239-258`, through appdirs | a root command made `<F>/logs` under its caller's `HOME` (#3802) | write; fixed by #3825 (`appdirs.rs:327-361`) |
 | `agents/roomlerd/src/instance_lock.rs:393-409` | the lock's path from `BaseDirs`, which reads `$HOME` (`:402-403`); reached by `run`. Typed by hand as `sudo roomlerd run`, the daemon takes its lock under the CALLER's `~/Library/Caches`. That is not the file the launchd daemon holds for the same config (`/var/root/Library/Caches`; the name is a hash of the config path, `lock_id`, `:108-112`, held by `flock`, `unix_acquire`, `:317-385`), so the second daemon is not refused as a second instance | write |
-| `agents/roomlerd/src/service.rs:2950-2982` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:2980-2982`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
+| `agents/roomlerd/src/service.rs:2988-3020` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:3018-3020`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
 | `scripts/install.sh:2363-2367` | the uninstall removes every account's `<L>/com.roomler.agent.plist` and `com.roomler.desktop.plist`, as root up to 0.4.271 | remove; since #5556 by a process of that person (`remove_as_persons`, `:1815`), and only `/var/root`'s two by root |
 | `scripts/install.sh:2386-2388` | the uninstall removes the roomler folders of the account that ran it and of the person at the console (`account_config_paths`, `:1950`), as root up to 0.4.271; another account's are listed | remove; since #5556 by a process of that person, and only `/var/root`'s by root. What root made in a home stays there and is named ([installation.md](../installation.md#on-a-mac-a-persons-files-go-through-that-person-5556)) |
 | `scripts/install.sh:1115` | `as_root grep` of the console person's `config.toml` | read |
@@ -654,14 +658,42 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 | `macos_supervisor.rs:1319-1326` | root's `lstat` of the console person's folder | read; P2 moves it into the child |
 | `agents/roomlerd/src/files.rs:220-235` (`process_home`) | `BaseDirs`, from `$HOME`: typed as `sudo roomlerd run`, the daemon's active home is the caller's, not root's `/var/root` | read |
 | `agents/roomlerd/src/files.rs:5492-5502` (`default_download_dir`) | `UserDirs`, from `$HOME`: typed as `sudo roomlerd run`, it names the caller's `~/Downloads` as the folder a received file goes to | write |
-| `agents/roomlerd/src/recording/folder.rs:215-234` (`default_choice`) | `BaseDirs` and `UserDirs`, from `$HOME`: typed as `sudo roomlerd record` (a hidden command, `app.rs:572-573`), it names the caller's Movies folder and makes it when missing (`create_dir_all`, `:267`) | write |
-| `agents/roomler-cli/src/config.rs:102-116` (`default_config_path`, its `ProjectDirs` from `tunnel_dirs`, `:120-125`) | `ProjectDirs`, from `$HOME`: `sudo roomler enroll`, `forward` and `socks5` without `--config` (and without `--daemon`) run as root and read AND SAVE the caller's tunnel config, `config.toml` in the tunnel CLI's own config folder in the caller's home (the roomler CLI's `default_config_path` defines that path, `agents/roomler-cli/src/config.rs:102-116`; `enroll`: `cli.rs:1523`; `forward` and `socks5` renew a token that is due, `cli.rs:1185-1187`, `:1203-1205`, through `save_renewed_token`, `credential.rs:166`, `config.rs:609`). Not established: whether that save leaves the person's file owned by root | write |
+| `agents/roomlerd/src/recording/folder.rs:216-235` (`default_folders`, which `default_choice` reads) | `BaseDirs` and `UserDirs`, from `$HOME`: typed as `sudo roomlerd record` (a hidden command, `app.rs:572-573`), it names the caller's Movies folder and makes it when missing (`create_dir_all`, `:346`) | write |
+| `agents/roomler-cli/src/config.rs:102-116` (`default_config_path`, its `ProjectDirs` from `tunnel_dirs`, `:120-125`) | `ProjectDirs`, from `$HOME`: `sudo roomler enroll`, `forward` and `socks5` without `--config` (and without `--daemon`) run as root and read AND SAVE the caller's tunnel config, `config.toml` in the tunnel CLI's own config folder in the caller's home (the roomler CLI's `default_config_path` defines that path, `agents/roomler-cli/src/config.rs:102-116`; `enroll`: `cli.rs:1523`; `forward` and `socks5` renew a token that is due, `cli.rs:1185-1187`, `:1203-1205`, through `save_renewed_token`, `credential.rs:163`, `config.rs:609`). Not established: whether that save leaves the person's file owned by root | write |
 
-The source gate (`crates/agent-core/src/folder_gate.rs:279-345`) holds six of these reads as tracked by this FR on
+The source gate (`crates/agent-core/src/folder_gate.rs:280-339`) held six of these reads as tracked by this FR on
 macOS builds: `process_home`, `default_download_dir`, `unix_lock_path`, `plist_path`, the `roomler` CLI's
 `default_config_path` and `default_choice`. Each is entered by a command typed with `sudo`, which on macOS keeps the
 caller's `HOME`. AC10 asks that none is left. Of the reads an earlier row of this table left undetermined,
-`files.rs:5579-5583` is Linux's `own_home_and_downloads` and `:7955` is a test.
+`files.rs:5579-5583` is Linux's `own_home_and_downloads` and `:7955` is a test. Since the refusal below none of the six
+is tracked: each row says what refuses before the read (`default_choice`'s is `default_folders` now).
+
+#### The refusal under `sudo` (the second half of D8's ruling)
+
+One rule, in one function (`others_home::refuse`, `crates/agent-core/src/others_home.rs:45`): **this process is root,
+and the folder it would write to lies in a home that the account database gives another account.** Then the command
+changes nothing, sends nothing, names the folder and its owner, says what to run instead, and exits 1. It does not ask
+whether `sudo` was used, so these do not meet it: `sudo -H`, a root shell with root's own home, `sudo -u <person>`, a
+root job of launchd's. No refusal prints a command that would run as root in a home.
+
+| Row of the table above | Entered by | Now |
+|---|---|---|
+| `instance_lock.rs`, `process_home`, `default_download_dir` | `sudo roomlerd run`, `sudo roomlerd` | refused, before the lock |
+| `plist_path` | `sudo roomlerd service install` | refused. `uninstall` writes nothing there, but where the person has our login item it is refused too, since that item would stay and the command said it was gone. `start`, `stop` and `status` go on |
+| `default_choice` | `sudo roomlerd record`, `--out` on a folder in a home too | refused, before the folder is made |
+| `default_config_path` | `sudo roomler enroll`, `--config` on a file in a home too | refused, before the token is sent |
+| `default_config_path`, and the tunnel client's program folder | the setup wizard opened as root, its tunnel role | refused, before a pairing is asked for or a token is sent. Its device install goes on |
+| `default_config_path` | `sudo roomler forward`, `socks5` | go on, renew nothing and write nothing there; one line says how long the token still works, and a token that has run out is an error |
+
+Which commands are refused and which go on is in `docs/installation.md`, "Our commands under `sudo` on a Mac". `roomlerd --config <a file in a home> run` as root is refused too, whatever `HOME` says, because the daemon writes that
+file and beside it. One start is left out: launchd's own (the parent process is 1). No launchd job, conversion, revert,
+update or package of any published version names a config in a home (read on 2026-12-31 over every `agent-v*` tag), but
+an administrator's own job may, and that Mac keeps its daemon.
+
+**What the ruling takes away and what stays.** P2, C16 and AC6 fall away, because they are the automatic reclaim. AC1 to
+AC5 are P1's and do not depend on it. AC7 to AC10 stay.
+
+**Linux** has no such command since #3866: a root command there uses root's own folders whatever `HOME` says.
 
 Not swept: `agents/roomler-setup/src/unix_daemon.rs`, the self-updater, `cleanup-legacy-install`, and fleet exec as
 root.
@@ -720,16 +752,16 @@ where macOS does not. Cell C8 reads it.
 | C13 the bootstrap form (D6) | `launchctl asuser <uid> /usr/bin/sudo -n -u '#<uid>' -- /bin/launchctl bootstrap gui/<uid> <P>`, sent by root, loads the job (`launchctl print`); `fs_usage` during it shows which process opens `<P>` |
 | C14 the child and AppKit | each child's run time in `one-row.log` is under 1 s, and `log show --predicate 'process == "roomlerd"'` over the run has no AppKit or WindowServer line of a child's pid |
 | C15 what only a Mac shows | `read`'s writable answer for `<L>` against a real write under `~/Library`'s ACLs; whether `put-back`'s new plist raises a "Background Items Added" notice where today's rename did not |
-| C16 (P2, waits on D8) a Mac in the #3802 state, P2's candidate | as written it cannot pass, because the person's child cannot rename `<F>`; it is written again once D8 is decided. As written: the root daemon reclaims `<F>` before the first worker: `<F>` the person's, `<F>.made-by-root-<stamp>` beside it, `gui_worker attached: true`, the row's permissions not `["no-gui-session"]`, C7's read clean; with P2's switch off, today's give-up and #3846's administrator's command |
+| C16 (P2: falls away with D8's ruling, not read) a Mac in the #3802 state, P2's candidate | as it was written: the root daemon reclaims `<F>` before the first worker: `<F>` the person's, `<F>.made-by-root-<stamp>` beside it, `gui_worker attached: true`, the row's permissions not `["no-gui-session"]`, C7's read clean; with P2's switch off, today's give-up and #3846's administrator's command |
 
 ## Phases
 
 | phase | what | kill switch, or back-out | status |
 |---|---|---|---|
 | P1 | the conversion, its undo and its revert through the person's child: `one_row_home.rs` (the verbs, the identity checks, the dispatch as the first statement of the binary's `main`, `agents/roomlerd/src/bin/roomlerd.rs:20`), `output_bounded_fed`, `config::parse_text`, `appdirs::account_entry`, then `spawn_person` with its hook, root's records, the new `Host` types, the refusals and their lines, `put-back-legacy`, and the tests above. Two pull requests (the child, inert until called; then root's side), shipped in ONE release | none: `one-row` is a one-shot command an administrator runs. A conversion that fails undoes itself, and a converted Mac goes back with `--revert`. A back-out is a later release whose `one-row` refuses to convert and keeps P1's `--revert`, never an older binary, which does not read root's records | the child: landed as #3838 (`0a6fd3f95`, 2026-11-15), inert until root's side calls it. Root's side: #4050, after D1 to D7 were ruled on 2026-11-19; it makes the child live from the release that carries it, whose candidate C1 to C15 read before its tag |
-| P2 | `reclaim-folder`, run by the root daemon before the screen worker, in place of the printed line. As designed it cannot work: the person's child cannot rename a folder root owns | a switch whose off state is today's give-up with #3846's administrator's command, named in its pull request | blocked on D8 |
-| P3 | the other root writes and removals under a home (P3's table), one issue and pull request each; the rows not determined are read first | each pull request names its own. The uninstall is a one-shot script with no switch: its change is backed out by reverting it | not started |
-| P4 | the field read: C1 to C15 with P1's candidate (C13 decides D6), C16 with P2's, each P3 change's own read, then AC8 on a released build | read only | not started |
+| P2 | `reclaim-folder`, run by the root daemon before the screen worker, in place of the printed line. As designed it cannot work: the person's child cannot rename a folder root owns | a switch whose off state is today's give-up with #3846's administrator's command, named in its pull request | not built: D8, ruled on 2026-12-23 |
+| P3 | the other root writes and removals under a home (P3's table), one issue and pull request each; the rows not determined are read first | each pull request names its own. The uninstall is a one-shot script with no switch: its change is backed out by reverting it | the commands typed with `sudo`: the refusal above, #3834. The tunnel role of `install.sh`: #5538. The uninstall's removals: #5558 |
+| P4 | the field read: C1 to C15 with P1's candidate (C13 decides D6), each P3 change's own read, then AC8 on a released build | read only | not started |
 | Docs | the docs below, each in the pull request of the phase it describes | none | P1's in #4050 |
 
 - **P1 leaves working by itself**: `one-row` and `--revert` on new Macs and on Macs converted by every release before
@@ -738,8 +770,7 @@ where macOS does not. Cell C8 reads it.
   fits (R2, R4), else its words. The child and root's
   side ship in one release: a release with root's side and no revert of older copies could not revert those Macs.
   Acceptance: AC1 to AC5.
-- **P2 leaves working**: as designed, nothing. The person's child cannot rename a folder root made, so what P2
-  leaves is D8's to say. Acceptance: AC6, written again with D8.
+- **P2** is not built (D8's ruling), and AC6 falls away with it.
 - **P3 leaves working**: each row on its own. Acceptance: AC7.
 - **P4** reads each phase on a Mac, and AC8 on a released build.
 
@@ -766,10 +797,8 @@ The docs:
   from a roomlerd process with effective uid 0 over C1 to C5.
 - [ ] **AC4** (the child's credentials): C8 (a) and (c) pass, and (b) where `eslogger` runs.
 - [ ] **AC5** (D6): C13's read is in the field log, and P1 ships the bootstrap form it supports.
-- [ ] **AC6** (P2, waits on D8): as written it cannot pass, because the person's child cannot rename a folder root
-  owns; it is written again once D8 is decided. As written: C16 passes, a Mac in the #3802 state gets its screen
-  back with no pasted command, and with the switch off it behaves as today. Until then such a Mac gets its screen
-  back by #3846's administrator's command.
+- **AC6** (P2) falls away: the operator ruled on 2026-12-23 that nothing reclaims such a folder by itself. Such a Mac
+  gets its screen back by #3846's administrator's command.
 - [ ] **AC7** (P3): every write and removal in P3's table is done by the person's process or gone, and every row not
   determined is read and cleared or fixed, each in its own issue with a C7-style read of its own step.
 - [ ] **AC8** (field, a released build): C1, C2, C6 and C8 pass again on a Mac guest, and #3802's first criterion is
@@ -777,18 +806,17 @@ The docs:
 - [ ] **AC9** — Docs updated in house style (tables, the conversion as a mermaid sequence, `file:line` anchors):
   `docs/installation.md`'s three sections above, FR-43's P3c row and the module docs, linked from `docs/README.md`.
 - [ ] **AC10** (the source gate): no row of the source gate (`crates/agent-core/src/folder_gate.rs`) that is tracked
-  by this FR is left. Today six rows name #3834 on macOS builds (`folder_gate.rs:279-345`), each in P3's table with
-  its entry point.
+  by this FR is left. Six rows named #3834 on macOS builds; since the refusal under `sudo` none does.
 
 ## Open decisions
 
 **Ruled by the operator on 2026-12-23: D8 is no automatic reclaim, and a refusal under `sudo`.** What follows from the
 first half: P2 is the automatic reclaim, so it is not built, and AC6 falls with it, since it asks that such a Mac gets its
-screen back with no pasted command. #3846's printed administrator's command stays as it is today. The refusal is P3's:
-which commands of its table refuse, and what AC7 then reads, is settled in P3's own issues.
+screen back with no pasted command. #3846's printed administrator's command stays as it is today. The refusal is P3's
+("The refusal under `sudo`"): it names the commands of P3's table that refuse, and the ones that go on.
 
 **Ruled on 2026-11-19** ([#3834](https://github.com/gjovanov/roomler-ai/issues/3834)): D1 to D7 exactly as each
-recommends below; D8 stays open, with no recommendation. P1's root side (#4050) builds on D1 to D7.
+recommends below; D8 stayed open then, with no recommendation. P1's root side (#4050) builds on D1 to D7.
 
 - **D1. How the child becomes the person.** Recommended: a direct spawn with our own hook (`setsid`,
   `setgroups(1, [pw_gid])`, `setgid`, `setuid`, `umask`), the child's check of itself and root's check of each
@@ -814,8 +842,8 @@ recommends below; D8 stays open, with no recommendation. P1's root side (#4050) 
   Fallback: the uid alone.
 - **D8. P2 cannot work as designed.** Its verb has the person's child rename `<F>`, and on macOS a person can never
   rename or move a directory another account owns (Evidence, the correction under #3825). Drop the automatic
-  reclaim, or have root do it another way. Open, with no recommendation. The rule above bears on the second. Until
-  it is decided, P2, C16 and AC6 wait, and the #3802 state is repaired by #3846's administrator's command.
+  reclaim, or have root do it another way. Ruled on 2026-12-23: dropped, and a refusal under `sudo` in its place. The
+  #3802 state is repaired by #3846's administrator's command.
 
 ## Out of scope
 

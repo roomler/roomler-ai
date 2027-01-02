@@ -408,6 +408,16 @@ fn unix_lock_path(id: &str) -> Result<std::path::PathBuf> {
     Ok(parent.join(format!("roomler-agent-{id}.lock")))
 }
 
+/// The folder a daemon's lock is in on a Mac, in the home `HOME` names, as its
+/// Downloads and the home it checks folders against are: what a root `run`
+/// asks before it starts (#3834).
+#[cfg(target_os = "macos")]
+pub fn lock_folder() -> Result<std::path::PathBuf> {
+    let mut folder = unix_lock_path("")?;
+    folder.pop();
+    Ok(folder)
+}
+
 /// A refused lock file's error: its path, what was found, and that it was
 /// left as it is.
 #[cfg(all(unix, not(target_os = "windows")))]

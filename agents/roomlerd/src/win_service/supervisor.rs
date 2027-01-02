@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use roomler_node_core::no_wait::{self, Deadline};
 
-use self::our_program::OurProgram;
+use self::{orders::Orders, our_program::OurProgram};
 use super::stop_event::HostStopEvent;
 
 use windows_sys::Win32::Foundation::{
@@ -62,7 +62,10 @@ use windows_sys::Win32::System::JobObjects::{
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
-use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTSConnectState, WTSDisconnected,
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
@@ -187,6 +190,39 @@ pub fn active_console_session_id() -> Option<u32> {
     } else {
         Some(id)
     }
+}
+
+/// #5299 — whether session `session_id` is on no screen: its person has
+/// switched to another account or closed their Remote Desktop, and stays signed
+/// in behind. A locked session is on its screen. `false` too when Terminal
+/// Services does not say. It asks another process, so never on the signalling
+/// loop.
+pub fn session_is_disconnected(session_id: u32) -> bool {
+    let mut buffer: *mut u16 = std::ptr::null_mut();
+    let mut bytes: u32 = 0;
+    // SAFETY: `WTS_CURRENT_SERVER_HANDLE` names this server, and `buffer` and
+    // `bytes` are out-pointers the API writes. What it allocates is released
+    // below.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            WTSConnectState,
+            &mut buffer,
+            &mut bytes,
+        )
+    };
+    if ok == 0 || buffer.is_null() {
+        return false;
+    }
+    let state = (bytes as usize >= std::mem::size_of::<WTS_CONNECTSTATE_CLASS>()).then(|| {
+        // SAFETY: `WTSConnectState` answers with one `WTS_CONNECTSTATE_CLASS`,
+        // and the buffer holds that many bytes.
+        unsafe { buffer.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned() }
+    });
+    // SAFETY: the query's own allocation, freed once.
+    unsafe { WTSFreeMemory(buffer.cast()) };
+    state == Some(WTSDisconnected)
 }
 
 /// `WTSQueryUserToken` wrapper. Must be called from a process running
@@ -1909,36 +1945,20 @@ pub fn run(
     // when this host stops.
     let mut boot_ops = super::boot_ops::BootOps::new();
 
+    // What the control handler sends, heard here and right before a worker starts (#5196).
+    let mut orders = Orders::new(rx);
+
     loop {
-        // Drain pending events without blocking, so a flurry of
-        // SessionChange notifications gets coalesced into one
-        // resolution pass.
-        let mut shutdown = false;
-        loop {
-            match rx.try_recv() {
-                Ok(SupervisorEvent::Shutdown) => {
-                    shutdown = true;
-                    break;
-                }
-                Ok(SupervisorEvent::SessionChanged) => {
-                    tracing::info!("supervisor: SessionChange received; will resolve");
-                    // rc.51: a session change (logon / unlock /
-                    // fast-user-switch) is exactly the signal that a
-                    // previously-doomed pre-logon spawn may now
-                    // succeed — clear any pending backoff so the next
-                    // loop iteration spawns immediately instead of
-                    // waiting out a stale (up to 60 s) `respawn_at`.
-                    respawn_at = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    tracing::warn!("supervisor: control channel closed; treating as shutdown");
-                    shutdown = true;
-                    break;
-                }
-            }
+        if orders.session_changed() {
+            // rc.51: a session change (logon / unlock /
+            // fast-user-switch) is exactly the signal that a
+            // previously-doomed pre-logon spawn may now
+            // succeed — clear any pending backoff so the next
+            // loop iteration spawns immediately instead of
+            // waiting out a stale (up to 60 s) `respawn_at`.
+            respawn_at = None;
         }
-        if shutdown {
+        if orders.stop() {
             // #5133 — first, because Windows may be restarting: a look takes no time
             // to speak of, and what follows can take all there is.
             boot_ops.look();
@@ -2402,7 +2422,7 @@ pub fn run(
                         // One deadline for the two: they start one file.
                         let (exe, args) = (&worker_exe, &spawn_args);
                         let until = Deadline::for_a_start();
-                        let spawned = ours.keep(until).and_then(|()| {
+                        let spawned = orders.start(ours.keep(until), || {
                             tunnel_core::env::start_handing_on(
                                 &env,
                                 || {
@@ -2419,7 +2439,7 @@ pub fn run(
                             .and_then(|started| started)
                         });
                         match spawned {
-                            Ok(p) => {
+                            Ok(Some(p)) => {
                                 tracing::info!(
                                     pid = p.pid,
                                     session_id = sid,
@@ -2446,6 +2466,8 @@ pub fn run(
                                 // at 1 and made backoff never escalate.
                                 respawn_at = None;
                             }
+                            // #5196 — told to stop: the next pass does it, at once.
+                            Ok(None) => continue,
                             Err(e) => {
                                 let ladder = (&mut consecutive_failures, &mut respawn_at);
                                 if let Some(bo) =
@@ -2591,18 +2613,22 @@ pub fn run(
                     let token = winlogon_token::open_winlogon_primary_token(pid, sid)
                         .context("open_winlogon_primary_token")?;
                     let until = Deadline::for_a_start();
-                    ours.keep(until)?;
                     // One deadline for the two starts there can be: they start one file.
-                    let (child, told) = ended::start_told(env, |env| {
-                        winlogon_token::spawn_system_in_session(
-                            &token,
-                            &worker_exe,
-                            &spawn_args,
-                            env,
-                            until,
-                        )
-                        .context("spawn_system_in_session")
-                    })?;
+                    let started = orders.start(ours.keep(until), || {
+                        ended::start_told(env, |env| {
+                            winlogon_token::spawn_system_in_session(
+                                &token,
+                                &worker_exe,
+                                &spawn_args,
+                                env,
+                                until,
+                            )
+                            .context("spawn_system_in_session")
+                        })
+                    });
+                    let Some((child, told)) = started? else {
+                        return Ok(None);
+                    };
                     let (process, thread, child_pid, _child_sid) = child.into_raw_parts();
                     let started = OwnedProcess::from_raw_parts(process, thread, child_pid);
                     Ok(Some((started, told)))
@@ -2630,6 +2656,8 @@ pub fn run(
                         // the reset is uptime-gated in the reap path.
                         respawn_at = None;
                     }
+                    // #5196 — told to stop: the next pass does it, at once.
+                    Ok(None) if orders.stop() => continue,
                     Ok(None) => {
                         // No winlogon.exe found in `sid` — rare
                         // logon-transition race or Windows Sandbox /
@@ -3714,6 +3742,7 @@ pub(crate) fn merge_env_block(
 /// minute, on a thread of its own.
 mod crash_sweep;
 mod ended;
+mod orders;
 mod our_program;
 
 #[cfg(test)]
@@ -4388,6 +4417,13 @@ mod tests {
         // layouts. Just confirm the call doesn't panic and produces
         // either Some(u32) or None.
         let _ = active_console_session_id();
+    }
+
+    /// #5299 — a session Terminal Services does not know is not said to be on no
+    /// screen: what is not known changes nothing.
+    #[test]
+    fn a_session_that_is_not_there_is_not_said_to_be_disconnected() {
+        assert!(!session_is_disconnected(0xFFFF_FFF0));
     }
 
     // ─── rc.51: uptime-gated counter reset ─────────────────────────────────

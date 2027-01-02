@@ -95,10 +95,10 @@ loaded and elevated or not, and marks, saves and counts nothing.
   because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1606`), and
   the service's user-context worker whenever the service starts it with the person's standard
   rights: a standard user, `ROOMLERD_ELEVATE_WORKER=0`, or SystemContext waiting for a machine
-  enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1053`). None of
+  enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1089`). None of
   them can create the overlay interface: an unprivileged process cannot create a WireGuard TUN
   ([vmtest.md](vmtest.md)); on Windows `WintunCreateAdapter` is a privileged device install
-  (`supervisor.rs:412`), and the service's optional `netd` child hosts nothing yet.
+  (`supervisor.rs:448`), and the service's optional `netd` child hosts nothing yet.
 
 ---
 

@@ -1750,6 +1750,34 @@ jobs:
           sudo ROOMLERD_TEST_REQUIRE_ROOT=1 "$BIN" companion::tray_start_tests::as_root_ 2>&1 | tee /tmp/as-root.log
           grep -q "^test result: ok. 1 passed" /tmp/as-root.log || { echo "::error::the test did not run"; exit 1; }
 
+      # #3834 — a per-user command of ours that runs as root writes in no
+      # person's home. macOS's sudo leaves HOME on the person's, which is the
+      # refused case; `sudo -H` names root's own, where only a config of a
+      # person's is. The daemon's build is the steps' above. ROOMLERD_TEST_REQUIRE_ROOT
+      # turns each test's skip into a failure, and the counts say that they ran.
+      - name: "What a Mac refuses as root in a person's home (#3834)"
+        if: matrix.part == 1
+        run: |
+          set -euo pipefail
+          as_root() { # LOG, then the command that runs one test
+            log=$1; shift
+            sudo "$@" 2>&1 | tee "$log"
+            grep -q "^test result: ok. 1 passed" "$log" || { echo "::error::the test did not run"; exit 1; }
+          }
+          lib_test_binary() { # the build's messages
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' "$1" | head -1
+          }
+          cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server --no-run --message-format=json > /tmp/refused.json
+          BIN=$(lib_test_binary /tmp/refused.json)
+          "$BIN" app::refused_as_root_tests::a_person_is_never_refused | tee /tmp/refused-person.log
+          grep -q "^test result: ok. 1 passed" /tmp/refused-person.log || { echo "::error::the test did not run"; exit 1; }
+          as_root /tmp/refused-1.log ROOMLERD_TEST_REQUIRE_ROOT=1 "$BIN" app::refused_as_root_tests::as_root_in_a_persons_home
+          as_root /tmp/refused-2.log -H ROOMLERD_TEST_REQUIRE_ROOT=1 "$BIN" app::refused_as_root_tests::as_root_in_roots_own_home
+          cargo test -p roomler-cli --lib --no-run --message-format=json > /tmp/refused-cli.json
+          CLI=$(lib_test_binary /tmp/refused-cli.json)
+          "$CLI" config::tests::on_a_mac credential::tests
+          as_root /tmp/refused-3.log ROOMLERD_TEST_REQUIRE_ROOT=1 "$CLI" config::tests::on_a_mac::as_root_
+
       # FR-135 R12 (FR-167 #4996) — the vendored scrap's tests on the Mac, whose
       # capturer waits in `FrameSlot` for its stream's delivery: the slot's
       # wait returns within its budget with nothing put, a put wakes it, and
@@ -1888,10 +1916,10 @@ jobs:
       # is the wizard's only macOS build, and it runs after the agent release
       # it follows (FR-84 S1), so a macOS-only error there would leave
       # `/api/setup/macos` serving the previous wizard. Check only, `--bins` for
-      # main.rs's window guard.
-      - name: cargo check the setup wizard (the macOS daemon install)
+      # main.rs's window guard. #3834: and opened as root, its tunnel role stays out of a person's home (the script says how).
+      - name: cargo check the setup wizard (the macOS daemon install), and run it as root (#3834)
         if: matrix.part == 3
-        run: cargo check -p roomler-setup --lib --bins
+        run: cargo check -p roomler-setup --lib --bins && bash scripts/setup-wizard-as-root-mac-check.sh
 
       # FR-129 B2 — the macOS root half's machine id comes from the hardware
       # (`crates/agent-core/src/machine.rs`): `ioreg`'s IOPlatformUUID, and on
@@ -1906,10 +1934,10 @@ jobs:
       # it runs as, not from the `HOME` sudo kept from its caller
       # (`crates/agent-core/src/appdirs.rs`). Its test runs children of itself
       # with another `HOME`; the rule's other tests run on every lane, and only
-      # a Mac runs the macOS rule against a real account database. #4157: and the restore of a missing config, which a root daemon's start now runs through. #4379: and the load with no restore that the macOS supervisor's enrolled worker now runs on.
+      # a Mac runs the macOS rule against a real account database. #4157: and the restore of a missing config, which a root daemon's start now runs through. #4379: and the load with no restore that the macOS supervisor's enrolled worker now runs on. #3834: and whose home a folder is in, by the Mac's account database.
       - name: cargo test the agent's folders and its config restore on a real Mac (#3802, #4157)
         if: matrix.part == 3
-        run: cargo test -p roomler-node-core --lib -- appdirs::tests config::tests::a_missing_config_is_restored_from_prev_and_logged_as_missing config::tests::a_restored_config_brings_no_crash_to_the_next_start config::tests::a_missing_config_with_a_copy_that_does_not_load_leaves_nothing_written config::tests::previous_copy_reads_the_copy_and_writes_nothing config::tests::load_without_restore_never_reads_or_writes_the_prev
+        run: cargo test -p roomler-node-core --lib -- appdirs::tests others_home::tests config::tests::a_missing_config_is_restored_from_prev_and_logged_as_missing config::tests::a_restored_config_brings_no_crash_to_the_next_start config::tests::a_missing_config_with_a_copy_that_does_not_load_leaves_nothing_written config::tests::previous_copy_reads_the_copy_and_writes_nothing config::tests::load_without_restore_never_reads_or_writes_the_prev
 
       - name: Lint the macOS packaging
         if: matrix.part == 3

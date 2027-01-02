@@ -413,7 +413,14 @@ pub struct LaunchView {
 /// FR-129 C — the same rule as the Welcome cards, at the points no card stands
 /// in front of: a run resumed on the Token page, or a role that reached Rust
 /// any other way. Before a pairing is asked for and before a token is spent.
+///
+/// #3834 — on a Mac, the tunnel role of a wizard opened as root too, where it
+/// would go into another account's home.
 fn refuse_a_role_this_run_cannot_install(role: Role) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if role == Role::TunnelClient {
+        crate::orchestrator_tunnel::refuse_in_anothers_home()?;
+    }
     let os = crate::role::HostOs::current();
     let limit = crate::launch::role_limit_here();
     match refusal(os, role, limit, &detect_windows_install(os).kind) {
@@ -2398,6 +2405,44 @@ mod tests {
                 root: "eyJ.paired.sig".into()
             }
         );
+    }
+
+    /// #3834 — a wizard opened as root on a Mac: the tunnel role stops where it
+    /// would go into a person's home, at both points no card stands in front
+    /// of, and the daemon's role goes on. Run by its name under sudo, which
+    /// leaves `HOME` on the person's home, with `ROOMLERD_TEST_REQUIRE_ROOT`
+    /// set; without that there is nothing to run as root.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn as_root_the_tunnel_role_stays_out_of_a_persons_home() {
+        let asked = |role| refuse_a_role_this_run_cannot_install(role);
+        if std::env::var_os("ROOMLERD_TEST_REQUIRE_ROOT").is_none() {
+            assert_eq!(asked(Role::TunnelClient), Ok(()), "a person is not refused");
+            return;
+        }
+        assert!(roomler_localapi::process_is_root(), "not running as root");
+        // Port 9 of loopback is closed: a request would be another error.
+        let server = "http://127.0.0.1:9".to_string();
+        let paired = cmd_pair_start(server.clone(), Role::TunnelClient, "n".into(), None).await;
+        let page = tauri::ipc::Channel::new(|_| Ok(()));
+        let installed = cmd_install(
+            Role::TunnelClient,
+            server,
+            "t".into(),
+            None,
+            "n".into(),
+            None,
+            None,
+            None,
+            page,
+        )
+        .await;
+        for said in [paired.unwrap_err(), installed.unwrap_err().words] {
+            assert!(said.contains("was opened as root"), "{said}");
+            assert!(said.contains("no enrollment token was used"), "{said}");
+            assert!(said.contains("open Roomler Setup normally"), "{said}");
+        }
+        assert_eq!(asked(Role::DaemonUser), Ok(()));
     }
 
     #[test]

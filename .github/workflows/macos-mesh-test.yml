@@ -104,7 +104,9 @@ jobs:
           # Observed exactly that (run 31336223450: "new release available —
           # spawning installer and exiting", 3 s in). The earlier green run
           # only passed because the branch happened to equal the latest tag.
-          sudo bash -c 'ROOMLERD_AUTO_UPDATE=0 \
+          # -H: a root daemon runs in root's own home; in a person's it refuses
+          # (#3834).
+          sudo -H bash -c 'ROOMLERD_AUTO_UPDATE=0 \
             RUST_LOG=info,tunnel_core::overlay=debug \
             ./target/release/roomlerd --config /etc/roomler-ci/config.toml run \
             > /var/log/roomler-ci/agent.log 2>&1 &'

@@ -1918,7 +1918,7 @@ async fn daemon_main() -> Result<()> {
     let _timer_guard = win_timer::TimerResolutionGuard::request_1ms();
 
     // Reads no appdirs: every default of `Cli` is a constant.
-    let cli = Cli::parse();
+    let cli = parsed_cli()?;
 
     // RETIRED-NAME-ANCHOR: a migration note names BOTH halves by necessity.
     // docs/fr/FR-21
@@ -11017,5 +11017,217 @@ mod re_enroll_config_tests {
             said,
             "no existing config at config.toml; use `enroll` for first-time setup"
         );
+    }
+}
+
+/// The command line, once this process may do what it asks: #3834's refusal
+/// comes before anything is made or written, a log and a crash record too.
+fn parsed_cli() -> Result<Cli> {
+    let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    refuse_in_anothers_home(cli.command.as_ref(), cli.config.as_deref())?;
+    Ok(cli)
+}
+
+/// #3834 — on a Mac, the daemon's per-user commands that would write in
+/// another account's home as root (`others_home::refuse`): `run`, a bare
+/// `roomlerd` included, and `service install`. `service uninstall` asks only
+/// where that home has our login item. `run` asks for its lock's folder,
+/// and for the config it is given, which the daemon writes, and writes beside.
+/// `record` asks for itself, since its folder can be named
+/// (`recording::folder::refuse_as_root`). Every other command goes on: the
+/// machine's own steps (`one-row`, `--as-service`, `update-helper`,
+/// `self-update`, `enroll`, which keeps root's config in root's own folder or
+/// where `--config` says) and the ones that only read or stop.
+#[cfg(target_os = "macos")]
+fn refuse_in_anothers_home(command: Option<&Command>, config: Option<&Path>) -> Result<()> {
+    use roomler_node_core::others_home::refuse;
+    let (folder, instead) = match command {
+        None | Some(Command::Run { .. }) => (
+            roomlerd::instance_lock::lock_folder(),
+            "Run it without sudo, as the person who uses this Mac. The root service of a Mac is \
+             started by the system, not by this command.",
+        ),
+        Some(Command::Service {
+            action: ServiceAction::Install { as_service: false },
+        }) => (
+            service::launch_agents_folder(),
+            "Run it without sudo: this start belongs to the person who signs in. The root service \
+             of a Mac is `service install --as-service`.",
+        ),
+        Some(Command::Service {
+            action: ServiceAction::Uninstall { as_service: false },
+        }) => return service::refuse_anothers_login_item(),
+        _ => return Ok(()),
+    };
+    // A home that cannot be found is the command's own error to say.
+    if let Ok(folder) = folder {
+        refuse(&folder, instead)?;
+    }
+    if let (None | Some(Command::Run { .. }), Some(config)) = (command, config)
+        && !started_by_launchd()
+    {
+        refuse(
+            config,
+            "Run it without sudo, as the person whose config it is. The root service of a Mac is \
+             started by the system, with its own config, /etc/roomler/config.toml.",
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether launchd itself started this process. A job is what keeps a Mac's
+/// daemon there, and no job of ours, in any release, names a config in a home.
+/// One an administrator made by hand may, and that Mac keeps its daemon.
+#[cfg(target_os = "macos")]
+fn started_by_launchd() -> bool {
+    // SAFETY: `getppid` takes no arguments and cannot fail.
+    unsafe { libc::getppid() == 1 }
+}
+
+/// #3834 — the daemon's commands as root on a Mac, with the home `HOME` names a
+/// person's (as sudo leaves it) and root's own (`sudo -H`). CI's macOS lane runs
+/// each by its name under sudo, with `ROOMLERD_TEST_REQUIRE_ROOT` set; without
+/// that there is nothing to run.
+#[cfg(all(test, target_os = "macos"))]
+mod refused_as_root_tests {
+    use super::*;
+
+    /// The per-user commands that write in the home `HOME` names.
+    const PER_USER: &[&[&str]] = &[
+        &[],
+        &["run"],
+        &["--config", "/etc/roomler/config.toml", "run"],
+        &["service", "install"],
+    ];
+
+    /// Root's own commands on a Mac, and those that only read or stop.
+    const NOT_REFUSED: &[&[&str]] = &[
+        &["service", "install", "--as-service"],
+        &["service", "uninstall", "--as-service"],
+        &["service", "start", "--as-service"],
+        &["service", "stop", "--as-service"],
+        &["service", "status", "--as-service"],
+        &["service", "uninstall"],
+        &["service", "start"],
+        &["service", "stop"],
+        &["service", "status"],
+        &["one-row"],
+        &["one-row", "--revert"],
+        &["update-helper"],
+        &["self-update"],
+        &[
+            "enroll",
+            "--server",
+            "https://roomler.example",
+            "--token",
+            "t",
+            "--name",
+            "n",
+        ],
+        &["adopt-enrollment", "--from", "/var/tmp/enrolled.toml"],
+    ];
+
+    /// What `roomlerd <args>` answers before any of it runs.
+    fn asked(args: &[&str]) -> Option<String> {
+        let cli = Cli::parse_from(std::iter::once("roomlerd").chain(args.iter().copied()));
+        refuse_in_anothers_home(cli.command.as_ref(), cli.config.as_deref())
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    /// The home of the person behind sudo, by the account database.
+    fn persons_home() -> PathBuf {
+        let uid = std::env::var("SUDO_UID").expect("run under sudo");
+        let uid = uid.parse().expect("a uid");
+        roomlerd::appdirs::account_entry(uid)
+            .expect("an account")
+            .home
+    }
+
+    /// Whatever `HOME` says: a config named in a person's home, whether or not
+    /// it is there, is refused for `run` alone.
+    fn a_config_in_a_persons_home_is_refused() {
+        let config = persons_home().join("not/there/config.toml");
+        let config = config.to_str().expect("text");
+        for args in [
+            &["--config", config, "run"][..],
+            &["--config", config],
+            &["run", "--config", config],
+        ] {
+            let said = asked(args).unwrap_or_else(|| panic!("{args:?} is not refused"));
+            assert!(said.contains("Nothing was changed. Run it"), "{said}");
+            assert!(!said.contains("sudo roomler"), "{said}");
+        }
+        for args in [
+            &["--config", config, "self-update"][..],
+            &["--config", config, "service", "status"],
+        ] {
+            assert_eq!(asked(args), None, "{args:?}");
+        }
+    }
+
+    /// `service uninstall` beside a person's login item, for which any file of
+    /// theirs stands in here, and where there is none.
+    fn a_persons_login_item_is_not_said_to_be_gone() {
+        let said = service::anothers_login_item(&persons_home())
+            .expect_err("a person's login item")
+            .to_string();
+        assert!(said.contains("the login item is still there"), "{said}");
+        assert!(said.contains("Nothing was changed."), "{said}");
+        assert!(said.contains("`roomlerd service uninstall`, without sudo"));
+        assert!(service::anothers_login_item(&persons_home().join("not/there")).is_ok());
+    }
+
+    /// Root, by the lane's word; `false` where there is nothing to run.
+    fn as_root() -> bool {
+        if std::env::var_os("ROOMLERD_TEST_REQUIRE_ROOT").is_none() {
+            return false;
+        }
+        assert!(euid_is_root(), "not running as root");
+        true
+    }
+
+    #[test]
+    fn as_root_in_a_persons_home_the_per_user_commands_are_refused() {
+        if !as_root() {
+            return;
+        }
+        for args in PER_USER {
+            let said = asked(args).unwrap_or_else(|| panic!("{args:?} is not refused"));
+            assert!(
+                said.contains("Nothing was changed. Run it without sudo"),
+                "{said}"
+            );
+            // No command that would run as root in a home.
+            assert!(!said.contains("sudo roomler"), "{said}");
+        }
+        // `service uninstall` among them: a runner has no login item of ours.
+        for args in NOT_REFUSED {
+            assert_eq!(asked(args), None, "{args:?}");
+        }
+        a_config_in_a_persons_home_is_refused();
+        a_persons_login_item_is_not_said_to_be_gone();
+    }
+
+    #[test]
+    fn as_root_in_roots_own_home_only_a_persons_config_is_refused() {
+        if !as_root() {
+            return;
+        }
+        for args in PER_USER.iter().chain(NOT_REFUSED) {
+            assert_eq!(asked(args), None, "{args:?}");
+        }
+        a_config_in_a_persons_home_is_refused();
+    }
+
+    #[test]
+    fn a_person_is_never_refused() {
+        if euid_is_root() {
+            return;
+        }
+        for args in PER_USER.iter().chain(NOT_REFUSED) {
+            assert_eq!(asked(args), None, "{args:?}");
+        }
     }
 }
