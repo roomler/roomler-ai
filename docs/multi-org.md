@@ -300,9 +300,10 @@ stateDiagram-v2
 | While the primary refuses it | |
 |---|---|
 | The other orgs | Nothing changes: the same process, on the same control connections |
-| What was the primary's | Its remote sessions and tunnels end with the goodbye, then its overlay runtime with the exit route, the names and the resolver it had set, and its interface (`overlay::end_org`). Never `purge_exit_routes`, which takes out every org's |
+| What was the primary's | Its remote sessions and tunnels end with the goodbye, then its overlay runtime with the exit route, the names and the resolver it had set, and its interface (`overlay::end_org`), and the SSH sessions over it. The [relay sessions](peer-relays.md) its server ordered here end too; the relay itself goes on. Never `purge_exit_routes`, which takes out every org's |
+| Its rights over the whole computer | Rest: an update, a setting or an organization it pushes needs its control connection, and there is none. What it set before stays as it is, and the updater goes on by itself |
 | Where a person sees it | The reason and the ways out stand at the primary in `roomler status`, in the needs-attention notice, and once in the log |
-| The way back | The daemon looks every minute for a token that `roomlerd re-enroll --token <new-jwt>` wrote, and asks the server every five minutes, by the token renewal's route, whether it takes the device again. A server without that route is dialled every quarter of an hour instead. No restart is needed |
+| The way back | The daemon looks every minute for a token that `roomlerd re-enroll --token <new-jwt>` wrote, and asks the server every five minutes, by the token renewal's route, whether it takes the device again. Each device begins at a moment of its own, so an archived organization's devices do not all ask at once. A server without that route is dialled every quarter of an hour instead. No restart is needed |
 | The way out | `roomlerd org set-primary <label> --demoted-label left`, `roomlerd org rm left`, then a restart |
 
 ⚠️ **The daemon makes no other org the primary by itself.** A quarantine can be

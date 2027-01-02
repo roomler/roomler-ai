@@ -1648,7 +1648,8 @@ first, and the next connection's hello claims them
 ([the exit keeps its sessions](#the-exit-keeps-its-sessions-for-the-window-p3a)).
 
 **Why two exits still wait, and where that wait holds.** A shutdown ends the process,
-and so does a goodbye that removes the primary org's install (exit 7). A close left to a
+and so does a goodbye that removes the primary org's install (exit 7), where no other
+org is served ([multi-org.md](multi-org.md#the-primary-organization-refuses-the-device-5646)). A close left to a
 task there would be cut with the runtime, and the tunnel's client would learn of the end
 by silence. The wait holds where the stop waits for the loop: the primary org's loop, on
 a stop the daemon decided itself (an update, a rollback, a requested restart) and before
@@ -3730,7 +3731,8 @@ which reads the deletion before the status.
   A removal writes the row before it tells the device `rc:goodbye`
   (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:52`), as an org's
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
-  for its primary org, and a secondary org's loop ends. A deleted or quarantined device
+  for its primary org, or waits there while it serves another one (#5646), and a
+  secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
   (`crates/modules/fleet/src/socket.rs:2159-2166`), and one whose row is gone is refused
   401 before the upgrade (`:2082-2090`). No server path quarantines a device's row
@@ -3862,7 +3864,8 @@ between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
 (`crates/modules/fleet/src/socket.rs:2159-2166`), on which the daemon exits 7 for its
-primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
+primary org, or waits there while it serves another one (#5646), and a secondary org's
+loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:2123`):
 

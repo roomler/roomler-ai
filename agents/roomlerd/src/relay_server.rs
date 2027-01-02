@@ -276,6 +276,17 @@ pub fn revoke_from_wire(vni: u32) {
         tracing::info!(vni, "org-relay: session revoked by the server");
     }
 }
+
+/// #5646 — every session ends, while the relay goes on. Only the primary
+/// organization has any here (docs/peer-relays.md), and it refuses this device:
+/// without this they would carry its traffic until their time is up, an hour at most.
+pub fn end_all() {
+    if let Some(h) = handle()
+        && h.revoke_all()
+    {
+        tracing::info!("org-relay: the primary organization's sessions ended with its enrollment");
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

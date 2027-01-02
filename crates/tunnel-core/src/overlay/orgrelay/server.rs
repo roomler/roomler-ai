@@ -145,6 +145,8 @@ pub enum RelayCommand {
     /// every queued Revoke should not pay for the larger variant.
     Install(Box<Session>),
     Revoke(u32),
+    /// #5646 — the organization whose sessions these are refuses this device.
+    RevokeAll,
 }
 
 /// A cloneable handle to a running [`RelayServer`]. P3 holds one per relay and
@@ -162,6 +164,10 @@ impl RelayHandle {
 
     pub fn revoke(&self, vni: u32) -> bool {
         self.tx.send(RelayCommand::Revoke(vni)).is_ok()
+    }
+
+    pub fn revoke_all(&self) -> bool {
+        self.tx.send(RelayCommand::RevokeAll).is_ok()
     }
 }
 
@@ -221,6 +227,10 @@ impl RelayServer {
                 if self.sessions.revoke(vni) {
                     self.stats.sessions_revoked.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            RelayCommand::RevokeAll => {
+                let n = self.sessions.revoke_all() as u64;
+                self.stats.sessions_revoked.fetch_add(n, Ordering::Relaxed);
             }
         }
     }
@@ -710,6 +720,26 @@ mod tests {
             50 - PER_SOURCE_PER_WINDOW as u64,
             "everything past the allowance is refused pre-crypto"
         );
+    }
+
+    /// #5646 — the organization that ordered them refuses this device: no session goes
+    /// on to its deadline, and the relay takes the next one.
+    #[test]
+    fn revoking_all_leaves_no_session_and_a_relay_that_serves() {
+        let stats = Arc::new(RelayStats::default());
+        let (mut server, _h) = RelayServer::new(CookieKey::from_bytes([1; 32]), stats.clone());
+        let now = Instant::now();
+        let install = |vni: u32| {
+            let mut s = session(now);
+            s.vni = vni;
+            RelayCommand::Install(Box::new(s))
+        };
+        (1..=3).for_each(|vni| server.apply(install(vni)));
+        server.apply(RelayCommand::RevokeAll);
+        assert_eq!(server.sessions_active(), 0);
+        assert_eq!(stats.snapshot().sessions_revoked, 3);
+        server.apply(install(4));
+        assert_eq!(server.sessions_active(), 1);
     }
 
     /// Sessions are minted by the server and capped; the cap refuses rather

@@ -175,6 +175,11 @@ impl SessionTable {
         self.by_vni.remove(&vni).is_some()
     }
 
+    /// Revoke every session at once, returning how many there were.
+    pub fn revoke_all(&mut self) -> usize {
+        std::mem::take(&mut self.by_vni).len()
+    }
+
     pub fn len(&self) -> usize {
         self.by_vni.len()
     }

@@ -137,6 +137,7 @@ impl Stay {
 
         let then = self
             .wait(
+                spread(),
                 || enrolled_again(primary, remote_cfg),
                 || ask(primary, ask_server),
                 shutdown,
@@ -151,14 +152,17 @@ impl Stay {
 
     async fn wait<L: Future<Output = bool>, A: Future<Output = Answer>>(
         &self,
+        (first_look, ahead): (Duration, u32),
         mut enrolled_again: impl FnMut() -> L,
         mut ask: impl FnMut() -> A,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Then {
         let worth_a_dial = async {
-            let (mut looks, mut unanswered) = (0u32, 0u32);
+            let (mut looks, mut unanswered) = (ahead, 0u32);
+            let mut until_next = first_look;
             loop {
-                tokio::time::sleep(LOOKS_EVERY).await;
+                tokio::time::sleep(until_next).await;
+                until_next = LOOKS_EVERY;
                 if enrolled_again().await {
                     return;
                 }
@@ -196,10 +200,24 @@ async fn stops(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stop| *stop).await;
 }
 
-/// Only in a build with an overlay does an organization hold any network.
+/// Only in a build with an overlay does an organization hold any network. What the
+/// primary's server had this device relay for others goes first: only its server
+/// can order that.
 async fn end_network(_tenant: &str) {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    crate::overlay::end_org(_tenant).await;
+    {
+        crate::relay_server::end_all();
+        crate::overlay::end_org(_tenant).await;
+    }
+}
+
+/// When the first look comes, and how many looks the first ask is ahead. An
+/// organization that is archived refuses all its devices in one moment: they would
+/// ask their server in one moment too, every time.
+fn spread() -> (Duration, u32) {
+    let first = rand::random_range(0..LOOKS_EVERY.as_millis() as u64);
+    let ahead = rand::random_range(0..LOOKS_TO_AN_ASK);
+    (Duration::from_millis(first), ahead)
 }
 
 /// The config file has another token for the same device: `roomlerd re-enroll`
@@ -279,10 +297,14 @@ mod tests {
 
     const MINUTE: Duration = Duration::from_secs(60);
 
+    /// A device that looks after a whole minute and asks at the fifth look.
+    const LAST: (Duration, u32) = (MINUTE, 0);
+
     struct Wait {
         seen: Seen,
         stay: Stay,
         asked: AtomicU32,
+        spread: (Duration, u32),
     }
 
     impl Wait {
@@ -293,8 +315,12 @@ mod tests {
             seen.said().await;
             let stay = Stay::new(seen.loops.clone(), Default::default());
             assert!(stay.is_needed());
-            let asked = AtomicU32::new(0);
-            Self { seen, stay, asked }
+            Self {
+                seen,
+                stay,
+                asked: AtomicU32::new(0),
+                spread: LAST,
+            }
         }
 
         /// How the wait ends and how long it took, with a server that says
@@ -306,7 +332,9 @@ mod tests {
                 async move { said }
             };
             let mut shutdown = self.seen.shutdown.subscribe();
-            let then = self.stay.wait(|| async { false }, ask, &mut shutdown).await;
+            let look = || async { false };
+            let then = self.stay.wait(self.spread, look, ask, &mut shutdown);
+            let then = then.await;
             (then, Duration::from_secs(begun.elapsed().as_secs()))
         }
     }
@@ -366,6 +394,38 @@ mod tests {
         assert_eq!(ended, (Then::Dial, MINUTE * 15));
     }
 
+    /// Devices that were refused in one moment do not ask in one moment. Each asks no
+    /// more often than every five minutes, wherever it begins.
+    #[tokio::test(start_paused = true)]
+    async fn many_refused_devices_do_not_ask_at_once() {
+        let second = Duration::from_secs(1);
+        for (spread, first) in [
+            (LAST, MINUTE * 5),
+            ((second * 20, 4), second * 20),
+            ((second * 40, 2), MINUTE * 2 + second * 40),
+        ] {
+            let mut wait = Wait::new().await;
+            wait.spread = spread;
+            let ended = wait.ends(|_| Answer::Accepts).await;
+            assert_eq!(ended, (Then::Dial, first), "{spread:?}");
+
+            let mut wait = Wait::new().await;
+            wait.spread = spread;
+            let ended = wait.ends(|n| match n {
+                1 => Answer::Refuses,
+                _ => Answer::Accepts,
+            });
+            let second_ask = (Then::Dial, first + MINUTE * 5);
+            assert_eq!(ended.await, second_ask, "{spread:?}");
+        }
+        let all: Vec<_> = (0..200).map(|_| spread()).collect();
+        assert!(
+            all.iter()
+                .all(|(first, ahead)| *first < MINUTE && *ahead < 5)
+        );
+        assert!((0..5).all(|n| all.iter().any(|(_, ahead)| *ahead == n)));
+    }
+
     /// A token the device was enrolled again with is taken at the next look, with
     /// the server asked nothing.
     #[tokio::test(start_paused = true)]
@@ -382,7 +442,7 @@ mod tests {
             async { Answer::Refuses }
         };
         let mut shutdown = wait.seen.shutdown.subscribe();
-        let then = wait.stay.wait(look, ask, &mut shutdown).await;
+        let then = wait.stay.wait(LAST, look, ask, &mut shutdown).await;
         assert_eq!(then, Then::Dial);
         assert_eq!(begun.elapsed().as_secs(), 180);
         assert_eq!(wait.asked.load(Ordering::SeqCst), 0);

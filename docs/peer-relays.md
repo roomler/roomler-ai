@@ -287,6 +287,10 @@ the relay and both members, and each one writes a `revoke` row:
 costs one session. Tearing down every *live* session on a blip is exactly the
 "a spurious deny takes the mesh down" failure the old `load_acl` fails open to avoid.
 
+When the primary organization refuses the relay's own device (removed or quarantined) and the
+daemon goes on for another one, every session ends at that goodbye (`relay_server::end_all`, #5646).
+Before, the process's exit ended them.
+
 ## Never self-wedge, never remove the floor
 
 - **The DERP floor is unconditional.** A relay coming up never tears down a DERP
