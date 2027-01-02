@@ -4198,3 +4198,21 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run every case
         run: bash scripts/uninstall-homes-mac-check.sh
+
+  signing-decision:
+    # A test build of a release workflow (the daemon's, the wizard's, the CLI's)
+    # signs only what its dispatch names. scripts/signing/signing-decision.sh
+    # decides it; its test holds the table of ref and inputs, and fails when a
+    # signing step or a Mac key in one of the three does not read the decision.
+    # It takes seconds and needs no key, so it runs on every PR, with no `needs`.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: A test build signs only what it names
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: bash scripts/signing/signing-decision-test.sh
