@@ -99,7 +99,6 @@ pub(crate) struct Again {
 impl Again {
     const FIRST: Duration = Duration::from_secs(5);
     /// The most between two tries.
-    #[cfg(any(feature = "overlay", test))]
     pub(crate) const MOST: Duration = Duration::from_secs(5 * 60);
 
     #[cfg(any(feature = "overlay", test))]
@@ -177,7 +176,8 @@ pub(crate) fn spawned<R: Send + 'static>(
 
 /// `work` that tries again what was not started, for a thread of its own. It is given
 /// what that thread is told, and how it waits between two tries. A test's stand-in goes
-/// with it, and `None` is there where that test lets none run ([`WAITS`]).
+/// with it, and so does the test's log; `None` is there where that test lets none run
+/// ([`WAITS`]).
 #[cfg(windows)]
 pub(crate) fn for_a_thread<T: 'static>(
     work: impl FnOnce(T, &dyn Fn(Duration)) + Send + 'static,
@@ -185,8 +185,12 @@ pub(crate) fn for_a_thread<T: 'static>(
     #[cfg(test)]
     if let Ok(stand_in) = STAND_IN.try_with(Clone::clone) {
         let each = WAITS.try_with(|each| *each).ok()?;
+        let log = tracing::dispatcher::get_default(Clone::clone);
         return Some(Box::new(move |told| {
-            STAND_IN.sync_scope(stand_in, || work(told, &|_| std::thread::sleep(each)));
+            let _log = roomler_log_capture::set_dispatch(&log);
+            WAITS.sync_scope(each, || {
+                STAND_IN.sync_scope(stand_in, || work(told, &|_| std::thread::sleep(each)));
+            });
         }));
     }
     Some(Box::new(move |told| work(told, &std::thread::sleep)))
@@ -203,6 +207,17 @@ pub(crate) fn later(name: &str, work: impl FnOnce(&dyn Fn(Duration)) + Send + 's
     let thread = std::thread::Builder::new().name(name.into());
     let work = for_a_thread(|(), waits| work(waits));
     work.is_some_and(|work| thread.spawn(|| work(())).is_ok())
+}
+
+/// How long a wait for `asked` is that is not one of [`for_a_thread`]'s own: in a test
+/// [`WAITS`] too.
+#[cfg(windows)]
+pub(crate) fn a_wait(asked: Duration) -> Duration {
+    #[cfg(test)]
+    if let Ok(each) = WAITS.try_with(|each| *each) {
+        return each;
+    }
+    asked
 }
 
 /// `Command::output` of a [`system_command`], whose file is asked for for `asks`.

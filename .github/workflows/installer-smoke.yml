@@ -1572,6 +1572,9 @@ jobs:
             if ($products.Count -ne 1 -or $products[0].DisplayVersion -ne $version) {
               throw "${label}: want exactly one per-Machine product at $version, found: $(($products | ForEach-Object { $_.DisplayVersion }) -join ',')"
             }
+            # #3473 — every run that leaves the service leaves the task that starts it again, and the step that wrote it looked at it once more.
+            $retry = Get-ScheduledTask -TaskName 'Roomler service retry' -ErrorAction SilentlyContinue; $said = Get-InstallerLog ([datetime]::MinValue) 'Roomler service retry' | Select-Object -Last 1
+            if (-not $retry -or -not $retry.Settings.Enabled -or $said -like '*was not made*') { throw "${label}: the task 'Roomler service retry' is $(if (-not $retry) { 'not there' } elseif ($retry.Settings.Enabled) { 'on' } else { 'off' }), and its step said: $said" } else { Write-Host "${label}: the task 'Roomler service retry' is on, $($retry.State), not readable after a write $(@(Get-InstallerLog ([datetime]::MinValue) 'could not be read again after it was written').Count) times so far; its step said: $said" }
           }
 
           # #3375 — what an operator set with `roomlerd set-service-env-var`: the
@@ -3027,7 +3030,9 @@ jobs:
           if (Get-Service Roomler -ErrorAction SilentlyContinue) { throw 'the Roomler service survived the uninstall' }
           # #3375 — and every entry with it: an uninstall carries nothing.
           if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Roomler') { throw 'the service key, and its Environment, survived the uninstall' }
-          Write-Host 'per-Machine uninstall removed the service and its Environment'
+          # #3473 — and the task that starts it again.
+          if (Get-ScheduledTask -TaskName 'Roomler service retry' -ErrorAction SilentlyContinue) { throw "the task 'Roomler service retry' survived the uninstall" }
+          Write-Host 'per-Machine uninstall removed the service, its Environment and its task'
 
       - name: An upgrade from the released MSIs leaves ONE entry, under the new name (FR-133 P1)
         # FR-133 P1 renamed what Apps & Features lists: "Roomler" and

@@ -6767,6 +6767,23 @@ fn service_install_as_service() -> Result<()> {
     let registered = win_service::install(&exe).context("registering Roomler with the SCM")?;
     // #3230 — the answer reaches the installer log as well as the terminal.
     logging::answer(registered.answer());
+    // #3473 — logged, so the step's answer stays the registration. Without the task
+    // the service starts as before, and the next update makes it.
+    match win_service::start_again::make(&exe) {
+        Ok(true) => tracing::info!(
+            task = win_service::start_again::TASK_NAME,
+            "a start that Windows gives up on is tried again by a task"
+        ),
+        Ok(false) => tracing::info!(
+            task = win_service::start_again::TASK_NAME,
+            "the task that tries a start again is switched off here, and stays off"
+        ),
+        Err(e) => tracing::warn!(
+            task = win_service::start_again::TASK_NAME,
+            error = %format!("{e:#}"),
+            "the task that tries a start again was not made"
+        ),
+    }
     // FR-84 D6 — the machine-wide companion login start (`HKLM\…\Run`),
     // written here because this is the elevated step every perMachine install
     // and upgrade runs (the MSI's RegisterService CA, as LocalSystem). A fresh
@@ -6793,6 +6810,20 @@ fn service_install_as_service() -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn service_uninstall_as_service() -> Result<()> {
+    // #3473 — first, so that it starts nothing between the stop and the delete. One
+    // that stays has nothing to hear: no service, no such event.
+    match std::env::current_exe()
+        .context("locating current_exe")
+        .and_then(|exe| win_service::start_again::remove(&exe))
+    {
+        Ok(true) => tracing::info!("the task that tries a start again is removed"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(
+            task = win_service::start_again::TASK_NAME,
+            error = %format!("{e:#}"),
+            "the task that tries a start again is left behind"
+        ),
+    }
     win_service::uninstall().context("deregistering Roomler")?;
     // #3230 — the step's answer, in the installer log as well as on the terminal.
     logging::answer(format!(
