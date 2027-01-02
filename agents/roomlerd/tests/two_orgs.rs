@@ -35,6 +35,9 @@ const SECOND: &str = "tid-second";
 const PATIENCE: Duration = Duration::from_secs(40);
 /// Longer than a loop that nobody needs takes to dial.
 const QUIET: Duration = Duration::from_secs(4);
+/// The primary's loop looks for a new enrollment every minute while its server
+/// refuses it (`primary_refused`).
+const LOOKED_FOR: Duration = Duration::from_secs(100);
 
 /// One organization's control connections.
 #[derive(Default)]
@@ -171,13 +174,25 @@ impl Server {
     }
 }
 
-async fn until(what: &str, mut there: impl FnMut() -> bool) {
-    let waited = tokio::time::timeout(PATIENCE, async {
+async fn until(what: &str, there: impl FnMut() -> bool) {
+    within(PATIENCE, what, there).await;
+}
+
+async fn within(patience: Duration, what: &str, mut there: impl FnMut() -> bool) {
+    let waited = tokio::time::timeout(patience, async {
         while !there() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
-    assert!(waited.await.is_ok(), "{what}: not within {PATIENCE:?}");
+    assert!(waited.await.is_ok(), "{what}: not within {patience:?}");
+}
+
+/// What the server says when an administrator removed the device.
+fn removed() -> ServerMsg {
+    ServerMsg::Goodbye {
+        reason: AgentCloseReason::AgentDeleted,
+        message: "the device was removed".into(),
+    }
 }
 
 struct Daemon {
@@ -235,6 +250,15 @@ impl Daemon {
     fn saved(&self) -> AgentConfig {
         let text = std::fs::read_to_string(self.dir.path().join("config.toml")).unwrap();
         toml::from_str(&text).unwrap()
+    }
+
+    fn is_up(&mut self) -> bool {
+        self.process.try_wait().unwrap().is_none()
+    }
+
+    fn said(&self, what: &str) -> usize {
+        let log = std::fs::read_to_string(self.dir.path().join("log")).unwrap();
+        log.matches(what).count()
     }
 
     /// Waits until the file has the second organization at `mode`.
@@ -323,11 +347,7 @@ async fn a_change_of_an_orgs_mode_leaves_it_one_connection() {
 async fn an_org_that_adds_the_device_again_gets_its_loop_back() {
     let server = Server::default();
     let mut daemon = Daemon::start(&server).await;
-    let removed = ServerMsg::Goodbye {
-        reason: AgentCloseReason::AgentDeleted,
-        message: "the device was removed".into(),
-    };
-    server.say(SECOND, &removed);
+    server.say(SECOND, &removed());
     until("the loop ends", || server.connections(SECOND).0 == 0).await;
     tokio::time::sleep(QUIET).await;
     assert_eq!(server.connections(SECOND), (0, 1, 1), "it does not dial");
@@ -338,4 +358,70 @@ async fn an_org_that_adds_the_device_again_gets_its_loop_back() {
     assert_eq!(server.connections(SECOND), (1, 1, 2));
     assert_eq!(server.connections(FIRST), (1, 1, 1));
     daemon.stop().await;
+}
+
+/// #5646 — the first organization, the one the daemon runs as, removes the device.
+/// The second one keeps it: the same process, on the same connection. When that one
+/// removes the device too, nobody is left, and the daemon leaves with 7.
+#[tokio::test]
+async fn the_first_org_removes_the_device_and_the_second_one_keeps_it() {
+    let server = Server::default();
+    let mut daemon = Daemon::start(&server).await;
+    server.say(FIRST, &removed());
+    until("the first one's loop ends", || {
+        server.connections(FIRST).0 == 0
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+    assert!(daemon.is_up(), "the daemon left with the first one");
+    assert_eq!(server.connections(FIRST), (0, 1, 1), "it does not dial");
+    assert_eq!(
+        server.connections(SECOND),
+        (1, 1, 1),
+        "the second organization heard nothing of it"
+    );
+    assert_eq!(
+        daemon.said("the primary organization refuses this machine"),
+        1
+    );
+
+    server.say(SECOND, &removed());
+    let ended = tokio::time::timeout(PATIENCE, daemon.process.wait()).await;
+    let status = ended.expect("nobody is left to serve").unwrap();
+    assert_eq!(status.code(), Some(7), "{status}");
+}
+
+/// #5646 — the first organization takes the device back while the daemon runs on for
+/// the second one: enrolled again, it is online there within a minute, in the same
+/// process. Then the service manager's stop is a stop, and no removal.
+#[tokio::test]
+async fn the_first_org_takes_the_device_back_without_a_restart() {
+    let server = Server::default();
+    let mut daemon = Daemon::start(&server).await;
+    server.say(FIRST, &removed());
+    until("the first one's loop ends", || {
+        server.connections(FIRST).0 == 0
+    })
+    .await;
+
+    // What `roomlerd re-enroll` leaves in the file.
+    let mut cfg = daemon.saved();
+    cfg.agent_token = "first-again".into();
+    roomlerd::config::save(&daemon.dir.path().join("config.toml"), &cfg).unwrap();
+    within(LOOKED_FOR, "online again", || {
+        server.connections(FIRST).0 == 1
+    })
+    .await;
+    assert!(daemon.is_up());
+    assert_eq!(server.connections(FIRST), (1, 1, 2));
+    assert_eq!(server.connections(SECOND), (1, 1, 1));
+
+    // Refused once more, and stopped while it waits.
+    server.say(FIRST, &removed());
+    until("the first one's loop ends again", || {
+        server.connections(FIRST).0 == 0
+    })
+    .await;
+    let took = daemon.stop().await;
+    assert!(took < Duration::from_secs(8), "the stop took {took:?}");
 }

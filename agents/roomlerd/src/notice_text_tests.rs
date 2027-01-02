@@ -92,6 +92,10 @@ fn every_notice() -> Vec<(String, &'static str, Option<&'static str>, String)> {
             let text = goodbye_notice(reason, NEUTRAL, "", install.after_removal());
             let label = format!("goodbye, {reason:?}, {install:?}");
             all.push((label, notify::REASON_GOODBYE, None, text));
+            // #5646 — and where the daemon goes on for the other organizations.
+            let text = crate::primary_refused::notice(reason, NEUTRAL, "", install);
+            let label = format!("the primary refused, {reason:?}, {install:?}");
+            all.push((label, notify::REASON_GOODBYE, None, text));
         }
     }
     let text = replaced_notice(NEUTRAL, 3);

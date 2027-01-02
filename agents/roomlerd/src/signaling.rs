@@ -802,7 +802,8 @@ pub struct OrgCtx {
     /// self-updater (`rc:agent.update` + the long-outage recheck),
     /// attention sentinels (the notify subsystem has no per-org files),
     /// exit-route purges, and the `process::exit` escalations — a secondary
-    /// org's terminal conditions stop ITS loop, never the daemon.
+    /// org's terminal conditions stop ITS loop, never the daemon. Nor does the
+    /// primary's goodbye while another org is served (#5646, [`Self::stay`]).
     pub is_primary: bool,
     /// FR-43 P3a — this process is a GUI worker with no enrollment, on the
     /// stand-in control plane ([`crate::unenrolled`]). A session reaches it
@@ -893,6 +894,9 @@ pub struct OrgCtx {
     /// for every loop of the daemon ([`Self::with_last_addresses`]). It keeps
     /// nothing unless `run_cmd` passes the one beside the daemon's config.
     last_addresses: crate::last_address::LastAddresses,
+    /// #5646 — the primary's only: how its loop outlives a server that refuses this
+    /// device, while the daemon serves another organization. `None`: it does not.
+    stay: Option<crate::primary_refused::Stay>,
 }
 
 impl OrgCtx {
@@ -918,6 +922,7 @@ impl OrgCtx {
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
             last_addresses: Default::default(),
+            stay: None,
         }
     }
 
@@ -945,6 +950,7 @@ impl OrgCtx {
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
             last_addresses: Default::default(),
+            stay: None,
         }
     }
 
@@ -1011,6 +1017,12 @@ impl OrgCtx {
     /// to every loop, and none to a process that writes nothing).
     pub fn with_last_addresses(mut self, last: crate::last_address::LastAddresses) -> Self {
         self.last_addresses = last;
+        self
+    }
+
+    /// #5646 — the other organizations' loops, for the primary's (`run_cmd`).
+    pub fn staying_for_others(mut self, stay: crate::primary_refused::Stay) -> Self {
+        self.stay = Some(stay);
         self
     }
 
@@ -1899,6 +1911,28 @@ pub async fn run(
                     );
                     close_side(&mut side, "loop_ended").await;
                     return Err(gone.into());
+                }
+                // #5646 — while another organization is served, only the primary's
+                // part ends, and this loop waits until that server takes the device
+                // back. Not in a Mac's GUI worker: what the root's daemon hands it
+                // is served on this loop's connection alone.
+                if let Some(stay) = ctx
+                    .stay
+                    .as_ref()
+                    .filter(|s| side.is_none() && s.is_needed())
+                    && stay
+                        .out(
+                            &renewal,
+                            ctx.renewal.enabled,
+                            &remote_cfg,
+                            (reason, &message),
+                            &overlay_view_tx,
+                            &mut shutdown,
+                        )
+                        .await
+                {
+                    backoff = Duration::from_secs(1);
+                    continue;
                 }
                 // rc.53: server told us to stop reconnecting. The
                 // teardown of in-flight peers already ran in the

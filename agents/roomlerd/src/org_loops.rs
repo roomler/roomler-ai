@@ -24,6 +24,8 @@
 //!
 //! The primary's loop is not here. It ends with the daemon, its end is what
 //! ends the daemon (an update, a restart), and nothing replaces it in-process.
+//! A server that refuses the primary ends the daemon only when no loop here
+//! runs ([`OrgLoops::none_runs`], #5646, `primary_refused`).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,6 +74,14 @@ struct Place {
     /// Closes when the loop has ended and its network is free.
     ended: watch::Receiver<()>,
     task: JoinHandle<()>,
+}
+
+impl Place {
+    /// Its loop is up, or will be once the one before it has ended. Not for a
+    /// loop that was told to stop, and not for one the server has refused.
+    fn runs(&self) -> bool {
+        !*self.stop.borrow() && !self.task.is_finished()
+    }
 }
 
 /// The loops of the `[[orgs]]` entries. See the module.
@@ -182,7 +192,35 @@ impl OrgLoops {
         places
             .iter()
             .flatten()
-            .any(|p| p.enrollment == enrollment && !*p.stop.borrow() && !p.task.is_finished())
+            .any(|p| p.enrollment == enrollment && p.runs())
+    }
+
+    /// #5646 — whether a loop runs here for any organization, or will once the one
+    /// before it has ended: the daemon serves somebody beside the primary.
+    pub fn any_runs(&self) -> bool {
+        let places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+        places.iter().flatten().any(Place::runs)
+    }
+
+    /// #5646 — returns when [`Self::any_runs`] says no. A loop that is replaced
+    /// meanwhile, and one that a join begins, count as the ones of before.
+    pub async fn none_runs(&self) {
+        loop {
+            let running: Vec<watch::Receiver<()>> = {
+                let places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+                let up = places.iter().flatten().filter(|p| p.runs());
+                up.map(|p| p.ended.clone()).collect()
+            };
+            if running.is_empty() {
+                return;
+            }
+            for mut ended in running {
+                // An error is the end: nothing is ever sent on it.
+                while ended.changed().await.is_ok() {}
+            }
+            // A task that broke is finished a moment after its channel closes.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// The daemon stops: every loop's task, those that were replaced and are

@@ -173,7 +173,7 @@ sequenceDiagram
     Q->>D: rc:goodbye AgentDeleted, behind what was queued before
     D->>D: peers closed
     D->>Q: close frame (#35;4774)
-    D->>D: sentinel, exit-node routes dropped, exit 7
+    D->>D: sentinel, exit-node routes dropped, exit 7 (serving no other organization)
     Q--xD: within 5 s of the kick, the socket ends
     Q->>Q: teardown: the device's tunnel sessions end, their other sides told
 ```
@@ -188,6 +188,8 @@ sequenceDiagram
 Whichever the removal, the device's socket ends within 5 s of the kick. Each pod's own round ends it too, once it reads the row removed ([below](#each-pods-round-ends-the-socket-of-a-removed-or-quarantined-row-4704)).
 
 The cells. On paused time: `a_kick_ends_the_removed_connection_once_its_bound_passes` (`crates/modules/fleet/src/hub.rs:8244`, for each kick outcome that finds a connection), `a_kick_that_finds_no_connection_ends_nothing` (`:8268`), `the_goodbye_is_queued_before_the_removed_connection_ends` (`:8283`), `a_kick_ends_only_the_connection_it_removed` (`:8302`) and `the_kick_control_event_ends_the_removed_connection_once_its_bound_passes` (`:8320`). On real servers: one cell for each row of the table and for the switch, the goodbye heard first where the device is told and then the socket's end within the bound (`crates/tests/src/agent_removal_tests.rs:122`, `:150`, `:179`, `:212`, `:238`), and `a_re_enrolled_devices_new_connection_is_served_past_the_removals_bound` (`:284`). Then `a_removal_ends_the_devices_tunnel_sessions_within_its_bound` (`crates/tests/src/tunnel_tests.rs:2117`): the sessions the device opened end, and each exit is told to close its QUIC connection.
+
+A device that serves another organization too does not leave. Only what belongs to the organization that removed it ends, and the daemon goes on for the others ([multi-org.md](multi-org.md#the-primary-organization-refuses-the-device-5646), #5646). `roomlerd re-enroll` is then taken within a minute, with no restart. The rest of this section is for a device whose only organization removed it.
 
 What happens after exit 7 depends on how the daemon is installed. The device stays down until it is re-enrolled, and on some installs it needs a hand to start again. `roomlerd re-enroll` ends by naming the right step for the install it runs on, and so does the removal's needs-attention sentinel (`Install`, `agents/roomlerd/src/service.rs`; #2293):
 

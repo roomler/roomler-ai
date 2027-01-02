@@ -227,7 +227,9 @@ enrollment token.
 **Primary-only, deliberately:** `rc:agent.update` (a secondary org's admin
 must not be able to force-update a shared binary — the ignore is surfaced via
 log + a LocalAPI counter), attention sentinels, exit-route purge, and
-`process::exit` escalations. The updater polls the primary's server.
+`process::exit` escalations. The updater polls the primary's server. A goodbye
+of the primary's server ends the process only when no other org is served
+([below](#the-primary-organization-refuses-the-device-5646)).
 
 ⚠️ **The server is told too (FR-67 P7).** Every announcement of an enrollment's
 caps carries `update_mode`: `self` (the primary, with its updater on),
@@ -264,7 +266,7 @@ stateDiagram-v2
 | An org has one loop at most | The next one begins only when the old one has ended and what it held of the network is free (`overlay::end_org`): the overlay runtime, its interface, its SOCKS port and front |
 | A change never leaves an org without a loop | The next one is owed from the moment the old one is told to stop. An old loop that does not end is waited for 15 s; it dials no more, and it is not aborted, since a WebRTC peer that is dropped and not closed keeps its sockets |
 | Of several changes in a row the last one runs, and it is what the file says | Joins are carried out one at a time in the order their frames came (`org_join::place`), and the loop is ordered before the config's lock is let go |
-| The other orgs go on | Each loop has a stop of its own; the primary's loop is not among them, since its end is the daemon's. An interface that goes with the change is a Major network change to `netstate`, as any lost address is, so every org's loop looks once whether its control connection still answers |
+| The other orgs go on | Each loop has a stop of its own; the primary's loop is not among them, since its end is the daemon's (a goodbye to the primary is no end while another org is served, [below](#the-primary-organization-refuses-the-device-5646)). An interface that goes with the change is a Major network change to `netstate`, as any lost address is, so every org's loop looks once whether its control connection still answers |
 | The daemon's stop ends all of them, a replaced one included | `OrgLoops::close` hands their tasks to `runtime_exit::other_loops_end`; nothing starts afterwards |
 | An entry that is switched off on the device (`org disable`) gets no loop from a push | The push is saved, and applies when the org is switched on |
 
@@ -278,6 +280,46 @@ replaced each other on the server for as long as the daemon ran: measured on
 0.4.271, at 60 s, 61 s, 121 s, 181 s and 301 s after the change. Each time the
 org's remote sessions and tunnels were cut, and the org's network followed the
 loop that was up, so the change itself did not hold.
+
+#### The primary organization refuses the device (#5646)
+
+An administrator of the primary organization removes the device or quarantines
+it. The server says so with a goodbye (`AgentDeleted` / `PolicyRejected`), and
+what the daemon does depends on whom else it serves:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Serves: the daemon starts
+    Serves --> Refused: the primary's goodbye, another org is served
+    Serves --> Exit7: the primary's goodbye, nobody else is served
+    Refused --> Serves: enrolled there again, or the quarantine is lifted
+    Refused --> Exit7: the last other org refuses the device too
+    Exit7: exit code 7
+```
+
+| While the primary refuses it | |
+|---|---|
+| The other orgs | Nothing changes: the same process, on the same control connections |
+| What was the primary's | Its remote sessions and tunnels end with the goodbye, then its overlay runtime with the exit route, the names and the resolver it had set, and its interface (`overlay::end_org`). Never `purge_exit_routes`, which takes out every org's |
+| Where a person sees it | The reason and the ways out stand at the primary in `roomler status`, in the needs-attention notice, and once in the log |
+| The way back | The daemon looks every minute for a token that `roomlerd re-enroll --token <new-jwt>` wrote, and asks the server every five minutes, by the token renewal's route, whether it takes the device again. A server without that route is dialled every quarter of an hour instead. No restart is needed |
+| The way out | `roomlerd org set-primary <label> --demoted-label left`, `roomlerd org rm left`, then a restart |
+
+⚠️ **The daemon makes no other org the primary by itself.** A quarantine can be
+lifted, and the primary's place carries rights over the whole computer: the
+updates, and adding organizations. Giving them to another organization is the
+owner's call, made with `org set-primary`.
+
+Two ends stay as they were. A Mac's GUI worker that has an enrollment of its own
+leaves with 7, since the root daemon hands it sessions over that connection. And
+`ws_replaced_exit = true` still ends the process after a third displacement,
+because its owner asked for that.
+
+Before #5646 the process left with 7 whoever else was served. On Linux the
+device then stayed offline in every organization, for no unit starts a 7 again.
+Under the Windows service it came back for a few seconds at each restart:
+measured on 0.4.276, 36 starts in one run, the second organization online for
+1 to 3 s of each.
 
 ---
 
@@ -1270,6 +1312,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
 | One org's server is down / its token is revoked | Only that supervisor backs off and retries; other orgs are untouched, each with its own `DOWN_SINCE` | P1 |
 | An administrator changes the network mode of one org | That org's loop is replaced once the old one has ended (§3, "One owner of the loops"); its own sessions and tunnels are cut for about a second, the other orgs' go on | #5343 |
 | An org removes the device and adds it again while the daemon runs | Its loop ended with the removal, and the join starts it again. Where that join is what turns `overlay_multi_org` on, no loop starts, neither control connection nor mesh, until the daemon restarts; the web app's notice names the restart. Before, it stayed offline there until the daemon restarted | #5343 |
+| The primary org removes or quarantines the device | The other orgs are served as before, in the same process. Only the primary's sessions, tunnels and network end, and it comes back without a restart once it is enrolled there again or the quarantine is lifted (§3). With no other org served, the daemon leaves with exit code 7 | #5646 |
 | Pod roll | Every org's WS reconnects independently and re-lands on the current LB hash; rc/tunnel/media/derp rehome per the S6 cluster layer | P1 + S6 |
 | Half-open WS (middlebox ACKs pings after the upstream leg dies) | Per-connection receive-liveness deadline (rc.293): no inbound frames for 80–90 s ⇒ reconnect | pre-existing, per-org since P1 |
 | A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:970-1029`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
@@ -1308,6 +1351,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
 |---|---|
 | Config v2 + enrollment dispatch | `agents/roomlerd/src/config.rs`, `enrollment.rs` units; the two-tenant integration test driving ONE agent lib into TWO TestApps |
 | One loop an org (#5343) | `agents/roomlerd/src/org_loops.rs` units (a change, changes in a row, a refusal, a loop that does not end, the daemon's stop, `org rm` and a join) and `org_join.rs` (a push onto a loop of the daemon's start); `overlay.rs` (`end_org` waits for the runtime and frees the SOCKS port); `agents/roomlerd/tests/two_orgs.rs`, the daemon as a process against a scripted server that counts its connections |
+| The primary refuses the device (#5646) | `agents/roomlerd/src/primary_refused.rs` units (who is left, the way back, the daemon's stop) and `agents/roomlerd/tests/two_orgs.rs` (the second org's connection is the same one afterwards, exit 7 when it refuses too, a re-enrollment with no restart). What the overlay lets go of needs a real interface, so it is read in the field |
 | Block grid + allocator | `crates/remote_control/src/models.rs` units (grid rendering, prefix→width, buddy-alignment property, in-block leases) |
 | Renumber planner + version floor | `crates/modules/network/src/routes/overlay_block.rs` units (preservation, compaction ordering, determinism, capacity refusal, numeric rc compare, fail-closed unknowns) |
 | Renumber end-to-end | `crates/tests/src/overlay_tests.rs` — inert dry run, apply + invertibility + next lease, double renumber ⇒ quarantine trail, cross-tenant disjointness over mixed widths, floor refusal + force, permission gate, carve-new-networks-only |

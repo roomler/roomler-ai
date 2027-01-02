@@ -15,7 +15,7 @@
 //!
 //! | The end | Where | Exit code | Here |
 //! |---|---|---|---|
-//! | The server removed or refused this device (`rc:goodbye` with `AgentDeleted` or `PolicyRejected`) | `signaling.rs`, the primary loop's fatal-goodbye arm | 7 | [`exit_removed`] |
+//! | The server removed or refused this device (`rc:goodbye` with `AgentDeleted` or `PolicyRejected`), and no other organization is served (#5646, `primary_refused`) | `signaling.rs`, the primary loop's fatal-goodbye arm | 7 | [`exit_removed`] |
 //! | The third displacement of a duplicate-instance duel, with `ws_replaced_exit = true` | `signaling.rs`, the duel's escalation | 7 | [`exit_duel_lost`] |
 //! | macOS asked the app to quit and the delegate let it: a log-out's quit from `loginwindow`, a quit under no supervisor | `indicator/mac.rs`, `should_terminate`'s `NSTerminateNow` | AppKit's 0 | [`mark_quit_by_macos`] |
 //!

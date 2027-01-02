@@ -133,6 +133,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - Freed blocks are quarantined, never re-issued: a device that missed the migration still believes it holds an address there.
 - ⚠️ **A secondary org enrolled on the device (`enroll --label`) starts no WS loop**: the daemon must be restarted. Signature: `last_seen_at == created_at` forever. A join pushed from the web app starts it in-process.
 - ⚠️ **Every `[[orgs]]` loop begins and ends through `org_loops::OrgLoops`** (#5343, `docs/multi-org.md` §3). Never spawn `signaling::run` for an org elsewhere: two loops on one enrollment replace each other on the server every minute or few, and each time that org's sessions and mesh are cut.
+- ⚠️ **A goodbye to the primary ends the process only when `OrgLoops::any_runs` says no** (#5646, `primary_refused`, `docs/multi-org.md` §3). While another org is served, end only the primary's part (`overlay::end_org`), and never call `purge_exit_routes` or `lock_on_end::before_exit`: they act on every org. No org becomes the primary by itself.
 - ⚠️ **One daemon per machine is enforced at `run`'s gate** (`start_gate`, #4280, `docs/multi-org.md` §2).
   - The machine's guard is taken before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect.
   - A run that finds it held leaves with 8 (0 on macOS), having marked, saved and counted nothing.

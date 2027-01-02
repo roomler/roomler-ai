@@ -5614,6 +5614,8 @@ async fn run_cmd(
     } else {
         primary_ctx
     };
+    // #5646 — why the primary's server refuses it, while the daemon stays for others.
+    let primary_refusal = roomlerd::primary_refused::Refusal::default();
     let mut org_starts: Vec<config::OrgEntry> = Vec::new();
     // Multi-org — every secondary org.s live overlay view, so `peers` can
     // report all orgs (the receivers used to be dropped on the floor).
@@ -5627,7 +5629,7 @@ async fn run_cmd(
             primary: true,
             enabled: true,
             connected: localapi_connected.clone(),
-            terminal_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            terminal_error: primary_refusal.clone(),
             updates_ignored: primary_ctx.updates_ignored.clone(),
             overlay_mode: cfg.primary_overlay_mode().wire(),
             token: primary_ctx.token.clone(),
@@ -6243,6 +6245,11 @@ async fn run_cmd(
         loops: org_loops.clone(),
     });
 
+    // #5646 — the primary's server may refuse it while another organization is served.
+    let primary_ctx = primary_ctx.staying_for_others(roomlerd::primary_refused::Stay::new(
+        org_loops.clone(),
+        primary_refusal,
+    ));
     let sig_task = tokio::spawn({
         let rx = shutdown_rx.clone();
         let connected = localapi_connected.clone();
