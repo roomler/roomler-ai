@@ -12,6 +12,22 @@
 
 use anyhow::Result;
 
+/// #5632 — a line of the log, and a `debug!` one in an open's further tries in
+/// the dark ([`display`]), which come every few seconds, perhaps for a night.
+#[allow(
+    unused_macros,
+    reason = "the arms of this build decide who says something"
+)]
+macro_rules! unless_again {
+    ($level:ident, $($line:tt)*) => {
+        if $crate::capture::TryAgain::now() {
+            tracing::debug!($($line)*)
+        } else {
+            tracing::$level!($($line)*)
+        }
+    };
+}
+
 #[cfg(feature = "scrap-capture")]
 pub mod scrap_backend;
 
@@ -3313,6 +3329,44 @@ pub(crate) fn x_connect_local<Why>(
     Err(none)
 }
 
+/// #5632 — what an open says where there is no output to capture at all, in
+/// scrap's own words. Every other refusal is of a display that is there, or
+/// cannot be told from one.
+#[cfg(any(feature = "scrap-capture", target_os = "windows", test))]
+pub(crate) const NO_OUTPUT: &str = "no primary display: entity not found";
+
+tokio::task_local! {
+    /// #5632 — where a capture stage opens its capture again, and hears that the
+    /// open waits for a dark display ([`display`]): the viewer is told so, and the
+    /// stage's pump would send its last picture again, which ends that word.
+    pub(crate) static OPEN_WAITS: std::sync::Arc<tokio::sync::Notify>;
+}
+
+/// #5632 — an open's further try runs, for as long as one of these is held.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct TryAgain;
+
+static TRIES_AGAIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl TryAgain {
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn begin() -> Self {
+        TRIES_AGAIN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+
+    #[allow(dead_code, reason = "the arms of this build decide who asks")]
+    pub(crate) fn now() -> bool {
+        TRIES_AGAIN.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+}
+
+impl Drop for TryAgain {
+    fn drop(&mut self) {
+        TRIES_AGAIN.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// FR-80 — the reason a session will produce no pixels, carried by the
 /// fallback capturer so every pump can ask instead of each one re-deriving it.
 #[derive(Debug, Clone)]
@@ -3642,15 +3696,19 @@ pub async fn open_async(
     #[cfg(target_os = "windows")]
     {
         // No open here waits for a person: there is no portal off Linux.
-        drop(on_wait);
         // #5632 — a display that is off: turned on first where the computer is
-        // locked, and told to the viewer wherever it stays off.
-        let display = display::opening().await;
-        let capturer = open_with(target_fps, downscale, pointer, open);
-        match display {
-            Some(display) => display.gate(capturer),
-            None => capturer,
+        // locked, and told to the viewer wherever it stays off. One that finds no
+        // capture in the dark waits, and the viewer is told that too.
+        let display = display::opening(open.session).await;
+        let mut capturer = open_with(target_fps, downscale, pointer, open);
+        let Some(display) = display else {
+            return capturer;
+        };
+        if capturer.unavailable().is_some() {
+            let again = move || open_with(target_fps, downscale, pointer, open);
+            capturer = display.or_later(capturer, on_wait, again).await;
         }
+        display.gate(capturer)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -4063,14 +4121,18 @@ fn open_with(
                     return Box::new(c);
                 }
                 Err(e) => {
-                    tracing::warn!(
+                    unless_again!(
+                        warn,
                         error = %format!("{e:#}"),
                         "wgc capture unavailable — falling back to scrap (DXGI)"
                     );
                 }
             }
         } else {
-            tracing::info!("ROOMLERD_CAPTURE=scrap — skipping WGC, using DXGI via scrap");
+            unless_again!(
+                info,
+                "ROOMLERD_CAPTURE=scrap — skipping WGC, using DXGI via scrap"
+            );
         }
     }
     // FR-36 — DRM/KMS: read the scanout plane below the compositor. This is
@@ -4388,7 +4450,8 @@ fn open_with(
         Err(e) => {
             let detail = format!("{e:#}");
             let classified = classify_capture_failure(detail.clone(), wayland_arm_failure);
-            tracing::warn!(
+            unless_again!(
+                warn,
                 error = %detail,
                 code = classified.code.wire(),
                 "scrap capture unavailable — falling back to NoopCapture"

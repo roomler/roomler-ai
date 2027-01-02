@@ -1204,8 +1204,19 @@ impl Pipeline {
     /// notice was told: an owner that captures and sends nothing is let go.
     /// Called for every captured frame, so it only takes the lock that
     /// [`Self::beat`] takes on every pass.
-    pub fn on_frame(&self) {
+    /// #5632 — `waits`: what the capture waits for all the same. A frame of an
+    /// unlocked computer whose display is still dark ends no notice that its
+    /// picture may be old: a viewer that joins from now on sees that picture, and
+    /// hears the word at once. And the followers stay, as under every notice: in
+    /// the dark an owner that sends nothing is as it should be.
+    pub fn on_frame(&self, waits: Option<crate::capture::WaitFor>) {
+        let waits = waits.filter(|why| why.over_a_picture());
         let mut inner = self.inner.lock().unwrap();
+        if let Some(OwnerNotice::Waiting { why, .. }) = inner.notice
+            && Some(why) == waits
+        {
+            return;
+        }
         if inner.notice.take().is_some() {
             inner.last_fan_out_ms = now_ms();
             inner.nobody_asks();
@@ -3741,7 +3752,7 @@ pub(crate) mod tests {
                 vec![id],
                 "{what}: the notice keeps the follower through 30 s of it"
             );
-            owner.on_frame();
+            owner.on_frame(None);
             release_a_quiet_owner(&owner.inner, id);
             assert_eq!(
                 owner.follower_sessions(),
@@ -3781,7 +3792,7 @@ pub(crate) mod tests {
         owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
         owner.force_quiet();
         for _ in 0..3 {
-            owner.on_frame();
+            owner.on_frame(None);
         }
         release_a_quiet_owner(&owner.inner, id);
         assert_eq!(
@@ -5008,7 +5019,7 @@ pub(crate) mod tests {
             let owner = Pipeline::register(key, ObjectId::new());
             if by_frame {
                 owner.tell_waiting(dialog(Duration::from_secs(120)));
-                owner.on_frame();
+                owner.on_frame(None);
             } else {
                 owner.tell_waiting(dialog(Duration::from_millis(200)));
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -5059,7 +5070,7 @@ pub(crate) mod tests {
         let key = PipelineKey::FfmpegDc("TEST-3423-RECOVERED");
         let owner = Pipeline::register(key, ObjectId::new());
         owner.tell_unavailable(&no_display());
-        owner.on_frame();
+        owner.on_frame(None);
         let (pcs, dc, mut heard) = viewer_channel().await;
         let joiner = sink(ObjectId::new());
         *joiner.control_dc.lock().await = Some(dc);

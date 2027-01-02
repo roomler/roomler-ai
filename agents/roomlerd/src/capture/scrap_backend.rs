@@ -184,6 +184,10 @@ impl ScrapCapture {
                     attempt += 1;
                     let display = match Display::primary() {
                         Ok(d) => d,
+                        // #5632 — no output at all, which no wait brings back.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            break Err(anyhow!(super::NO_OUTPUT));
+                        }
                         Err(e) => break Err(anyhow!("no primary display: {e}")),
                     };
                     // FR-85 P1d — read before the capturer consumes the
@@ -210,7 +214,8 @@ impl ScrapCapture {
                             if e.kind() == std::io::ErrorKind::PermissionDenied
                                 && attempt < INIT_MAX_ATTEMPTS =>
                         {
-                            tracing::warn!(
+                            unless_again!(
+                                warn,
                                 attempt,
                                 max = INIT_MAX_ATTEMPTS,
                                 %e,

@@ -1754,11 +1754,20 @@ impl Run {
                 _ = tokio::time::sleep(backoff.delay()) => {}
             }
         }
-        let open = (self.opener)(self.fps);
-        let mut fresh = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return None,
-            fresh = open => fresh,
+        let waits = Arc::new(tokio::sync::Notify::new());
+        let mut open =
+            std::pin::pin!(super::OPEN_WAITS.scope(waits.clone(), (self.opener)(self.fps)));
+        let mut fresh = loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return None,
+                fresh = &mut open => break fresh,
+                // #5632 — told by the open, so no picture goes out under it.
+                _ = waits.notified() => {
+                    self.facts.waits_for = Some(WaitFor::DisplayWake);
+                    self.publish_facts();
+                }
+            }
         };
         if stop.is_cancelled() {
             return None;
@@ -1808,7 +1817,13 @@ impl Run {
         } else {
             self.rung = to;
         }
+        // #5632 — what the old capture waited for stands until the new one has
+        // answered an ask, which a shut gate can put off for long: with nothing
+        // to wait for, the pump would call the picture live, or send its last
+        // one again under a notice that a frame takes away.
+        let waited_for = self.facts.waits_for;
         self.facts = Facts::of(&*fresh);
+        self.facts.waits_for = self.facts.waits_for.or(waited_for);
         self.publish_facts();
         // Once the new facts are written: the pump sends `rc:video-info`
         // again, with the new capture's arm (#3918).

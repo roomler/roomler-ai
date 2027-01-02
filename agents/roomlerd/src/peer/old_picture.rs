@@ -235,10 +235,11 @@ mod tests {
     /// to nobody else. Said at a frame of a display that is not dark, and
     /// without a frame once the capture has waited for nothing for a second:
     /// the display came on, and nothing moved. Not at a dark display's own
-    /// picture, and not as a capture has just opened and looked at nothing yet.
+    /// picture, and not as a capture has just opened and looked at nothing yet,
+    /// however long that takes.
     ///
     /// Red: `took` not asked what the capture waits for, `says_live` without the
-    /// pipeline, or left out of `hold_while`; `LIVE_AFTER` zero; `is_live` for a
+    /// pipeline, or left out of `hold_while`; `spoke` not asked; `LIVE_AFTER` zero; `is_live` for a
     /// viewer that is not `old`.
     // The pipeline registry's test guard is held across an await on purpose,
     // as in `media_share`'s own tests: it serializes whole tests.
@@ -272,21 +273,23 @@ mod tests {
 
         // A codec is switched: another pump, whose capture has just opened.
         let mut pump = opens();
-        assert!(!empty(&mut pump, None));
-        assert_eq!(own.hears().await, NOTHING, "nobody looked yet");
+        // Its gate is shut, so it is asked nothing for as long as that lasts.
+        for _ in 0..2 {
+            assert!(!empty(&mut pump, None));
+            assert_eq!(own.hears().await, NOTHING, "nobody looked yet");
+            tokio::time::sleep(CaptureWait::LIVE_AFTER).await;
+        }
         assert!(empty(&mut pump, Some(DisplayOld)));
         assert_eq!(own.hears().await, ["may be old"]);
         shares.hears().await;
 
-        // The display is on, and nothing moves.
+        // The display is on, and nothing moves. Said once it has lasted.
         assert!(!empty(&mut pump, None));
+        assert_eq!(own.hears().await, NOTHING, "a word that may not last");
         tokio::time::sleep(CaptureWait::LIVE_AFTER).await;
         assert!(!empty(&mut pump, None));
         assert_eq!(own.hears().await, ["live"]);
         assert_eq!(shares.hears().await, ["live"]);
-        assert!(!empty(&mut pump, None));
-        frame(&mut pump, None);
-        assert_eq!(own.hears().await, NOTHING, "said once");
 
         // No frame came, so the pipeline still tells who joins of the wait.
         let mut late = Page::listens().await;
@@ -294,6 +297,8 @@ mod tests {
         assert_eq!(late.hears().await, ["may be old"]);
         assert!(!empty(&mut pump, None));
         assert_eq!(late.hears().await, ["live"]);
+        frame(&mut pump, None);
+        assert_eq!(own.hears().await, NOTHING, "said once");
 
         // Dark again, and then a frame of a display that is on.
         assert!(empty(&mut pump, Some(DisplayOld)));
@@ -302,6 +307,153 @@ mod tests {
         assert_eq!(own.hears().await, ["live"]);
         drop((follows, follows_late));
         for page in [own, shares, late] {
+            page.leaves().await;
+        }
+    }
+
+    /// A second viewer joins while the same dark goes on, after another picture of
+    /// it went out: a dialog came up, and the notice was told before. It sees an
+    /// old picture, and hears so at once, not with the next telling half an hour
+    /// later. Once the display is on, who joins hears nothing.
+    ///
+    /// Red: in `took`, the pipeline's notice ended whatever the capture waits for.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn who_joins_in_the_dark_hears_the_word_at_once() {
+        let _serial = crate::media_share::test_serial();
+        let key = PipelineKey::FfmpegDc("TEST-5632-JOIN");
+        let mut own = Page::listens().await;
+        let pipeline = Pipeline::register(key, own.session);
+        let mut pump = CaptureWait::of(own.session, &own.channel, &Arc::default());
+        pump.took(Some(DisplayOld), Some(&pipeline));
+        assert!(pump.hold_while(Some(DisplayOld), false, Some(&pipeline)));
+        assert_eq!(own.hears().await, ["may be old"]);
+
+        pump.took(Some(DisplayOld), Some(&pipeline));
+        let mut late = Page::listens().await;
+        let follows = late.joins(key);
+        assert_eq!(late.hears().await, ["may be old"]);
+        pump.took(None, Some(&pipeline));
+        assert_eq!(late.hears().await, ["live"]);
+        let mut later = Page::listens().await;
+        let follows_later = later.joins(key);
+        assert_eq!(later.hears().await, NOTHING, "it is over");
+
+        // Locked in the dark there is no picture, so a frame ends that notice,
+        // as ever: of a dark display too, unlocked since.
+        pipeline.tell_waiting(crate::capture::OpenWait {
+            gives_up_in: Duration::from_secs(60),
+            why: DisplayWake,
+        });
+        assert!(pipeline.kept_wait().is_some());
+        pump.took(Some(DisplayOld), Some(&pipeline));
+        assert_eq!(pipeline.kept_wait(), None);
+        drop((follows, follows_later));
+        for page in [own, late, later] {
+            page.leaves().await;
+        }
+    }
+
+    /// The capture is opened again in the dark, and its display is not looked at
+    /// until the gate opens: the way changed while the viewer's link is full. Its
+    /// wait goes on, so nobody hears that the picture is live. Once asked, the new
+    /// capture's own word counts.
+    ///
+    /// Through `capture::stage`, as the encode stage's shell reads it.
+    ///
+    /// Red: in `capture::stage`'s `reopen`, the facts of a capture that was asked
+    /// nothing yet taken for its word.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_opened_again_under_a_shut_gate_is_not_live() {
+        use crate::capture::{Frame, ScreenCapture};
+        /// Waits over a picture once it was asked, while the display is dark.
+        struct Dark(Arc<AtomicBool>, Arc<AtomicU64>, bool);
+        #[async_trait::async_trait]
+        impl ScreenCapture for Dark {
+            async fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.2 = self.0.load(Ordering::SeqCst);
+                Ok(None)
+            }
+            fn monitor_count(&self) -> u8 {
+                1
+            }
+            fn refresh_hz(&self) -> Option<u16> {
+                None
+            }
+            fn waits_for(&self) -> Option<WaitFor> {
+                self.2.then_some(DisplayOld)
+            }
+        }
+        let (dark, asks) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)));
+        let opened = Arc::new(AtomicU64::new(0));
+        let opens = {
+            let (dark, asks, opened) = (dark.clone(), asks.clone(), opened.clone());
+            move || {
+                opened.fetch_add(1, Ordering::SeqCst);
+                Box::new(Dark(dark.clone(), asks.clone(), false)) as Box<dyn ScreenCapture>
+            }
+        };
+        let first = opens();
+        let again: crate::capture::stage::Opener = Box::new(move |_| {
+            let fresh = opens();
+            Box::pin(async move { fresh })
+        });
+        let (capture, stage) =
+            crate::capture::stage::start(first, 30, "t5632", again, Box::new(|_, _, _| {}));
+        let stage = stage.expect("a stage");
+        let mut page = Page::listens().await;
+        let mut pump = CaptureWait::of(page.session, &page.channel, &Arc::default());
+        let mut ticks = async |time: Duration| {
+            let from = Instant::now();
+            while from.elapsed() < time {
+                pump.hold_while(capture.waits_for(), false, None);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        ticks(Duration::from_millis(500)).await;
+        assert_eq!(page.hears().await, ["may be old"]);
+
+        stage.hold();
+        stage.reopen_at(20);
+        ticks(CaptureWait::LIVE_AFTER * 3 / 2).await;
+        let before = asks.load(Ordering::SeqCst);
+        assert_eq!(opened.load(Ordering::SeqCst), 2, "opened again");
+        // The telling after the quiet may come here. It is no word of a live one.
+        assert!(!page.hears().await.contains(&"live"), "nobody looked yet");
+
+        // The display is on, and the new capture is asked.
+        dark.store(false, Ordering::SeqCst);
+        stage.pace(None);
+        ticks(CaptureWait::LIVE_AFTER * 3 / 2).await;
+        assert!(asks.load(Ordering::SeqCst) > before);
+        assert_eq!(page.hears().await, ["live"]);
+        drop((capture, stage));
+        page.leaves().await;
+    }
+
+    /// A capture that only fails in the dark is let go after ten looks and opened
+    /// again, and the notice that the picture may be old stands through that
+    /// ([`crate::capture::display`]). Where the new one's first look fails as
+    /// well, it has no picture to show: said after the quiet, for there is none to
+    /// be had. Where a look succeeds before that, the viewer hears nothing of it.
+    ///
+    /// Red: `QUIET_BEFORE_TELL` zero, or `over_a_picture` for every wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_picture_is_said_of_looks_that_go_on_failing_alone() {
+        for (fails, says) in [(1, None), (4, Some("no picture"))] {
+            let mut page = Page::listens().await;
+            let mut pump = CaptureWait::of(page.session, &page.channel, &Arc::default());
+            assert!(pump.hold_while(Some(DisplayOld), false, None));
+            assert_eq!(page.hears().await, ["may be old"]);
+            let from = Instant::now();
+            while from.elapsed() < Duration::from_secs(fails) {
+                assert!(pump.hold_while(Some(DisplayWake), false, None));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            pump.took(Some(DisplayOld), None);
+            assert_eq!(page.hears().await, says.into_iter().collect::<Vec<_>>());
             page.leaves().await;
         }
     }

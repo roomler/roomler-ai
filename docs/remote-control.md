@@ -1120,11 +1120,23 @@ a session's capture on Windows opens with that
   proof that it is not.** Windows Server 2022 and 2025 and Windows 11 went on drawing
   an unlocked desktop in the dark, as GDI read it (hosted computers, each with a
   virtual display, 2027-01-02). No other hardware was read. So the capture behind a
-  dark display is looked at once a second. A picture that changes between two looks
-  (`session_idle::signatures`, 9216 points, the same capture arm and size) is live:
-  the frames go on, for every capture that runs beside it, and one log line says so.
-  The first 3 s prove nothing, and neither does a look that fails; its error stays in
-  the gate, so a dark display starts no reopens.
+  dark display is looked at once a second. A picture that changes between two looks,
+  on the same capture arm and at the same size, is live: the frames go on, for every
+  capture that runs beside it, and one log line says so. Every pixel counts
+  (`every_pixel`, 5 to 7 ms a look at 3840x2160 on hosted computers), because one
+  typed letter may be all there is to see. The first 3 s prove nothing. And a capture
+  that draws the pointer into its frames proves nothing at all, for the pointer may
+  have moved over an old picture: that is WGC
+  under `ROOMLERD_WGC_CURSOR=1`, or on a Windows before 2004, which has no switch for
+  it. Each of its pictures goes out, and the notice stays. Desktop Duplication and GDI
+  draw none.
+- **A look that fails proves nothing either**, and its error stays in the gate: a
+  display that is going off would start a reopen after the other. After ten in a row
+  (`FAILED_LOOKS`) the error goes to the pump, which opens the capture again at its own
+  pace: a duplication that died in the dark, at a change of the resolution for example,
+  answers no look any more. The viewer's notice stands through that, and a reopen wakes
+  nothing. Where the looks of the new capture fail too, there is no new picture to be
+  had, and after 2 s the viewer is told so, as on a locked computer.
 - **A still desktop of an unlocked computer may be the right picture or an old one**,
   and nothing tells them apart without a change. So the viewer gets it, and the notice
   lies over it: nobody has less than without this module, and nothing old passes for
@@ -1145,7 +1157,8 @@ a session's capture on Windows opens with that
   it: an encoder that opens, or `dc_sink`'s wait for the frame on the wire (off by
   default).
 - **A viewer that joins while the notice stands hears it at once**, before its first
-  picture. In that moment the band stands over an empty stage, and the picture then
+  picture, also where another picture of the same dark went out since it was said
+  (`media_share::Pipeline::on_frame` asks what the capture still waits for). In that moment the band stands over an empty stage, and the picture then
   comes under it. If none comes, lost on the way or not decoded, the page does what it
   does for any silence: a key frame asked for after 6 s, a new session after 10. Under
   this notice its watchdog rests only once the session has shown a picture
@@ -1158,7 +1171,11 @@ a session's capture on Windows opens with that
   `rc:media-live`, or the session ends (`mediaWaitingAfterTick`,
   `useRemoteControl.ts`). The daemon says that at the first frame of a display that is
   not dark, or whose picture goes on, and without a frame once the capture has waited
-  for nothing for 1 s: the display is on, and nothing moved. Who was told is kept by
+  for nothing for 1 s: the display is on, and nothing moved. A capture that was asked
+  nothing yet waits for nothing either, and a shut gate can put its first ask off for
+  long. So a pump says it only once its own capture gave a frame or waited
+  (`CaptureWait::spoke`), and a capture stage that opened its capture again keeps the
+  old one's wait until the new one has answered (`capture/stage.rs`, `reopen`). Who was told is kept by
   session (`peer/old_picture.rs`), because a codec that is switched in the dark brings
   another pump, and a viewer that shares the picture has none of its own. A notice that
   still waits for the control channel is dropped there once a later word is due.
@@ -1173,6 +1190,18 @@ a session's capture on Windows opens with that
   the picture's last frame for that page; a frame that comes later still takes it away,
   and so does each one of a picture that is sent on and on. So the page goes out before
   the daemon.
+- **An open that finds no capture in the dark waits** (`opens_in_the_dark`). Where the
+  per-user worker has Desktop Duplication alone, a dark display can refuse it until it
+  is on. Such an open gave up for good: the session stayed without a picture after the
+  display was on. Now it tries again, one try at a time and every 5 s, off the runtime's
+  threads, and the viewer is told what it waits for. It ends with the capture that opens,
+  with the session, in the middle of a try too, or 5 s after the display is on, with the
+  open's own reason as before. It wakes nothing and holds nothing, and the log has one
+  line at its beginning and one at its end. A session that had a picture waits as long as
+  the dark lasts. A session's first open waits 60 s at most, and says at once that there is
+  no picture where there is no output at all (scrap's `NotFound`, `capture::NO_OUTPUT`).
+  The track pump's opens name no session, so they count as one. The SYSTEM worker does not
+  wait: GDI gives it a picture in the dark.
 - **A recording** opens its own capture, without the gate: it holds what Windows hands
   out, as before, and nothing in it says that the display was off.
 - **The proof belongs to that "off" and to the lock it was made under.** Locked in
@@ -1219,6 +1248,9 @@ display is off; its picture goes out once`, where the picture goes on in the dar
 `the display is off, but its picture goes on, so it is live`, and where the last
 look's picture went out `nothing has changed since the last look at the dark display`.
 As the notice over a picture ends: `the picture is live again; telling the viewer`.
+Where the capture only fails: `no look at it succeeds; the pump opens the capture
+again`. An open that waits: `the display is off and no capture opens`, and at its end
+`the open no longer waits for the dark display`, with `end`, the seconds and the tries.
 The rules are tested in `capture::display::tests` and `peer::old_picture::tests`, on
 every OS. No cell reaches the
 Windows calls.

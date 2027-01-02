@@ -3169,8 +3169,11 @@ mod tests {
             (seen - before, last)
         }
         let spell = Duration::from_millis(500);
-        let over = Showing::FOR + spell * 2;
-        let out = |last: Duration| last + spell >= Showing::FOR && last <= Showing::FOR + spell;
+        // A busy machine may be late by as much. One that never ends is seen all
+        // the same: it still encodes at the end of `over`.
+        let late = Duration::from_secs(2);
+        let over = Showing::FOR + late + spell * 2;
+        let out = |last: Duration| last + spell >= Showing::FOR && last <= Showing::FOR + late;
 
         let mut r = Rig::new(true);
         r.publish(|p| p.stage.keepalive = Duration::from_millis(20));

@@ -198,6 +198,20 @@ fn bake_cursor(request: PointerRequest, env_escape_hatch: bool) -> bool {
     request == PointerRequest::InFrame || env_escape_hatch
 }
 
+/// The worker of the last open that gave it up.
+fn late() -> std::sync::MutexGuard<'static, Option<thread::JoinHandle<()>>> {
+    static LATE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+    LATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// #5632 — a worker that an open gave up is still at it. An open that is tried
+/// again and again in the dark (`display::opens_in_the_dark`) starts none beside
+/// it.
+pub(super) fn a_worker_is_late() -> bool {
+    late().as_ref().is_some_and(|worker| !worker.is_finished())
+}
+
 /// The worker gave no ready-ack within the open's 2 s: it may still be setting
 /// up on a slow host, or be stuck. A type of its own, so that a caller can tell
 /// it from an init that failed (#3355: `the_mta_outlives_a_wgc_worker`).
@@ -306,7 +320,7 @@ impl WgcCapture {
 
         // Ready-ack channel so init failures surface synchronously to
         // the caller instead of silently starving next_frame().
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SizeInt32>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(SizeInt32, bool)>>();
 
         let worker = thread::Builder::new()
             .name("roomlerd-wgc-capture".into())
@@ -320,7 +334,7 @@ impl WgcCapture {
                     ready_tx.clone(),
                     wake_for_worker,
                 ) {
-                    tracing::error!(%e, "wgc worker init failed");
+                    unless_again!(error, %e, "wgc worker init failed");
                     let _ = ready_tx.send(Err(e));
                 }
             })
@@ -328,10 +342,16 @@ impl WgcCapture {
 
         // Wait up to 2 s for init (D3D11 device + WGC session setup is
         // usually <200 ms but we allow slack for slow GPUs).
-        let size = match ready_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(size)) => size,
+        let (size, pointer_in_frame) = match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(ready)) => ready,
             Ok(Err(e)) => return Err(e),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(AckTimeout.into()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // #5632 — nobody takes its frames any more: once it is set up,
+                // its loop ends at the first look.
+                shutdown.store(true, std::sync::atomic::Ordering::Release);
+                *late() = Some(worker);
+                return Err(AckTimeout.into());
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(anyhow!("wgc worker ended without an ack"));
             }
@@ -594,7 +614,7 @@ fn worker_main(
     shared: Arc<SharedSlot>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     bake_cursor: bool,
-    ready_tx: std::sync::mpsc::Sender<Result<SizeInt32>>,
+    ready_tx: std::sync::mpsc::Sender<Result<(SizeInt32, bool)>>,
     min_update_wake: Option<std::sync::mpsc::Receiver<()>>,
 ) -> Result<()> {
     // RoInitialize must be called on every thread that touches WinRT
@@ -628,7 +648,8 @@ fn worker_main(
         Some((adapter, name)) => match create_d3d11_device(Some(&adapter)) {
             Ok((device, context)) => (device, context, Some(name)),
             Err(e) => {
-                tracing::warn!(
+                unless_again!(
+                    warn,
                     %e,
                     adapter = %name,
                     "FR-118: WGC's device would not open on the GPU-input encoder's adapter — the default adapter"
@@ -646,7 +667,7 @@ fn worker_main(
         match TexturePool::new(&d3d_device) {
             Ok(pool) => Some(Arc::new(pool)),
             Err(e) => {
-                tracing::warn!(%e, "FR-118: zero-copy is on, but WGC's device takes no texture pool — CPU frames");
+                unless_again!(warn, %e, "FR-118: zero-copy is on, but WGC's device takes no texture pool — CPU frames");
                 None
             }
         }
@@ -654,7 +675,8 @@ fn worker_main(
         None
     };
     if zero_copy {
-        tracing::info!(
+        unless_again!(
+            info,
             adapter = adapter_name.as_deref().unwrap_or("the default adapter"),
             gpu_frames = texture_pool.is_some(),
             "FR-118: WGC zero-copy ON — frames stay on the GPU, read back only if a consumer asks"
@@ -720,10 +742,12 @@ fn worker_main(
     // without a rebuild if a field regression appears. FR-85 P1d: a
     // RECORDING's session always bakes it — the file has no other channel
     // (`bake_cursor`, decided by the constructor).
-    let _ = session.SetIsCursorCaptureEnabled(bake_cursor);
+    // #5632 — a Windows before 2004 has no such switch, and always draws it.
+    let switched = session.SetIsCursorCaptureEnabled(bake_cursor).is_ok();
+    let pointer_in_frame = bake_cursor || !switched;
 
     // Size is known now — ack to the constructor so it can return.
-    ready_tx.send(Ok(size)).ok();
+    ready_tx.send(Ok((size, pointer_in_frame))).ok();
 
     // 5. Register the FrameArrived handler. State captured into the
     //    closure: the frame pool (for TryGetNextFrame), a reusable

@@ -361,12 +361,10 @@ impl ShellState {
                 w.on_keepalive();
             }
         }
-        // #5632 — as the old pumps do at each real frame: what the capture
-        // waited for is over, and a viewer that joins from now on hears no
-        // stale notice (#3423).
+        // #5632 — as the old pumps do at each real frame.
         if real {
-            self.capture_wait.on_frame();
-            self.pipeline.on_frame();
+            let waits = self.capturer.waits_for();
+            self.capture_wait.took(waits, Some(&*self.pipeline));
         }
         hooks.on_captured(real, motion, damage_pm, self);
     }

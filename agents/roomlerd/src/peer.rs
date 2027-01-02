@@ -4791,8 +4791,6 @@ async fn media_pump_vp9_444_dc(
                 last_capture_at = std::time::Instant::now();
                 capture_wait.took(capturer.waits_for(), Some(&pipeline));
                 empty_guard.on_frame();
-                // #3423 — and a viewer that joins from now on hears no stale notice.
-                pipeline.on_frame();
                 let arc = std::sync::Arc::new(f);
                 last_good_frame = Some(arc.clone());
                 // FR-101 P4b-2 — a real capture, never a keepalive: the idle limit's
@@ -6381,6 +6379,9 @@ struct CaptureWait {
     over: Option<Over>,
     /// #5632 — since when the capture waits for nothing, as the empties read.
     free: Option<std::time::Instant>,
+    /// #5632 — the pump's capture gave a frame, or waited. One that has just
+    /// opened under a shut gate was asked nothing yet, and waits for nothing.
+    spoke: bool,
 }
 
 /// #5632 — a wait that lies over a picture.
@@ -6477,6 +6478,7 @@ impl CaptureWait {
 
     /// A frame: whatever the capture waited for is over.
     fn on_frame(&mut self) {
+        self.spoke = true;
         self.told = None;
         self.quiet = None;
         self.showing.anew();
@@ -6492,8 +6494,11 @@ impl CaptureWait {
         self.showing.goes_on(owed, std::time::Instant::now())
     }
 
-    /// The pumps' half of a frame: what the capture waited for is over. #5632 —
-    /// a frame of a display that is still dark ends no notice: `waits` names it.
+    /// A frame, for the three pumps and the encode stage's shell: what the
+    /// capture waited for is over, and a viewer that joins from now on hears no
+    /// stale notice (#3423). #5632 — a frame of a display that is still dark ends
+    /// no notice over it: `waits` names it, and who joins hears the word that was
+    /// said of it at once.
     fn took(
         &mut self,
         waits: Option<crate::capture::WaitFor>,
@@ -6503,6 +6508,11 @@ impl CaptureWait {
         self.lies_over(waits, std::time::Instant::now());
         if waits.is_none() {
             self.says_live(share);
+        } else {
+            self.free = None;
+        }
+        if let Some(pipeline) = share {
+            pipeline.on_frame(waits);
         }
     }
 
@@ -6609,8 +6619,10 @@ impl CaptureWait {
         let now = std::time::Instant::now();
         self.lies_over(waits, now);
         if waits.is_some() {
-            self.free = None;
-        } else if now.saturating_duration_since(*self.free.get_or_insert(now)) >= Self::LIVE_AFTER {
+            (self.free, self.spoke) = (None, true);
+        } else if self.spoke
+            && now.saturating_duration_since(*self.free.get_or_insert(now)) >= Self::LIVE_AFTER
+        {
             self.says_live(share);
         }
         let held = self.on_empty(waits.filter(|why| !(shows && why.over_a_picture())), now);
@@ -9206,8 +9218,6 @@ async fn media_pump_ffmpeg_dc(
                 frame_captured_at = Some(last_capture_at);
                 capture_wait.took(capturer.waits_for(), Some(&pipeline));
                 empty_guard.on_frame();
-                // #3423 — and a viewer that joins from now on hears no stale notice.
-                pipeline.on_frame();
                 frames_captured += 1;
                 is_real_frame = true;
                 if let Some(w) = media_window.as_mut() {
@@ -16601,7 +16611,7 @@ mod codec_cap_tests {
             left > CaptureWait::TOLD_FOR - Duration::from_secs(5),
             "the owner's whole notice: {left:?}"
         );
-        pipeline.on_frame();
+        pipeline.on_frame(None);
         assert_eq!(pipeline.kept_wait(), None, "the next frame ends it");
     }
 

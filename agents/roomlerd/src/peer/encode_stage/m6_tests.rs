@@ -843,19 +843,10 @@ async fn a_viewers_ask_reaches_the_stages_plan_within_a_tick() {
 /// own cell (`the_frame_that_ends_a_wait_comes_after_the_wait_s_end`).
 ///
 /// Red: the `capture_wait.hold` of `on_tick` removed (silence: nothing is
-/// kept), `pipeline.on_frame()` removed from `captured` (kept for ever), or
-/// `capture_wait.on_frame()` removed from it (the second wait is not told).
+/// kept), `CaptureWait::took` removed from `captured` (kept for ever, and the
+/// second wait is not told), or either half of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capture_that_waits_on_its_host_is_told_until_the_next_real_frame() {
-    let real = || StageEvent::Dropped {
-        at: Instant::now(),
-        why: DropWhy::ViewerSkip,
-        real: true,
-        motion: Vec::new(),
-        damage_pm: None,
-        stalled: false,
-        stalls_total: 0,
-    };
     let quiet = super::super::CaptureWait::QUIET_BEFORE_TELL;
     let past_quiet = quiet + Duration::from_millis(600);
     let _serial = crate::media_share::test_serial();
@@ -953,6 +944,60 @@ async fn over_a_picture_the_viewers_are_told_as_soon_as_it_is_out() {
         third + quiet > second,
         "told after it: {second:?}, {third:?}"
     );
+
+    tx.send(stopped()).await.expect("the shell listens");
+    assert!(matches!(ended(shell).await, ExitWhy::Stopped));
+    close(pc).await;
+}
+
+/// The stage's word of a picture that is the capture's own.
+fn real() -> StageEvent {
+    StageEvent::Dropped {
+        at: Instant::now(),
+        why: DropWhy::ViewerSkip,
+        real: true,
+        motion: Vec::new(),
+        damage_pm: None,
+        stalled: false,
+        stalls_total: 0,
+    }
+}
+
+/// #5632 — a viewer that joins after another picture of the same dark went out
+/// hears at once that it may be old, on this shell as on the pumps' clock
+/// (`old_picture::tests::who_joins_in_the_dark_hears_the_word_at_once`). And it
+/// hears nothing of a dark that is over.
+///
+/// Red: in `captured`, the pipeline's notice ended at every real frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_of_the_same_dark_keeps_the_word_for_who_joins() {
+    let _serial = crate::media_share::test_serial();
+    let mut r = rig("M6-CAPTURE-WAITS-JOIN").await;
+    let waits = Arc::new(AtomicBool::new(true));
+    r.st.capturer = Box::new(Parked(waits.clone(), WaitFor::DisplayOld));
+    let (pc, pipeline) = (r.pc.clone(), r.pipeline.clone());
+    let seen = Arc::new(Seen::default());
+    let (tx, rx) = mpsc::channel(8);
+    let shell = tokio::spawn(run(r.st, Fake::new(&seen), rx));
+    tx.send(real()).await.expect("the shell listens");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let (why, _) = pipeline.kept_wait().expect("the viewers are told");
+    assert_eq!(why, WaitFor::DisplayOld);
+
+    for picture in 0..3 {
+        tx.send(real()).await.expect("the shell listens");
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let (why, _) = pipeline
+                .kept_wait()
+                .unwrap_or_else(|| panic!("who joins at picture {picture} hears nothing"));
+            assert_eq!(why, WaitFor::DisplayOld);
+        }
+    }
+    waits.store(false, Ordering::SeqCst);
+    tx.send(real()).await.expect("the shell listens");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pipeline.kept_wait(), None, "the display is on");
 
     tx.send(stopped()).await.expect("the shell listens");
     assert!(matches!(ended(shell).await, ExitWhy::Stopped));

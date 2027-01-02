@@ -300,7 +300,7 @@ async fn the_banner_stays_away_when_a_second_viewer_joins_during_the_dialog() {
         drop(open);
         owner.opened(Some(CaptureArm::Portal));
         assert_eq!(device.asking(), ["second"], "no picture yet");
-        owner.on_frame();
+        owner.on_frame(None);
         assert_eq!(device.asking(), NOBODY, "the first picture");
         assert!(device.wants_banner());
 
@@ -324,7 +324,7 @@ async fn a_viewer_who_is_there_when_the_dialog_opens_is_asking_too() {
     open(DIALOG);
     assert_eq!(device.asking(), ["first", "second"]);
     drop(open);
-    owner.on_frame();
+    owner.on_frame(None);
     assert_eq!(device.asking(), NOBODY, "the first picture");
     drop((follower, owner));
 }
@@ -471,7 +471,7 @@ async fn a_join_beside_the_first_picture_leaves_nobody_asking() {
                 while since.elapsed() < after {
                     std::hint::spin_loop();
                 }
-                owner.on_frame();
+                owner.on_frame(None);
             }
         });
         together.wait();
@@ -534,7 +534,7 @@ async fn the_first_picture_that_is_sent_ends_the_openings_wait() {
     owner.tell_waiting(DIALOG);
     owner.fan_out(&picture, true, 0, 0);
     assert_eq!(device.asking(), ["second"], "the dialog asks again");
-    owner.on_frame();
+    owner.on_frame(None);
     assert_eq!(device.asking(), NOBODY);
     drop((follower, owner));
 }
@@ -747,7 +747,7 @@ async fn nobody_is_asked_for_while_the_capture_is_opened_again() {
 
         input.is_now(answer(Reach::XwaylandOnly, "some windows"));
         drop(open);
-        owner.on_frame();
+        owner.on_frame(None);
         shows(&owner);
         assert_eq!(
             second.input_answers().await,
@@ -875,7 +875,7 @@ async fn a_second_window_is_not_asked_for_while_the_capture_is_opened_again() {
 
     input.is_now(answer(Reach::XwaylandOnly, "some windows"));
     drop(open);
-    owner.on_frame();
+    owner.on_frame(None);
     let later = async {
         tokio::time::sleep(MAY_COME_BACK).await;
         other.input_answers().await
@@ -1290,7 +1290,7 @@ async fn once_the_person_answered_a_silent_owner_is_evicted_as_before() {
         let owner = Pipeline::register(key, first.id);
         if again {
             owner.opened(Some(CaptureArm::Portal));
-            owner.on_frame();
+            owner.on_frame(None);
             shows(&owner);
         }
         let follower = second.joins(key);
@@ -1468,7 +1468,7 @@ async fn the_persons_answer_reaches_both_viewers_from_one_open() {
         if yes {
             assert_eq!(got, Ok("the screen"));
             owner.opened(Some(CaptureArm::Portal));
-            owner.on_frame();
+            owner.on_frame(None);
             owner.fan_out(&bytes::Bytes::from_static(b"key"), true, 0, 0);
             let inner = owner.inner.lock().unwrap();
             assert!(

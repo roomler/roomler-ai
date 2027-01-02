@@ -25,7 +25,10 @@
 //!   desktop in the dark, as GDI reads it, and a host with no monitor may too.
 //!   So the dark is looked at once a second ([`LOOK_EVERY`]), and a picture
 //!   that changes between two looks ends it: the frames go on, for every
-//!   capture that runs beside this one too.
+//!   capture that runs beside this one too. Every pixel counts
+//!   ([`every_pixel`]): on a host where Windows never says "on", one typed
+//!   letter is all there is to see. Only what the capture itself draws does not
+//!   ([`draws_the_pointer`]).
 //! - **Unlocked, a still desktop in the dark may be the right picture, and may
 //!   be an old one.** Nothing tells them apart without a change. So it goes
 //!   out, each different one once ([`Dark::shown`]), and the viewer is told
@@ -44,6 +47,14 @@
 //!   composes again, before the word "on" is here. The last picture of a look
 //!   is kept, and goes out if none follows within [`LIVE_WITHIN`]: then it is
 //!   what the screen shows.
+//! - **A capture that only fails is opened again**, after [`FAILED_LOOKS`] of
+//!   them: a duplication that died in the dark, at a change of the resolution
+//!   for example, would answer no look until the viewer reconnects. The pump's
+//!   own backoff paces that, and its viewer's notice stands through it.
+//! - **An open that finds no capture in the dark tries again**
+//!   ([`opens_in_the_dark`]). Where the per-user worker has Desktop Duplication
+//!   alone, a dark display can refuse it until it is on, and a capture that was
+//!   given up there never came back, not even with the display.
 //! - **Who.** Only an open of [`super::open_async`], which the session pumps
 //!   alone make, after the consent. A recording's own open, a smoke run, an
 //!   exec, an SSH session and a tunnel open nothing here. Only the SYSTEM
@@ -70,9 +81,13 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use bson::oid::ObjectId;
 
-use super::{CaptureArm, CaptureUnavailable, Damage, Frame, ScreenCapture, WaitFor, pointer};
-use crate::session_idle::{SurfaceKey, signatures};
+use super::{
+    CaptureArm, CaptureUnavailable, Damage, Frame, NO_OUTPUT, OPEN_WAITS, OpenWait, PixelFormat,
+    ScreenCapture, TryAgain, WaitFor, pointer,
+};
+use crate::session_idle::SurfaceKey;
 
 /// A capture that opens this soon after the last one ended is a reopen, or a
 /// viewer that came back: it wakes nothing. A pump's own reopen waits 10 s at
@@ -90,11 +105,30 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// went off.
 const SETTLED_AFTER: Duration = Duration::from_secs(3);
 
+/// So many looks in a row that fail, and the error goes to the pump, which opens
+/// the capture again. Fewer can be a display that is just going off.
+const FAILED_LOOKS: u32 = 10;
+
 /// After the display is on again, how long the capture's first live frame is
 /// waited for before the last look's picture goes out ([`Kept`]), or, without
 /// one, the pump may send its own last picture again. By then a capture that
 /// has nothing has said that nothing changed.
 const LIVE_WITHIN: Duration = Duration::from_secs(3);
+
+/// How often an open that found no capture in the dark tries again.
+const TRY_AGAIN_EVERY: Duration = Duration::from_secs(5);
+
+/// A session's first open tries for so long, and then says what it found, as
+/// before: a viewer that had no picture yet is not left without an answer.
+const FIRST_OPEN_WAITS: Duration = Duration::from_secs(60);
+
+/// With the display on again an open tries once a second for so long: a monitor
+/// that let go of its link is back a moment after Windows' word.
+const LIT_TRIES: Duration = Duration::from_secs(5);
+
+/// An open's wait is told to last so long, and is told again at half of it, as a
+/// pump's own (`peer::CaptureWait`).
+const WAIT_TOLD_FOR: Duration = Duration::from_secs(60 * 60);
 
 /// What Windows says of the display of this process's session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +182,9 @@ struct Keep<H> {
     run: u64,
     ended: Option<Instant>,
     hold: Option<H>,
+    /// The sessions that had a picture since a capture last began fresh. The
+    /// track pump's opens name none, and count as one.
+    had: Vec<Option<ObjectId>>,
 }
 
 impl<H> Keep<H> {
@@ -157,6 +194,7 @@ impl<H> Keep<H> {
             run: 0,
             ended: None,
             hold: None,
+            had: Vec::new(),
         }
     }
 
@@ -166,6 +204,9 @@ impl<H> Keep<H> {
             && self
                 .ended
                 .is_none_or(|at| now.saturating_duration_since(at) >= REOPENED_WITHIN);
+        if fresh {
+            self.had.clear();
+        }
         self.captures += 1;
         if first {
             self.run += 1;
@@ -175,6 +216,18 @@ impl<H> Keep<H> {
             fresh,
             run: self.run,
         }
+    }
+
+    /// A capture of `session` gave a picture.
+    fn has_a_picture(&mut self, session: Option<ObjectId>) {
+        if !self.had.contains(&session) {
+            self.had.push(session);
+        }
+    }
+
+    /// Whether an open of `session` is one of a capture that worked before.
+    fn had_a_picture(&self, session: Option<ObjectId>) -> bool {
+        self.had.contains(&session)
     }
 
     /// A capture ended. `true` for the last one, which lets go.
@@ -332,6 +385,126 @@ trait Host: Send {
     fn off(&self) -> Option<Off>;
     /// The picture changed under that "off". Whether that ends it.
     fn disprove(&self, off: Off) -> bool;
+    /// The session has a picture of this capture.
+    fn has_a_picture(&self) {}
+}
+
+/// An open's wait in the dark, and the one line at its end, however it ends.
+struct Waits {
+    since: tokio::time::Instant,
+    tries: u32,
+    end: &'static str,
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        tracing::info!(
+            after_s = self.since.elapsed().as_secs(),
+            tries = self.tries,
+            end = self.end,
+            "capture: the open no longer waits for the dark display (#5632)"
+        );
+    }
+}
+
+/// One more try of an open, off the runtime's threads. Where nobody waits for it
+/// any more, the capture it opens is dropped as it ends.
+async fn one_more_try(
+    open: impl FnOnce() -> Box<dyn ScreenCapture> + Send + 'static,
+) -> Option<Box<dyn ScreenCapture>> {
+    let tried = tokio::task::spawn_blocking(move || {
+        let _again = TryAgain::begin();
+        open()
+    });
+    tried.await.ok()
+}
+
+/// An open that found no capture (`found`) while the display is off. It tries
+/// again until one opens, or the display is on and it finds none all the same,
+/// which is the answer then. The viewer is told that it waits. It wakes nothing,
+/// and it ends with its session: whoever drops it drops the wait.
+///
+/// - **`had_a_picture`**: the capture of this session worked before, so there is
+///   something to wait for, and it waits for as long as the dark lasts. Its viewer
+///   has that picture, perhaps with the notice that it may be old. So one more try
+///   comes first, and only if that fails too does it hear that there is none.
+/// - A session's first open waits [`FIRST_OPEN_WAITS`] at most, and not at all
+///   where there is no output ([`NO_OUTPUT`]).
+/// - **`again`** opens once more, one at a time: the next try begins when the one
+///   before it has answered. `None`: it could not be tried.
+async fn opens_in_the_dark<Try>(
+    mut found: Box<dyn ScreenCapture>,
+    had_a_picture: bool,
+    dark: impl Fn() -> bool,
+    tell: impl Fn(OpenWait),
+    again: impl Fn() -> Try,
+) -> Box<dyn ScreenCapture>
+where
+    Try: Future<Output = Option<Box<dyn ScreenCapture>>>,
+{
+    let Some(reason) = found.unavailable() else {
+        return found;
+    };
+    if !dark() || (!had_a_picture && reason.detail == NO_OUTPUT) {
+        return found;
+    }
+    tracing::info!(
+        detail = %reason.detail,
+        had_a_picture,
+        "capture: the display is off and no capture opens; the viewer is told, and the open tries again until one does or the display is on (#5632)"
+    );
+    let now = tokio::time::Instant::now;
+    let mut waits = Waits {
+        since: now(),
+        tries: 0,
+        end: "its session ended",
+    };
+    let mut tried = now();
+    let mut told: Option<tokio::time::Instant> = None;
+    let mut lit: Option<tokio::time::Instant> = None;
+    loop {
+        let once_more = had_a_picture && waits.tries == 0;
+        if !once_more && told.is_none_or(|at| now() - at >= WAIT_TOLD_FOR / 2) {
+            told = Some(now());
+            let _ = OPEN_WAITS.try_with(|stage| stage.notify_one());
+            let gives_up_in = if had_a_picture {
+                WAIT_TOLD_FOR
+            } else {
+                FIRST_OPEN_WAITS
+            };
+            tell(OpenWait {
+                gives_up_in,
+                why: WaitFor::DisplayWake,
+            });
+        }
+        tokio::time::sleep(DARK_POLL).await;
+        let was_lit = lit.is_some();
+        lit = if dark() { None } else { lit.or(Some(now())) };
+        let every = if once_more || lit.is_some() {
+            LOOK_EVERY
+        } else {
+            TRY_AGAIN_EVERY
+        };
+        let just_lit = lit.is_some() && !was_lit;
+        if !just_lit && tried.elapsed() < every {
+            continue;
+        }
+        if let Some(opened) = again().await {
+            found = opened;
+        }
+        tried = now();
+        waits.tries += 1;
+        if found.unavailable().is_none() {
+            waits.end = "a capture opened";
+            return found;
+        }
+        if lit.is_some_and(|at| at.elapsed() >= LIT_TRIES)
+            || (!had_a_picture && waits.since.elapsed() >= FIRST_OPEN_WAITS)
+        {
+            waits.end = "no capture";
+            return found;
+        }
+    }
 }
 
 /// The last picture that a look at a dark display took. It is never older than
@@ -350,19 +523,62 @@ struct Look {
     /// out.
     rung: &'static str,
     key: SurfaceKey,
-    /// The picture's sample (`session_idle`'s grid of 9216 points, alpha not
-    /// looked at). Empty for one that cannot be read.
-    sigs: Vec<u64>,
+    /// [`every_pixel`] of it; `None` for one that cannot be read.
+    pixels: Option<u64>,
 }
 
 impl Look {
     fn of(rung: &'static str, frame: &Frame) -> Self {
+        // Each capture that a gate stands before gives BGRA.
+        let pixels = (frame.pixel_format == PixelFormat::Bgra)
+            .then(|| every_pixel(frame.cpu(), frame.width, frame.height, frame.stride));
         Self {
             rung,
             key: SurfaceKey::of(frame),
-            sigs: signatures(frame).unwrap_or_default(),
+            pixels: pixels.flatten(),
         }
     }
+}
+
+/// A number for all the pixels of a BGRA picture. Alpha is left out, and so is
+/// what lies behind the width of a row: neither is seen. Each step can be undone
+/// (an odd factor, a turn, an exclusive or), so two pictures that differ in one
+/// pixel alone never have the same number, and others one time in 2^64.
+/// `None` for a picture shorter than its own size says.
+fn every_pixel(bgra: &[u8], width: u32, height: u32, stride: u32) -> Option<u64> {
+    const COLOUR: u64 = 0x00ff_ffff_00ff_ffff;
+    const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+    let (row, stride) = (width as usize * 4, stride as usize);
+    if row == 0 || height == 0 || stride < row {
+        return None;
+    }
+    let mut number = 0u64;
+    for y in 0..height as usize {
+        let row = bgra.get(y * stride..y * stride + row)?;
+        let mut two = row.chunks_exact(8);
+        for pixels in &mut two {
+            let pixels = u64::from_le_bytes(pixels.try_into().ok()?);
+            number = (number.rotate_left(23) ^ (pixels & COLOUR)).wrapping_mul(ODD);
+        }
+        if let Ok(pixel) = <[u8; 4]>::try_from(two.remainder()) {
+            let pixel = u64::from(u32::from_le_bytes(pixel));
+            number = (number.rotate_left(23) ^ (pixel & COLOUR)).wrapping_mul(ODD);
+        }
+    }
+    Some(number)
+}
+
+/// Whether the capture puts the mouse pointer into its frames itself: then one
+/// that differs says nothing of what Windows draws, because the pointer may have
+/// moved over a picture that stands still. Of a session's captures only WGC can,
+/// under `ROOMLERD_WGC_CURSOR=1` or on a Windows before 2004. Desktop
+/// Duplication and GDI draw none: a pointer in a duplicated picture was composed
+/// by Windows, and with it the rest.
+fn draws_the_pointer(capture: &mut dyn ScreenCapture) -> bool {
+    matches!(
+        capture.recorded_pointer(),
+        pointer::RecordedPointer::InFrame
+    )
 }
 
 /// A dark display, as its capture is looked at.
@@ -374,6 +590,8 @@ struct Dark {
     look_at: tokio::time::Instant,
     /// The last look that counts.
     seen: Option<Look>,
+    /// The looks that failed since the last one that did not.
+    failed: u32,
     kept: Option<Kept>,
     /// What went out of it. Each different picture goes out once: the last
     /// that Windows drew can come a look after the first, and a capture that
@@ -389,6 +607,7 @@ impl Dark {
             since: now,
             look_at: now,
             seen: None,
+            failed: 0,
             kept: None,
             shown: Vec::new(),
         }
@@ -398,19 +617,35 @@ impl Dark {
     /// another picture of the same size than at the look before. Another arm or
     /// another size makes another picture of a screen that stands still.
     fn changes(&mut self, look: &Look, now: tokio::time::Instant) -> bool {
-        if now.duration_since(self.since) < SETTLED_AFTER || look.sigs.is_empty() {
+        if now.duration_since(self.since) < SETTLED_AFTER || look.pixels.is_none() {
             return false;
         }
         let changes = self.seen.as_ref().is_some_and(|seen| {
-            seen.rung == look.rung && seen.key == look.key && seen.sigs != look.sigs
+            seen.rung == look.rung && seen.key == look.key && seen.pixels != look.pixels
         });
         self.seen = Some(look.clone());
         changes
     }
 
+    /// A look failed. Whether the pump is to hear of it: each
+    /// [`FAILED_LOOKS`]th in a row.
+    fn fails(&mut self) -> bool {
+        self.failed += 1;
+        let over = self.failed >= FAILED_LOOKS;
+        if over {
+            self.failed = 0;
+        }
+        over
+    }
+
     /// The kept picture, if it has not gone out yet.
     fn show(&mut self) -> Option<Frame> {
         let kept = self.kept.take_if(|kept| !self.shown.contains(&kept.look))?;
+        // The last few: with a pointer that the capture draws every look can be
+        // another picture, for as long as the dark is said to last.
+        if self.shown.len() == 16 {
+            self.shown.remove(0);
+        }
         self.shown.push(kept.look);
         Some(kept.frame)
     }
@@ -440,6 +675,8 @@ pub(crate) struct DisplayGate {
     /// The viewer has the last picture there is: a live one and then the dark
     /// of an unlocked computer, or that dark's own.
     has: bool,
+    /// A picture went out, and the host knows.
+    gave: bool,
 }
 
 impl DisplayGate {
@@ -450,24 +687,20 @@ impl DisplayGate {
             dark: None,
             lit: None,
             has: false,
+            gave: false,
         }
     }
 
-    /// One frame of the capture, for a look at the dark display. An error
-    /// proves nothing and goes no further: the pump would open the capture
-    /// again, and again, on a display that is off. One that still stands when
-    /// the dark ends reaches the pump then.
-    async fn look(&mut self) -> Option<Kept> {
-        let taken = self.inner.next_frame().await.unwrap_or_else(|e| {
-            tracing::debug!(%e, "capture: a look at the dark display failed (#5632)");
-            None
-        });
+    /// One frame of the capture, for a look at the dark display.
+    async fn look(&mut self) -> Result<Option<Kept>> {
         // A black one stands in the place of one that cannot be read back,
         // which is no picture.
-        let mut frame = taken?.in_memory()?;
+        let Some(mut frame) = self.inner.next_frame().await?.and_then(Frame::in_memory) else {
+            return Ok(None);
+        };
         frame.damage = Damage::Unknown;
         let look = Look::of(self.inner.rung(), &frame);
-        Some(Kept { look, frame })
+        Ok(Some(Kept { look, frame }))
     }
 
     /// No frame, except the one that proves the picture live, and an unlocked
@@ -499,8 +732,32 @@ impl DisplayGate {
             return Ok(None);
         };
         dark.look_at = now + LOOK_EVERY;
+        // An error proves nothing, and one alone goes no further: the pump would
+        // open the capture again, and again, on a display that is off. One that
+        // still stands when the dark ends reaches the pump then.
+        let taken = match taken {
+            Ok(taken) => {
+                dark.failed = 0;
+                taken
+            }
+            Err(e) if dark.fails() => {
+                tracing::warn!(
+                    rung = self.inner.rung(),
+                    looks = FAILED_LOOKS,
+                    "capture: the display is off and no look at it succeeds; the pump opens the capture again, and the viewer's notice stands (#5632)"
+                );
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::debug!(%e, "capture: a look at the dark display failed (#5632)");
+                None
+            }
+        };
         if let Some(taken) = taken {
-            if dark.changes(&taken.look, now) && self.host.disprove(off) {
+            if dark.changes(&taken.look, now)
+                && !draws_the_pointer(&mut *self.inner)
+                && self.host.disprove(off)
+            {
                 self.dark = None;
                 self.has = true;
                 tracing::info!(
@@ -526,11 +783,8 @@ impl DisplayGate {
         }
         Ok(shown)
     }
-}
 
-#[async_trait::async_trait]
-impl ScreenCapture for DisplayGate {
-    async fn next_frame(&mut self) -> Result<Option<Frame>> {
+    async fn next(&mut self) -> Result<Option<Frame>> {
         if let Some(off) = self.host.off() {
             return self.in_the_dark(off).await;
         }
@@ -575,6 +829,18 @@ impl ScreenCapture for DisplayGate {
             Err(_) => {}
         }
         self.lit = None;
+        got
+    }
+}
+
+#[async_trait::async_trait]
+impl ScreenCapture for DisplayGate {
+    async fn next_frame(&mut self) -> Result<Option<Frame>> {
+        let got = self.next().await;
+        if !self.gave && matches!(got, Ok(Some(_))) {
+            self.gave = true;
+            self.host.has_a_picture();
+        }
         got
     }
 
@@ -640,6 +906,7 @@ mod win {
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
+    use bson::oid::ObjectId;
     use tokio::sync::watch;
     use tokio_util::sync::{CancellationToken, DropGuard};
     use windows_sys::Win32::Foundation::HANDLE;
@@ -650,7 +917,11 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
     use windows_sys::core::GUID;
 
-    use super::{DisplayGate, Host, Keep, Off, Screen, ScreenCapture, Words, guarded, wakes};
+    use super::{
+        DisplayGate, Host, Keep, Off, Screen, ScreenCapture, Words, guarded, one_more_try,
+        opens_in_the_dark, wakes,
+    };
+    use crate::capture::OnOpenWait;
     use crate::lock_state::{LockState, Observed};
     use crate::power::ScreenHold;
 
@@ -777,9 +1048,11 @@ mod win {
 
     /// One capture of a session, from before its open to its drop.
     pub(crate) struct Opening {
+        session: Option<ObjectId>,
         lock: watch::Receiver<Option<Observed>>,
         /// Off only under `ROOMLERD_MEDIA_WAITING=0`.
         tells: bool,
+        system: bool,
     }
 
     impl Drop for Opening {
@@ -800,6 +1073,31 @@ mod win {
             }
             Box::new(DisplayGate::new(capture, Box::new(self)))
         }
+
+        /// [`opens_in_the_dark`], for an open that found no capture. Not in the
+        /// SYSTEM worker: it keeps a lit display on while it is here
+        /// ([`Keep::read`]), and GDI gives it a picture in the dark.
+        pub(crate) async fn or_later(
+            &self,
+            found: Box<dyn ScreenCapture>,
+            on_wait: OnOpenWait,
+            open: impl Fn() -> Box<dyn ScreenCapture> + Clone + Send + 'static,
+        ) -> Box<dyn ScreenCapture> {
+            let had_a_picture = shared().keep.had_a_picture(self.session);
+            let may_wait = self.tells && !self.system;
+            let dark = move || may_wait && WORDS.off().is_some();
+            let again = move || {
+                let open = open.clone();
+                async move {
+                    #[cfg(feature = "wgc-capture")]
+                    if crate::capture::wgc_backend::a_worker_is_late() {
+                        return None;
+                    }
+                    one_more_try(open).await
+                }
+            };
+            opens_in_the_dark(found, had_a_picture, dark, on_wait, again).await
+        }
     }
 
     impl Host for Opening {
@@ -815,10 +1113,14 @@ mod win {
         fn disprove(&self, off: Off) -> bool {
             WORDS.disprove(off)
         }
+
+        fn has_a_picture(&self) {
+            shared().keep.has_a_picture(self.session);
+        }
     }
 
-    /// A session's capture is about to open. `None` under the kill switch.
-    pub(crate) async fn opening() -> Option<Opening> {
+    /// A capture of `session` is about to open. `None` under the kill switch.
+    pub(crate) async fn opening(session: Option<ObjectId>) -> Option<Opening> {
         if !tunnel_core::env::flag("WIN_DISPLAY_WAKE", true) {
             return None;
         }
@@ -840,7 +1142,13 @@ mod win {
                 }
             };
             let tells = crate::capture::waits_are_told();
-            (Opening { lock, tells }, began.fresh)
+            let opening = Opening {
+                session,
+                lock,
+                tells,
+                system,
+            };
+            (opening, began.fresh)
         };
         static WAITED: AtomicBool = AtomicBool::new(false);
         if !WAITED.swap(true, Ordering::AcqRel) {
@@ -979,7 +1287,14 @@ mod tests {
         fails: bool,
         rung: &'static str,
         size: (u32, u32),
+        /// One typed letter, 8 pixels wide and 16 high, at [`LETTER_AT`].
+        letter: bool,
+        /// It puts the pointer into its frames itself.
+        draws_the_pointer: bool,
     }
+
+    /// Between the points that `session_idle` looks at, in a picture of 1920x1080.
+    const LETTER_AT: (usize, usize) = (40, 24);
 
     struct Fake(Arc<Mutex<Screenful>>);
 
@@ -997,12 +1312,19 @@ mod tests {
             }
             let (width, height) = s.size;
             let once = std::mem::take(&mut s.once);
+            let mut data = vec![s.picture; (width * height * 4) as usize];
+            if s.letter {
+                for y in LETTER_AT.1..LETTER_AT.1 + 16 {
+                    let at = (y * width as usize + LETTER_AT.0) * 4;
+                    data[at..at + 8 * 4].fill(s.picture ^ 0xff);
+                }
+            }
             Ok((s.frame || once).then(|| Frame {
                 width,
                 height,
                 stride: width * 4,
                 pixel_format: PixelFormat::Bgra,
-                data: vec![s.picture; (width * height * 4) as usize].into(),
+                data: data.into(),
                 monotonic_us: u64::from(s.asked),
                 monitor: 0,
                 // "Nothing changed", against the frame before it.
@@ -1015,6 +1337,13 @@ mod tests {
         }
         fn rung(&self) -> &'static str {
             self.0.lock().unwrap().rung
+        }
+        fn recorded_pointer(&mut self) -> pointer::RecordedPointer {
+            if self.0.lock().unwrap().draws_the_pointer {
+                pointer::RecordedPointer::InFrame
+            } else {
+                pointer::RecordedPointer::Absent
+            }
         }
         fn refresh_hz(&self) -> Option<u16> {
             Some(60)
@@ -1061,6 +1390,8 @@ mod tests {
                 fails: false,
                 rung: "gdi",
                 size: (128, 72),
+                letter: false,
+                draws_the_pointer: false,
             }));
             let gate = DisplayGate::new(Box::new(Fake(screen.clone())), Box::new(words.clone()));
             Self {
@@ -1132,6 +1463,19 @@ mod tests {
                 assert!(self.gate.waits_for().is_some());
             }
             panic!("no picture in a minute");
+        }
+
+        /// Ask until an error comes: how long it took, and what the gate waits
+        /// for then. No frame comes before it.
+        async fn next_error(&mut self) -> (Duration, Option<WaitFor>) {
+            let from = tokio::time::Instant::now();
+            while from.elapsed() < Duration::from_secs(60) {
+                match self.gate.next_frame().await {
+                    Ok(got) => assert!(got.is_none()),
+                    Err(_) => return (from.elapsed(), self.gate.waits_for()),
+                }
+            }
+            panic!("no error in a minute");
         }
     }
 
@@ -1433,24 +1777,451 @@ mod tests {
     }
 
     /// A capture that fails on a dark display, as Desktop Duplication does: no
-    /// error reaches the pump, which would open the capture again and again,
-    /// and none is a change of the picture. One that still stands once the
-    /// display is on is the pump's.
+    /// error reaches the pump, which would open the capture again and again, and
+    /// none is a change of the picture. One that still stands once the display is
+    /// on is the pump's.
     #[tokio::test(start_paused = true)]
     async fn a_look_that_fails_proves_nothing_and_opens_nothing_again() {
         let mut r = Rig::new(OFF);
         r.frames_in(6.0).await;
-        r.screen().fails = true;
-        assert_eq!(r.frames_in(30.0).await, 0);
-        assert!(r.screen().asked <= 37, "no more often than a look");
-        r.screen().fails = false;
-        assert_eq!(r.frames_in(30.0).await, 0, "the same picture after them");
+        for _ in 0..5 {
+            // Nine of them, and one that succeeds: the count begins anew.
+            let asked = r.screen().asked;
+            r.screen().fails = true;
+            assert_eq!(r.frames_in(8.8).await, 0);
+            let looks = r.screen().asked - asked;
+            assert!(
+                (8..=9).contains(&looks),
+                "no more often than a look: {looks}"
+            );
+            r.screen().fails = false;
+            assert_eq!(r.frames_in(1.2).await, 0, "the same picture after them");
+        }
         r.screen().fails = true;
         r.words.say(ON);
         assert!(
             r.gate.next_frame().await.is_err(),
             "the pump opens it again"
         );
+    }
+
+    /// A capture that only fails, its duplication dead since a change of the
+    /// resolution: the pump hears of it after ten looks, and after ten more. The
+    /// wait goes on through it, as the viewer has it. The capture that the pump
+    /// opens then belongs to the same dark: its first look brings the picture,
+    /// and no empty before it says that there is none. Where its looks fail too,
+    /// it says so: there is no new picture to be had.
+    ///
+    /// Red: every error kept back, or the count not begun anew (an error on every
+    /// look from the tenth on).
+    #[tokio::test(start_paused = true)]
+    async fn a_capture_that_only_fails_is_opened_again_in_the_dark() {
+        for (lock, waits) in [
+            (UNLOCKED, WaitFor::DisplayOld),
+            (LOCKED, WaitFor::DisplayWake),
+        ] {
+            let mut r = Rig::with(lock, OFF);
+            r.frames_in(1.5).await;
+            r.screen().fails = true;
+            for round in 0..3 {
+                let (after, waited) = r.next_error().await;
+                let looks = LOOK_EVERY * FAILED_LOOKS;
+                assert!(
+                    after >= looks - LOOK_EVERY && after <= looks + LOOK_EVERY,
+                    "{lock:?}, round {round}: {after:?}"
+                );
+                assert_eq!(waited, Some(waits), "the notice stands");
+            }
+
+            // Opened again, and its first look succeeds.
+            let mut next = Rig::beside(r.words.clone());
+            let first = next.gate.next_frame().await.expect("no error");
+            assert_eq!(first.is_some(), lock == UNLOCKED);
+            assert_eq!(next.gate.waits_for(), Some(waits));
+
+            // And where its looks fail too.
+            let mut next = Rig::beside(r.words.clone());
+            next.screen().fails = true;
+            assert!(next.gate.next_frame().await.expect("no error").is_none());
+            assert_eq!(next.gate.waits_for(), Some(WaitFor::DisplayWake));
+        }
+    }
+
+    /// On a host where Windows never says "on", somebody types one letter: it
+    /// goes out, and it proves that the picture goes on. It lies between the
+    /// points that `session_idle` takes of the screen. In the dark's first
+    /// seconds it goes out as well, and proves nothing.
+    ///
+    /// Red: [`Look`] on those points, as before this cell.
+    #[tokio::test(start_paused = true)]
+    async fn one_letter_goes_out_and_is_a_proof() {
+        let wrote = |frame: &Frame| {
+            let at = (LETTER_AT.1 * frame.width as usize + LETTER_AT.0) * 4;
+            frame.cpu()[at] != frame.cpu()[0]
+        };
+        for (dark_for, waits) in [(1.5, Some(WaitFor::DisplayOld)), (6.0, None)] {
+            let mut r = Rig::with(UNLOCKED, OFF);
+            r.screen().size = (1920, 1080);
+            let (before, _) = r.next_picture().await;
+            assert_eq!(r.frames_in(dark_for).await, 0);
+            r.screen().letter = true;
+            let (frame, after) = r.next_picture().await;
+            assert!(wrote(&frame) && !wrote(&before));
+            assert!(after <= LOOK_EVERY + Duration::from_millis(100));
+            assert_eq!(r.gate.waits_for(), waits, "dark for {dark_for} s");
+            let points = crate::session_idle::signatures;
+            assert_eq!(points(&before), points(&frame), "not on one of them");
+        }
+    }
+
+    /// Each pixel counts, the last of an odd row too, and nothing that is not
+    /// seen does: neither alpha nor what lies behind a row's end.
+    ///
+    /// Red: a pixel left out, alpha or the padding looked at.
+    #[test]
+    fn every_pixel_counts_and_nothing_else_does() {
+        for width in [1u32, 2, 5, 8] {
+            let (height, stride) = (3u32, width * 4 + 12);
+            let mut picture: Vec<u8> = (0..stride * height).map(|i| (i * 7) as u8).collect();
+            let number = |p: &[u8]| every_pixel(p, width, height, stride);
+            let before = number(&picture);
+            assert!(before.is_some());
+            for at in 0..picture.len() {
+                let (x, seen) = (at as u32 % stride, at % 4 != 3);
+                picture[at] ^= 0x80;
+                let same = number(&picture) == before;
+                assert_eq!(same, x >= width * 4 || !seen, "width {width}, byte {at}");
+                picture[at] ^= 0x80;
+            }
+            let short = picture.len() - 13;
+            assert_eq!(number(&picture[..short]), None, "shorter than it says");
+        }
+        assert_eq!(every_pixel(&[], 0, 0, 0), None);
+    }
+
+    /// WGC draws the pointer into its frames under `ROOMLERD_WGC_CURSOR=1`, and on
+    /// a Windows before 2004: a pointer that moved over an old picture makes
+    /// another frame, and proves nothing. So no change of such a capture is a
+    /// proof. Each different picture goes out once all the same, and the notice
+    /// stays over it until Windows says "on".
+    ///
+    /// Red: [`draws_the_pointer`] not asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_pointer_that_the_capture_draws_proves_nothing() {
+        for (lock, shown) in [(UNLOCKED, 1), (LOCKED, 0)] {
+            let mut r = Rig::with(lock, OFF);
+            {
+                let mut s = r.screen();
+                (s.rung, s.draws_the_pointer) = ("wgc", true);
+            }
+            assert_eq!(r.frames_in(6.0).await, shown);
+            for picture in 8..40 {
+                r.screen().picture = picture;
+                assert_eq!(r.frames_in(1.1).await, shown, "{lock:?}, {picture}");
+                assert!(r.gate.waits_for().is_some(), "the notice stays");
+            }
+            r.screen().draws_the_pointer = false;
+            r.screen().picture = 50;
+            assert!(r.frames_in(1.2).await > 1, "and without it, it is one");
+        }
+    }
+
+    // ---- an open that finds no capture in the dark
+
+    /// The opens of a cell: what each finds, and what they cost.
+    #[derive(Default)]
+    struct Opens {
+        dark: std::sync::atomic::AtomicBool,
+        /// A capture opens from now on.
+        opens: std::sync::atomic::AtomicBool,
+        tries: AtomicU32,
+        running: AtomicU32,
+        told: Mutex<Vec<OpenWait>>,
+    }
+
+    const REFUSED: &str = "creating scrap::Capturer: permission denied";
+
+    fn refused(detail: &str) -> Box<dyn ScreenCapture> {
+        let code = crate::capture::CaptureUnavailableCode::BackendError;
+        Box::new(crate::capture::NoopCapture::unavailable(
+            CaptureUnavailable::new(code, detail),
+        ))
+    }
+
+    impl Opens {
+        fn in_the_dark() -> Arc<Self> {
+            let opens = Arc::<Self>::default();
+            opens.dark.store(true, Ordering::SeqCst);
+            opens
+        }
+
+        async fn one(&self) -> Option<Box<dyn ScreenCapture>> {
+            self.tries.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                self.running.fetch_add(1, Ordering::SeqCst),
+                0,
+                "one at a time"
+            );
+            // WGC's ready-ack and scrap's retries.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Some(if self.opens.load(Ordering::SeqCst) {
+                Rig::new(ON).gate.inner
+            } else {
+                refused(REFUSED)
+            })
+        }
+
+        async fn wait(self: Arc<Self>, detail: &str, had: bool) -> Box<dyn ScreenCapture> {
+            opens_in_the_dark(
+                refused(detail),
+                had,
+                || self.dark.load(Ordering::SeqCst),
+                |wait| self.told.lock().unwrap().push(wait),
+                || self.one(),
+            )
+            .await
+        }
+
+        fn tries(&self) -> u32 {
+            self.tries.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A day at most, which costs a cell nothing.
+    async fn ends<T>(waits: impl Future<Output = T>) -> T {
+        let day = Duration::from_secs(24 * 3600);
+        tokio::time::timeout(day, waits).await.expect("it ends")
+    }
+
+    /// Desktop Duplication alone, and refused for as long as the dark lasts. A
+    /// session that had a picture waits the night out: one try at a time, every
+    /// few seconds, and its viewer is told for as long. With the display on, a
+    /// capture opens; or one opens in the dark already.
+    ///
+    /// Red: the answer of the first open given, as before this cell.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_that_is_refused_in_the_dark_opens_with_the_display() {
+        for lit in [true, false] {
+            let opens = Opens::in_the_dark();
+            let waits = tokio::spawn(opens.clone().wait(REFUSED, true));
+            let night = Duration::from_secs(8 * 3600);
+            tokio::time::sleep(night).await;
+            assert!(!waits.is_finished());
+            let tries = opens.tries();
+            assert!((3000..=3700).contains(&tries), "{tries} tries in a night");
+            let told = opens.told.lock().unwrap().clone();
+            assert!((16..=17).contains(&told.len()), "told {} times", told.len());
+            assert!(told.iter().all(|w| w.why == WaitFor::DisplayWake));
+            assert!(told[0].gives_up_in >= Duration::from_secs(3600));
+
+            opens.opens.store(true, Ordering::SeqCst);
+            opens.dark.store(!lit, Ordering::SeqCst);
+            let from = tokio::time::Instant::now();
+            let got = ends(waits).await.expect("no panic");
+            assert!(got.unavailable().is_none());
+            let most = TRY_AGAIN_EVERY + Duration::from_secs(7);
+            assert!(from.elapsed() <= most, "{:?}", from.elapsed());
+            let tries = opens.tries();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(opens.tries(), tries, "and no try after it");
+        }
+    }
+
+    /// The first try after it finds a capture: the viewer keeps the notice it has,
+    /// and hears of no wait in between. Where a session had no picture yet it is
+    /// told at once: it has nothing else.
+    ///
+    /// Red: told before the first further try.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_that_works_at_the_next_try_is_told_to_nobody() {
+        for (had, told) in [(true, 0), (false, 1)] {
+            let opens = Opens::in_the_dark();
+            opens.opens.store(true, Ordering::SeqCst);
+            let got = ends(opens.clone().wait(REFUSED, had)).await;
+            assert!(got.unavailable().is_none());
+            assert_eq!(opens.tries(), 1);
+            assert_eq!(opens.told.lock().unwrap().len(), told);
+        }
+    }
+
+    /// The same under a capture stage, whose pump sends its last picture again for
+    /// as long as the stage's capture waits for nothing: that picture would end the
+    /// word which the open told. So the stage says that it waits from then on, and
+    /// until the capture that opened has answered.
+    ///
+    /// Red: in `capture::stage`'s `reopen`, `OPEN_WAITS` not heard, or not told here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn while_an_open_waits_its_stage_waits_too() {
+        let opens = Opens::in_the_dark();
+        let again: crate::capture::stage::Opener = {
+            let opens = opens.clone();
+            Box::new(move |_| Box::pin(opens.clone().wait(REFUSED, true)))
+        };
+        let first = Rig::new(ON);
+        let screen = first.screen.clone();
+        let (capture, stage) = crate::capture::stage::start(
+            first.gate.inner,
+            30,
+            "t5632-open",
+            again,
+            Box::new(|_, _, _| {}),
+        );
+        let stage = stage.expect("a stage");
+        let waits_within = async |secs: u64, waits: Option<WaitFor>| {
+            let from = Instant::now();
+            while capture.waits_for() != waits {
+                assert!(
+                    from.elapsed() < Duration::from_secs(secs),
+                    "{waits:?} never"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(capture.waits_for(), None);
+        screen.lock().unwrap().fails = true;
+        waits_within(15, Some(WaitFor::DisplayWake)).await;
+        assert_eq!(opens.told.lock().unwrap().len(), 1);
+        assert!(stage.reopening().now(), "and the open goes on");
+        opens.opens.store(true, Ordering::SeqCst);
+        waits_within(15, None).await;
+        drop((capture, stage));
+    }
+
+    /// Refused with the display on as well: that is the answer, with its reason,
+    /// a moment after Windows' word. A monitor needs that moment to come back.
+    ///
+    /// Red: no end with the display on, or the end at Windows' word.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_outlasts_the_dark_is_the_answer() {
+        let opens = Opens::in_the_dark();
+        let waits = tokio::spawn(opens.clone().wait(REFUSED, true));
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        let before = opens.tries();
+        opens.dark.store(false, Ordering::SeqCst);
+        let from = tokio::time::Instant::now();
+        let got = ends(waits).await.expect("no panic");
+        assert_eq!(got.unavailable().expect("none").detail, REFUSED);
+        let took = from.elapsed();
+        assert!(
+            took >= LIT_TRIES && took <= LIT_TRIES + Duration::from_secs(9),
+            "{took:?}"
+        );
+        assert!(opens.tries() >= before + 2, "not at the first refusal");
+    }
+
+    /// A session's first open. Where there is no output at all it says so at
+    /// once, as before, and so does any open whose display is on. A display that
+    /// is there and refuses gets a minute. A session that had a picture had an
+    /// output, and waits for it.
+    ///
+    /// Red: the first open waiting without an end, or for an output that there
+    /// is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_open_gives_its_answer_within_a_minute() {
+        for (detail, dark, had) in [(NO_OUTPUT, true, false), (REFUSED, false, true)] {
+            let opens = Opens::in_the_dark();
+            opens.dark.store(dark, Ordering::SeqCst);
+            let from = tokio::time::Instant::now();
+            let got = ends(opens.clone().wait(detail, had)).await;
+            assert_eq!(got.unavailable().expect("none").detail, detail);
+            assert_eq!((from.elapsed(), opens.tries()), (Duration::ZERO, 0));
+            assert!(opens.told.lock().unwrap().is_empty());
+        }
+
+        let opens = Opens::in_the_dark();
+        let from = tokio::time::Instant::now();
+        let got = ends(opens.clone().wait(REFUSED, false)).await;
+        assert_eq!(got.unavailable().expect("none").detail, REFUSED);
+        let took = from.elapsed();
+        let most = FIRST_OPEN_WAITS + TRY_AGAIN_EVERY + Duration::from_secs(4);
+        assert!(took >= FIRST_OPEN_WAITS && took <= most, "{took:?}");
+        let told = opens.told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].gives_up_in, FIRST_OPEN_WAITS);
+
+        let opens = Opens::in_the_dark();
+        let waits = tokio::spawn(opens.clone().wait(NO_OUTPUT, true));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!waits.is_finished(), "its monitor let go of the link");
+        waits.abort();
+    }
+
+    /// The session ends, in the middle of a try or between two: no try follows.
+    /// And a try that was under way ends by itself: what it opens is dropped.
+    ///
+    /// Red: the tries on a task of their own.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_ends_with_its_session() {
+        for (at, tries) in [(2.0, 1), (6.0, 1), (11.0, 2)] {
+            let opens = Opens::in_the_dark();
+            let waits = tokio::spawn(opens.clone().wait(REFUSED, true));
+            tokio::time::sleep(Duration::from_secs_f32(at)).await;
+            waits.abort();
+            assert!(waits.await.is_err_and(|e| e.is_cancelled()));
+            assert_eq!(opens.tries(), tries, "after {at} s");
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            assert_eq!(opens.tries(), tries, "ended after {at} s");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_try_opens_for_nobody_is_dropped() {
+        struct Opened(Fake, Arc<AtomicU32>);
+        impl Drop for Opened {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        #[async_trait::async_trait]
+        impl ScreenCapture for Opened {
+            async fn next_frame(&mut self) -> Result<Option<Frame>> {
+                self.0.next_frame().await
+            }
+            fn monitor_count(&self) -> u8 {
+                1
+            }
+            fn refresh_hz(&self) -> Option<u16> {
+                None
+            }
+        }
+        let gone = Arc::new(AtomicU32::new(0));
+        let (begun, begins) = std::sync::mpsc::channel();
+        let (go, goes) = std::sync::mpsc::channel::<()>();
+        let counts = gone.clone();
+        let tries = tokio::spawn(one_more_try(move || {
+            begun.send(TryAgain::now()).expect("the cell listens");
+            let _ = goes.recv_timeout(Duration::from_secs(20));
+            let screen = Rig::new(ON).screen;
+            Box::new(Opened(Fake(screen), counts))
+        }));
+        while begins.try_recv().map(|quiet| assert!(quiet)).is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tries.abort();
+        assert!(tries.await.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(gone.load(Ordering::SeqCst), 0, "it is still at it");
+        go.send(()).expect("it waits");
+        let from = Instant::now();
+        while gone.load(Ordering::SeqCst) == 0 {
+            assert!(from.elapsed() < Duration::from_secs(20), "held for ever");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// What tells "no output" from a refusal is scrap's own answer, word for
+    /// word, and the kill switch leaves the open as it was.
+    #[test]
+    fn no_output_is_told_by_scraps_own_words_and_the_switch_ends_it_all() {
+        let scraps = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(format!("no primary display: {scraps}"), NO_OUTPUT);
+        let opens = include_str!("mod.rs").replace("\r\n", "\n");
+        let at = |what: &str| opens.find(what).unwrap_or_else(|| panic!("{what}"));
+        let off = at("let Some(display) = display else {\n            return capturer;");
+        assert!(off < at("capturer = display.or_later("));
+        let src = include_str!("display.rs").replace("\r\n", "\n");
+        assert!(src.contains("let may_wait = self.tells && !self.system;\n"));
     }
 
     /// Another arm's picture of a screen that stands still, and a picture of
@@ -1820,6 +2591,71 @@ mod tests {
         assert!(!keep.begin(soon).fresh, "a pump's longest reopen");
         assert!(keep.end(soon));
         assert!(keep.begin(soon + REOPENED_WITHIN).fresh, "a new viewer");
+        // A capture that only fails in the dark: looked at, let go, opened again.
+        let mut now = soon + REOPENED_WITHIN;
+        for round in 0..100 {
+            now += LOOK_EVERY * FAILED_LOOKS;
+            assert!(keep.end(now));
+            now += super::super::ReopenBackoff::CEIL + Duration::from_secs(3);
+            assert!(!keep.begin(now).fresh, "round {round}");
+        }
+    }
+
+    /// Which opens are of a session that had a picture: those after its capture
+    /// gave one, through every reopen, and of that session alone. The track pump's
+    /// opens name no session, and count as one of their own.
+    ///
+    /// Red: `had` not filled, or kept past a fresh begin.
+    #[test]
+    fn a_session_that_had_a_picture_is_known_at_its_next_open() {
+        let mut keep = Keep::<()>::new();
+        let mut now = Instant::now();
+        let (one, other) = (Some(ObjectId::new()), Some(ObjectId::new()));
+        assert!(keep.begin(now).fresh);
+        assert!(!keep.had_a_picture(one));
+        keep.has_a_picture(one);
+        keep.has_a_picture(one);
+        for _ in 0..3 {
+            now += Duration::from_secs(3600);
+            keep.end(now);
+            now += super::super::ReopenBackoff::CEIL;
+            assert!(!keep.begin(now).fresh);
+            assert!(keep.had_a_picture(one));
+            assert!(!keep.had_a_picture(other) && !keep.had_a_picture(None));
+        }
+        keep.has_a_picture(None);
+        assert!(keep.had_a_picture(None) && !keep.had_a_picture(other));
+        keep.end(now);
+        assert!(keep.begin(now + REOPENED_WITHIN).fresh);
+        assert!(!keep.had_a_picture(one), "another viewer's first open");
+    }
+
+    /// The gate says so at the first picture that it hands out, live or a dark
+    /// display's own, and at no empty.
+    ///
+    /// Red: said at the open, or never.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_picture_that_goes_out_is_said_once() {
+        struct Hears(Arc<Words>, Arc<AtomicU32>);
+        impl Host for Hears {
+            fn off(&self) -> Option<Off> {
+                self.0.off()
+            }
+            fn disprove(&self, off: Off) -> bool {
+                self.0.disprove(off)
+            }
+            fn has_a_picture(&self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for (lock, word, pictures) in [(LOCKED, OFF, 0), (UNLOCKED, OFF, 1), (LOCKED, ON, 1)] {
+            let mut r = Rig::with(lock, word);
+            let heard = Arc::new(AtomicU32::new(0));
+            let host = Box::new(Hears(r.words.clone(), heard.clone()));
+            r.gate = DisplayGate::new(Box::new(Fake(r.screen.clone())), host);
+            r.frames_in(5.0).await;
+            assert_eq!(heard.load(Ordering::SeqCst), pictures, "{lock:?}, {word}");
+        }
     }
 
     /// Nothing but a session's own open wakes or holds: the one call of
@@ -1873,6 +2709,6 @@ mod tests {
         let at = opens.find("\npub async fn open_async(").expect("the open");
         let body = &opens[at..];
         let body = &body[..body.find("\n}\n").expect("its end")];
-        assert!(body.contains("display::opening()"), "{body}");
+        assert!(body.contains("display::opening(open.session)"), "{body}");
     }
 }
