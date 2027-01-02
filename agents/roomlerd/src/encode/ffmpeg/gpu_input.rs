@@ -124,7 +124,8 @@ fn is_nvenc(name: &str) -> bool {
 
 /// FR-118 P2-2 — the pool a `name` encoder opens on, or why it opens on CPU
 /// frames. Every gate is read here, at the open: the switch (unset, the default
-/// list: FR-132 P2), the device the pump named (a GPU frame's), the cell, the
+/// list: FR-132 P2), the session's record of a GPU form that kept failing, and
+/// the process's of one that hangs (`encode::gpu_form`), the device the pump named (a GPU frame's), the cell, the
 /// denylist, the probe's proof (P2-3), and on a marked device the proof of the
 /// route that marked it (FR-135 R17's landing, FR-167 R5's device B); then the
 /// pool itself, which fails on an adapter that is not the cell's
@@ -136,6 +137,11 @@ pub(crate) fn plan(
     height: u32,
 ) -> Result<GpuInput, Refused> {
     if let Err(reason) = crate::capture::zero_copy_admits(name) {
+        return Err(Refused::because(reason));
+    }
+    // Before the device's gate: `cpu_frames` would have the encoder reopen at
+    // the next GPU frame (`encoder::follow_capture_device`).
+    if let Some(reason) = crate::encode::gpu_form::refusal(name) {
         return Err(Refused::because(reason));
     }
     let Some(device) = super::gpu_hint::current() else {
@@ -559,12 +565,18 @@ unsafe impl Send for QsvGpuInput {}
 impl QsvGpuInput {
     /// The pool on `device` for a `width × height` encoder. Fails, and leaves
     /// nothing behind, when the device has no QSV (any adapter that is not
-    /// Intel's: `adapter_mismatch`) or no BGRA→NV12 video processor.
+    /// Intel's: `adapter_mismatch`) or no BGRA→NV12 video processor, and at odd
+    /// dims: an NV12 texture has even ones, and a copy box into a pool slice too.
     pub(crate) fn open(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, Refused> {
         let failed = |e: anyhow::Error| Refused {
             reason: "open_failed",
             detail: Some(e.to_string()),
         };
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(failed(anyhow!(
+                "odd dims {width}x{height} for an NV12 pool"
+            )));
+        }
         // The converter writes into a texture of the pool slices' size: FFmpeg
         // makes them 16-aligned (`qsv_init_child_ctx`), and equal sizes make the
         // copy into a slice a whole subresource.
@@ -1378,6 +1390,99 @@ mod tests {
         unsafe { set("ZERO_COPY_DENY", "av1_nvenc:gpu") };
         assert_eq!(reason(Some(&warp), "av1_nvenc", false), "denied");
         // The pools themselves, the gate after the proof, have their own tests.
+    }
+
+    /// FR-132 — while a thread of this process hangs in a cell's GPU form, that
+    /// cell opens on CPU frames as `encode_hung`, in a session and outside one,
+    /// before the cell itself is looked at (the name here is no cell's). The
+    /// switch's own answers still come first.
+    #[test]
+    fn a_cell_whose_gpu_form_hangs_opens_on_cpu_frames() {
+        use crate::encode::gpu_form::StuckThread;
+        use tunnel_core::env::test_env::{Saved, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let warp = gates_device();
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe { set("ZERO_COPY", "1") };
+        let stuck = StuckThread::default();
+        let hung = "hung_in_this_test_qsv";
+        assert_eq!(gate(Some(&warp), hung, false), "no_gpu_cell");
+        stuck.left_behind(hung);
+        for named in [None, Some(&warp)] {
+            assert_eq!(gate(named, hung, false), "encode_hung");
+        }
+        assert_eq!(gate(Some(&warp), "av1_qsv", false), "unproven");
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "0") };
+        assert_eq!(gate(Some(&warp), hung, false), "switch_off");
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "1") };
+        stuck.ended();
+        assert_eq!(gate(Some(&warp), hung, false), "no_gpu_cell");
+    }
+
+    /// A QSV pool at odd dims is refused before anything is made: the copy boxes
+    /// into its slices (#5539) and an NV12 texture both need even ones.
+    #[test]
+    fn a_qsv_pool_refuses_odd_dims() {
+        let warp = gates_device();
+        for (width, height) in [(1367, 768), (1366, 767)] {
+            let refused = QsvGpuInput::open(&warp, width, height).err().expect("odd");
+            assert_eq!(refused.reason, "open_failed");
+            let detail = refused.detail.unwrap_or_default();
+            assert!(detail.starts_with("odd dims"), "{detail}");
+        }
+    }
+
+    /// FR-132 — once a session's GPU form gave way, every cell the switch admits
+    /// opens on CPU frames as `encode_failed`, whatever the capture delivers:
+    /// `cpu_frames` for a frame in memory would reopen on the next GPU frame.
+    /// The switch's own answers still come first.
+    #[test]
+    fn a_session_whose_gpu_form_gave_way_opens_on_cpu_frames() {
+        use crate::encode::gpu_form::{self, GpuForm};
+        use tunnel_core::env::test_env::{Saved, clear, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let warp = gates_device();
+        let form = GpuForm::default();
+        let session =
+            |named, name| gpu_form::opening(Some(form.clone()), || gate(named, name, false));
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe { set("ZERO_COPY", "1") };
+        form.runs(true);
+        assert_eq!(
+            session(Some(&warp), "av1_qsv"),
+            "unproven",
+            "as any session"
+        );
+        form.rebuilt_after_errors();
+        for name in ["av1_qsv", "hevc_nvenc"] {
+            for named in [None, Some(&warp)] {
+                assert_eq!(session(named, name), "encode_failed", "{name}");
+            }
+        }
+        assert_eq!(
+            gate(Some(&warp), "av1_qsv", false),
+            "unproven",
+            "no session's"
+        );
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "0") };
+        assert_eq!(session(Some(&warp), "av1_qsv"), "switch_off");
+        // SAFETY: as above.
+        unsafe { clear("ZERO_COPY") };
+        crate::capture::with_default_cells(&["av1_qsv"], || {
+            assert_eq!(session(Some(&warp), "av1_qsv"), "encode_failed", "listed");
+            assert_eq!(session(Some(&warp), "hevc_qsv"), "default_off", "unlisted");
+        });
     }
 
     /// FR-135 R17 PR 3, T3, red first: a device the route lands frames on

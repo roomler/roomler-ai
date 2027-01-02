@@ -20,6 +20,7 @@
 use std::cell::RefCell;
 
 use crate::capture::Frame;
+use crate::encode::gpu_form::GpuForm;
 
 /// A capture device an encoder can take GPU frames from.
 #[cfg(all(
@@ -48,6 +49,22 @@ pub(crate) fn device_of(frame: &Frame) -> Option<GpuDevice> {
     }
     let _ = frame;
     None
+}
+
+/// What a session's open is told about GPU frames: the device the frame it
+/// opens on lives on, and the session's record of whether that form gave way.
+pub(crate) struct OpenOn {
+    pub(crate) device: Option<GpuDevice>,
+    pub(crate) form: GpuForm,
+}
+
+impl OpenOn {
+    pub(crate) fn of(frame: &Frame, form: GpuForm) -> Self {
+        Self {
+            device: device_of(frame),
+            form,
+        }
+    }
 }
 
 thread_local! {
@@ -88,8 +105,9 @@ pub(crate) fn current() -> Option<GpuDevice> {
 /// P2), `cpu_frames` (the capture delivered frames in memory), `no_gpu_cell` (this
 /// encoder or chroma takes no GPU frames yet), `denied` (`zero_copy_deny`),
 /// `unproven` (the capability probe's child did not open this form),
-/// `adapter_mismatch` (the capture's adapter has no QSV), `open_failed`. The
-/// heartbeat carries both: without the reason, "zero-copy did nothing" cannot
+/// `adapter_mismatch` (the capture's adapter has no QSV), `open_failed`,
+/// `encode_failed` (it opened, then kept failing, and this session gave it up:
+/// `encode::gpu_form`). The heartbeat carries both: without the reason, "zero-copy did nothing" cannot
 /// be told apart from any of these.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InputForm {

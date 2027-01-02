@@ -216,6 +216,12 @@ pub(crate) trait StageOpener: Send + 'static {
         let _ = frame;
         false
     }
+    /// FR-132 — the record this opener's encoders share of whether they may
+    /// open in their GPU form. The stage's error ladder writes it, so an opener
+    /// with such a form answers with the one it opens under.
+    fn gpu_form(&self) -> super::gpu_form::GpuForm {
+        super::gpu_form::GpuForm::default()
+    }
     fn open(
         &mut self,
         at: &OpenAt,
@@ -928,6 +934,7 @@ where
         // One read rule on the stage's thread, its first read included
         // (#5008 review P2-8): the shell's first publish may be under way.
         let plan = p.cell.load_or(&Plan::placeholder());
+        let err_ladder = EncodeErrorLadder::over(p.opener.gpu_form());
         EncodeStage {
             p,
             plan,
@@ -954,7 +961,7 @@ where
             last_capture_at: now,
             pace: crate::capture::pace::PaceGrid::default(),
             skip_counter: 0,
-            err_ladder: EncodeErrorLadder::default(),
+            err_ladder,
             rebuild_after_error: false,
             gate_send_wait: crate::media_inflight::SendWaitSince::default(),
             wait_ema_ms: 0.0,
@@ -1383,7 +1390,9 @@ where
         self.p.kf_gate.arm_if_forced(forced, now);
         if let RebuildVerdict::Rebuild { pending_ms } = self.p.kf_gate.rebuild_fallback(now) {
             // rc.217: the encoder sat on a forced key frame. Dropped for a
-            // fresh open, which guarantees one; the controller logs it.
+            // fresh open, which guarantees one; the controller logs it. FR-132:
+            // on CPU frames, when it gave nothing at all in its GPU form.
+            self.err_ladder.gpu_form().rebuilt_for_a_key_frame();
             self.drop_encoder();
             self.emit(StageEvent::Fault {
                 at: now,
@@ -2173,10 +2182,14 @@ mod tests {
     struct FakeOpener {
         log: SharedLog,
         dynamic: bool,
+        gpu_form: crate::encode::gpu_form::GpuForm,
     }
 
     impl StageOpener for FakeOpener {
         type Backend = FakeBackend;
+        fn gpu_form(&self) -> crate::encode::gpu_form::GpuForm {
+            self.gpu_form.clone()
+        }
         fn open(
             &mut self,
             at: &OpenAt,
@@ -2295,6 +2308,48 @@ mod tests {
         }
     }
 
+    /// FR-132 — the stage's error ladder writes the record its opener opens
+    /// under: with one each, a rebuild would open in the failing form again.
+    #[test]
+    fn the_stages_ladder_and_its_opener_share_the_gpu_forms_record() {
+        let mut r = Rig::new(false);
+        r.stage.p.opener.gpu_form.runs(true);
+        for _ in 0..3 {
+            r.stage.err_ladder.on_error(&anyhow::anyhow!("no frame"));
+        }
+        assert!(r.stage.p.opener.gpu_form.gave_way());
+    }
+
+    /// FR-132 — an encoder dropped because a forced key frame never came gives
+    /// its GPU form up when it gave no packet at all, and keeps it when it did.
+    #[test]
+    fn a_silent_encoder_dropped_for_a_key_frame_gives_its_gpu_form_up() {
+        for (packets, gave_way) in [(false, true), (true, false)] {
+            let mut r = Rig::new(true);
+            r.open_at(4_000_000);
+            let form = r.stage.p.opener.gpu_form.clone();
+            form.runs(true);
+            form.encoded(packets);
+            let long_ago = Instant::now()
+                .checked_sub(crate::encode::kf_policy::KEYFRAME_FORCE_REBUILD_AFTER)
+                .expect("the clock is older than the fallback");
+            r.stage.p.kf_gate.on_key_frame_queued();
+            r.stage.p.kf_gate.arm_if_forced(true, long_ago);
+            r.pass();
+            let ignored = |e: &StageEvent| {
+                matches!(
+                    e,
+                    StageEvent::Fault {
+                        what: StageFault::ForceIgnored { .. },
+                        ..
+                    }
+                )
+            };
+            assert!(r.events().iter().any(ignored), "the fallback ran");
+            assert_eq!(form.gave_way(), gave_way, "packets={packets}");
+        }
+    }
+
     struct Rig {
         stage: EncodeStage<FakeOpener, FakeSink, FakeSource, Alone>,
         cell: Arc<PlanCell>,
@@ -2329,6 +2384,7 @@ mod tests {
                 opener: FakeOpener {
                     log: log.clone(),
                     dynamic,
+                    gpu_form: Default::default(),
                 },
                 sink: sink.clone(),
                 source: source.clone(),
@@ -3549,6 +3605,7 @@ mod tests {
             "give_back",
             "convert_into",
             "stamp_frame",
+            "drain_frame",
             "drain_packets",
             "encode_through_gpu_input",
             "encode_through_vt",

@@ -161,3 +161,32 @@ fn a_failed_open_is_a_fault_with_every_candidate_it_tried() {
         ]
     );
 }
+
+/// FR-132 — the cascade opens under the opener's own record, which the stage's
+/// ladder writes: the first open may take GPU frames, and the one after the
+/// ladder's rebuild may not.
+#[test]
+fn the_cascade_opens_under_the_record_the_ladder_writes() {
+    use crate::encode::{EncodeErrorLadder, gpu_form};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut opener = FfmpegOpener::new(
+        Box::new({
+            let seen = seen.clone();
+            move |_, _, _, _, _, _, _, _| {
+                seen.lock().unwrap().push(gpu_form::must_give_way());
+                anyhow::bail!("fr132: no encoder here")
+            }
+        }),
+        false,
+    );
+    let mut ladder = EncodeErrorLadder::over(opener.gpu_form());
+    let at = open_at(ChromaFormat::Yuv420);
+    assert!(opener.open(&at, &cpu_frame()).is_err());
+    opener.gpu_form().runs(true);
+    for _ in 0..3 {
+        ladder.on_error(&anyhow::anyhow!("no frame"));
+    }
+    assert!(opener.open(&at, &cpu_frame()).is_err());
+    assert_eq!(*seen.lock().unwrap(), [false, true]);
+    assert!(!gpu_form::must_give_way(), "the scope ended with the open");
+}

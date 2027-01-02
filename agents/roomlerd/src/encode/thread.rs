@@ -47,6 +47,8 @@
 //! cannot be ended from outside: `TerminateThread` would leave the vendor
 //! runtime's and the heap's locks taken in a daemon that runs on. If the call
 //! does return, the thread finds its channel closed and drops the encoder.
+//! FR-132 — so while a thread hangs in an encoder's GPU form, no session of
+//! this process opens that form again (`encode::gpu_form`).
 //!
 //! Generic over [`EncoderOps`] so it unit-tests on the default build with a
 //! fake; the FFmpeg encoder implements the trait behind its feature.
@@ -61,6 +63,7 @@ use tokio::sync::oneshot;
 use crate::capture::Frame;
 use crate::encode::EncoderSpent;
 use crate::encode::charge::Gate;
+use crate::encode::gpu_form::{GpuForm, StuckThread};
 
 /// #5115 — how long a hardware encoder's thread may take to answer one command,
 /// and to end once its channel is closed, before it is left behind.
@@ -153,6 +156,13 @@ pub trait EncoderOps: Send + 'static {
     /// own count, so an open site added later cannot forget it, and required,
     /// so a backend added later cannot either.
     fn is_fresh(&self) -> bool;
+
+    /// FR-132 — the session's record of its GPU form, read once, as the thread
+    /// starts: a thread left behind says in it which form it hangs in. `None`
+    /// for an encoder without one.
+    fn gpu_form(&self) -> Option<GpuForm> {
+        None
+    }
 }
 
 /// #4513 — a command that takes the encoder `&mut` replies with its answer
@@ -197,6 +207,19 @@ pub struct EncoderThread<E: EncoderOps> {
     within: Option<Duration>,
     /// Closed by the thread as it ends, its encoder dropped.
     ended: Receiver<()>,
+    /// FR-132 — [`EncoderOps::gpu_form`], and the thread as the process counts
+    /// it while it hangs in that form.
+    gpu_form: Option<GpuForm>,
+    stuck: StuckThread,
+}
+
+/// Says that the encoder's thread ends, a panic's unwinding included.
+struct Ends(StuckThread);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.ended();
+    }
 }
 
 impl<E: EncoderOps> EncoderThread<E> {
@@ -220,6 +243,9 @@ impl<E: EncoderOps> EncoderThread<E> {
         let caps = enc.caps();
         let maxrate_bps = enc.current_maxrate_bps();
         let fresh = enc.is_fresh();
+        let gpu_form = enc.gpu_form();
+        let stuck = StuckThread::default();
+        let ends = Ends(stuck.clone());
         let (tx, rx) = std::sync::mpsc::sync_channel::<Cmd<E>>(CMD_DEPTH);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<E>(1);
         let (ended_tx, ended) = std::sync::mpsc::sync_channel::<()>(0);
@@ -229,6 +255,7 @@ impl<E: EncoderOps> EncoderThread<E> {
             .spawn(move || {
                 // Dropped last, a panic's unwinding included.
                 let _ended = ended_tx;
+                let _ends = ends;
                 // FR-112 P1 — ask for this thread's clock before anything else:
                 // on Linux, threads the encoder creates later (libvpx's workers,
                 // at the first encode) inherit it. macOS and Windows do not
@@ -256,6 +283,8 @@ impl<E: EncoderOps> EncoderThread<E> {
             name,
             within,
             ended,
+            gpu_form,
+            stuck,
         })
     }
 
@@ -311,6 +340,9 @@ impl<E: EncoderOps> EncoderThread<E> {
     fn leave_behind(&mut self, within: Duration) -> EncoderSpent {
         self.tx = None;
         self.join = None;
+        if self.gpu_form.as_ref().is_some_and(GpuForm::in_use) {
+            self.stuck.left_behind(self.caps.name);
+        }
         tracing::error!(
             thread = %self.name,
             encoder = self.caps.name,
@@ -969,6 +1001,7 @@ mod tests {
         entered: std::sync::mpsc::Sender<()>,
         gate: Receiver<()>,
         dropped_on: Arc<Mutex<Option<String>>>,
+        gpu_form: Option<GpuForm>,
     }
 
     impl Drop for Stuck {
@@ -1011,6 +1044,9 @@ mod tests {
         fn is_fresh(&self) -> bool {
             true
         }
+        fn gpu_form(&self) -> Option<GpuForm> {
+            self.gpu_form.clone()
+        }
     }
 
     /// The bound the stuck cells run with, and what a cell waits before it
@@ -1031,6 +1067,7 @@ mod tests {
             entered,
             gate,
             dropped_on: dropped_on.clone(),
+            gpu_form: None,
         };
         let mut t = EncoderThread::spawn_within(stuck, "stuck", Some(BOUND))
             .ok()
@@ -1092,6 +1129,7 @@ mod tests {
             entered,
             gate,
             dropped_on: Arc::new(Mutex::new(None)),
+            gpu_form: None,
         };
         let capture = Arc::new(());
         let seat = Arc::downgrade(&capture);
@@ -1117,6 +1155,47 @@ mod tests {
             "the session is over and its capture is still held"
         );
         drop(release);
+    }
+
+    /// FR-132 — a call that hangs in the GPU form, given up while the session
+    /// waits for its answer or as the session ends, keeps the cell on CPU frames
+    /// for the whole process until the call returns. One that hangs on CPU
+    /// frames says nothing about the GPU form.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_that_hangs_in_the_gpu_form_closes_it_until_it_returns() {
+        let hung = || crate::encode::gpu_form::refusal("stuck");
+        for (gpu, answer_awaited) in [(false, true), (true, true), (true, false)] {
+            let (entered, has_entered) = std::sync::mpsc::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let form = GpuForm::default();
+            form.runs(gpu);
+            let stuck = Stuck {
+                entered,
+                gate,
+                dropped_on: Arc::new(Mutex::new(None)),
+                gpu_form: Some(form),
+            };
+            let mut t = EncoderThread::spawn_within(stuck, "form", Some(BOUND))
+                .ok()
+                .expect("spawn");
+            let release = release;
+            assert_eq!(hung(), None, "it has not hung yet");
+            if answer_awaited {
+                assert!(t.encode(frame(1)).await.is_err());
+            } else {
+                let (tx, _rx) = oneshot::channel();
+                t.send(Cmd::Encode(frame(1), None, tx)).unwrap();
+                has_entered.recv().expect("the encode reached the encoder");
+            }
+            drop(t);
+            assert_eq!(hung().is_some(), gpu, "gpu={gpu} awaited={answer_awaited}");
+            drop(release);
+            let until = std::time::Instant::now() + ENDLESS;
+            while hung().is_some() && std::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(hung(), None, "the call returned and its thread ended");
+        }
     }
 
     /// #5115 — who has a bound: an encoder a vendor's driver works for. A

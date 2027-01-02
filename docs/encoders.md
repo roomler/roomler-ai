@@ -2110,6 +2110,8 @@ The session reports which form it opened and why, on the heartbeat as
 |---|---|
 | `switch_off` | `zero_copy` is off: set, to anything but `on` |
 | `default_off` | `zero_copy` is unset and this cell is not on the built-in default list (FR-132 P2): not on by default yet, which `switch_off` never means. An unset host read `switch_off` before 0.4.232, which carries P2 |
+| `encode_failed` | this session's encoder kept failing on GPU frames, so it went on with CPU frames, and stays there to its end (#3141, [below](#when-the-gpu-form-keeps-failing)) |
+| `encode_hung` | a thread of this daemon still hangs in this cell's GPU form, so every session opens the cell on CPU frames until that call returns or the daemon restarts (#3141, [below](#when-the-gpu-form-keeps-failing)) |
 | `cpu_frames` | the capture delivered frames in memory: another arm, an FP16 desktop, a rotated output, a fallback. Never on a Mac: VideoToolbox's GPU form takes a frame in memory too, with one copy |
 | `no_gpu_cell` | this encoder or chroma takes no GPU frames yet |
 | `denied` | `zero_copy_deny` names it |
@@ -2208,6 +2210,65 @@ The session reports which form it opened and why, on the heartbeat as
   measurement: its conversion and upload are 1.2 ms of a 4.1 ms encode stage, on
   the one 1600×900 virtual desktop that runs it (FR-118 open decision 6).
 
+### When the GPU form keeps failing
+
+A GPU form can also open well and fail later, on a frame. The pump's error
+ladder (`EncodeErrorLadder`, `encode/mod.rs`) then builds a new encoder at the
+third error in a row, or at once for an encoder that gave no answer. A new
+encoder in the same form would fail the same way, the pump would end at the
+ninth error, and the viewer's next session would begin again. So the ladder's
+first rebuild gives the GPU form up:
+
+```mermaid
+flowchart TD
+  A["the encoder runs on GPU frames"] --> B{"3 errors in a row,<br/>or no answer"}
+  B -->|no| A
+  B -->|yes| C["the session's record: gave way<br/>(encode/gpu_form.rs)"]
+  C --> D["the next encoder opens on CPU frames,<br/>input_reason = encode_failed"]
+  D --> E["the capture goes on with GPU frames;<br/>the encoder reads them back"]
+```
+
+- **One record per session** (`GpuForm`), shared by the ladder and every
+  encoder that the DataChannel pump or the encode stage builds for the session. The
+  RTP pump opens without a record, and ends at its first encode error as before.
+  A session that never ran a GPU form has nothing to give up, and its ladder is
+  as before.
+- **It holds to the session's end.** A good frame clears the ladder's counts,
+  never the record, and a background replacement that opened on GPU frames is
+  refused. The next session tries the GPU form again.
+- **It costs that session a readback a frame**, and a capture that polls. The
+  picture goes on.
+- **An encoder that takes frames and gives nothing** raises no error, so the
+  ladder never hears of it. The key-frame fallback rebuilds it after 6.5 s
+  (`KEYFRAME_FORCE_REBUILD_AFTER`). If no packet at all came out since its open,
+  that rebuild gives the GPU form up too. An encoder that did give packets only
+  ignored the forced key frame, and keeps its form.
+
+**A hang outlives its session.** A thread left behind (#5115,
+[above](#a-hardware-encoder-whose-call-does-not-come-back-5115)) keeps a core and
+its frame pool until its call returns. If each new session tried the GPU form
+again, each would leave one more. So the process keeps count
+(`gpu_form::StuckThread`): while a thread hangs in a cell's GPU form, every open
+of that cell in the daemon takes CPU frames, with the reason `encode_hung`. (The
+probe opens in child processes and is bounded by its own deadline.)
+
+| | `encode_failed` | `encode_hung` |
+|---|---|---|
+| set by | errors, a hang or silence in this session | a thread left behind in this cell's GPU form |
+| holds for | the session | the whole process, this cell only |
+| ends | with the session | when the call returns and the thread ends, or at a restart |
+| log | the ladder's rebuild line | `this encoder hangs on GPU frames`, and `the call that hung on GPU frames came back` |
+
+- **It is not for good**, because a thread can be given up by mistake: a laptop
+  that slept in the middle of a call reads as 5 s without an answer. When that
+  call returns, the cell takes GPU frames again from the next open.
+- ⚠️ **Not covered: an open that itself hangs.** The pump opens an encoder on a
+  blocking thread with no bound, and the encoder's own thread starts after that.
+  A session on its way into a hanging open waits as it did before. Two things
+  stand in front of it: the probe's child, which has a deadline, opened the same
+  form on this host before any session may, and a hang in the reopen for a new
+  capture device is a command to the encoder's thread, so it counts.
+
 ### The default list (FR-132 P2)
 
 `zero_copy` reads three ways, as its config key already did (`kind: "tribool"`),
@@ -2228,7 +2289,7 @@ flowchart TD
   D -->|no| F[CPU frames: default_off]
   D -->|yes| E
   B -->|on| E{"a GPU frame, a GPU cell,<br/>not in zero_copy_deny, proven,<br/>a pool on its adapter?"}
-  E -->|no| G["CPU frames: cpu_frames, no_gpu_cell, denied,<br/>unproven, adapter_mismatch, open_failed"]
+  E -->|no| G["CPU frames: encode_failed, encode_hung, cpu_frames,<br/>no_gpu_cell, denied, unproven, adapter_mismatch, open_failed"]
   E -->|yes| H[GPU frames]
 ```
 
