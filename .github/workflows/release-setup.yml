@@ -38,11 +38,11 @@ name: Release roomler-setup
 # ./.github/actions/sign-windows (Azure Artifact Signing over OIDC; the
 # signing job carries `environment: release` — the federated credential
 # is bound to that GitHub environment) and HARD-FAILS on a release tag.
-# A credential-less dispatch run still succeeds with a ::warning:: so
-# packaging can be iterated. macOS ships a signed + notarised + STAPLED
-# `Roomler Setup.app` inside the tarball (same asset name — the wizard
-# is the one binary users double-click from Finder, so it gets full
-# offline Gatekeeper validation). See docs/code-signing.md.
+# macOS ships a signed + notarised + STAPLED `Roomler Setup.app` inside the
+# tarball: users double-click the wizard from Finder, so it gets full offline
+# Gatekeeper validation. A dispatch from any branch but master and bump-* is a
+# test build: it signs only what it names (scripts/signing/signing-decision.sh).
+# See docs/code-signing.md.
 #
 # Triggered by:
 #  - `git push` of a tag matching `setup-v*` → publishes a GitHub Release.
@@ -59,12 +59,8 @@ name: Release roomler-setup
 #    target_commitish, so it cannot publish once master's workflow files have
 #    changed since. Release the next version instead.
 #
-# A release is EVERY platform or none (since FR-97 P7b, Linux aarch64 too).
-# The `skip_macos` escape that
-# let Linux + Windows ship while the Apple enrolment was pending (FR-7)
-# is gone: Apple signing is live (repo-level secrets since 2026-09-08;
-# agent-v0.4.102's .pkg job signed and notarised with them), and a wizard
-# release that quietly lacked macOS is exactly what left /api/setup/macos
+# A release is EVERY platform or none (since FR-97 P7b, Linux aarch64 too):
+# a wizard release that quietly lacked macOS once left /api/setup/macos
 # answering 404 for three weeks.
 
 on:
@@ -81,7 +77,7 @@ on:
         type: boolean
         default: false
       signing_mode:
-        description: 'Windows signing: auto (azure if configured) | azure | local (self-signed rehearsal) | off'
+        description: 'Windows signing: auto (azure on a tag, master and bump-*, off on any other branch) | azure | local (self-signed rehearsal) | off'
         type: choice
         options: [auto, local, azure, 'off']
         default: auto
@@ -89,22 +85,24 @@ on:
         description: 'Fail the job if artifacts end up unsigned (rehearses the release-tag gate)'
         type: boolean
         default: false
+      sign_macos:
+        description: 'A test build: sign the wizard with the Apple keys and have it notarised too (a tag, master and bump-* always do)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
-# FR-6 wave 26 (#773): rehearsals on one branch, the post-release reseed among
-# them, run one at a time, so two never race each other's --clobber on one
-# seed. None is cancelled once running; GitHub keeps one waiting. A tag run
-# gets a group of its own.
+# FR-6 wave 26 (#773): rehearsals on one branch, the reseed among them, run one
+# at a time, so two never race each other's --clobber on one seed. None is
+# cancelled once running; GitHub keeps one waiting. A tag run has its own group.
 concurrency:
   group: release-setup-${{ github.ref_type == 'tag' && github.run_id || github.ref }}
   cancel-in-progress: false
 
-# FR-6 wave 39: a tag run reuses its rehearsal's compile when both built the
-# same tree, as release-agent.yml does since wave 29. Each build job ends its
-# cargo step with seed-tree-stamp; seed-cache-restore does the reuse. Kill
-# switch: the repository variable SEED_REUSE_SAME_TREE=off (both lanes).
+# FR-6 wave 39: a tag run reuses its rehearsal's compile of the same tree
+# (docs/build-caches.md §3). Kill switch: the repository variable
+# SEED_REUSE_SAME_TREE=off. Windows signs in place, so a test build reuses none there.
 env:
   SEED_REUSE_SAME_TREE: ${{ vars.SEED_REUSE_SAME_TREE || 'on' }}
 
@@ -121,17 +119,20 @@ jobs:
       is_release: ${{ steps.resolve.outputs.is_release }}
       commit: ${{ steps.resolve.outputs.commit }}
       target_commitish: ${{ steps.resolve.outputs.target_commitish }}
+      windows_signing: ${{ steps.resolve.outputs.windows_signing }} # these three: signing-decision.sh
+      macos_signing: ${{ steps.resolve.outputs.macos_signing }}
+      seed_reuse: ${{ steps.resolve.outputs.seed_reuse }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve version + tag
         id: resolve
         shell: bash
-        # Dispatch inputs reach the script through the environment, never via
-        # `${{ }}` interpolation into the shell — interpolation pastes the raw
-        # value into the script text, so it would EXECUTE. See release-agent.yml.
+        # Dispatch inputs come through the environment, never `${{ }}` in the script: see release-agent.yml.
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
           INPUT_PUBLISH_RELEASE: ${{ github.event.inputs.publish_release }}
+          INPUT_SIGNING_MODE: ${{ github.event.inputs.signing_mode }}
+          INPUT_SIGN_MACOS: ${{ github.event.inputs.sign_macos }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
@@ -151,10 +152,9 @@ jobs:
               is_release=false
             fi
             # FR-84 S1: a dispatch ON A TAG (the lockstep job's shape) must
-            # name the version that tag carries — `--ref setup-v0.4.101
-            # -f version=0.4.102` would build 0.4.101's tree and call it
-            # 0.4.102. The Cargo.toml check below would trip on most of
-            # that too; this one names the actual mistake.
+            # name the version that tag carries. The Cargo.toml check below
+            # would trip on most of that too; this one names the actual
+            # mistake.
             if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME}" != "${tag}" ]]; then
               echo "::error::dispatched on tag '${GITHUB_REF_NAME}' with version '${version}' (= ${tag}) — dispatch on the tag that carries the version"
               exit 1
@@ -201,6 +201,7 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}"         >> "$GITHUB_OUTPUT"
           echo "is_release=${is_release}" >> "$GITHUB_OUTPUT"
+          bash scripts/signing/signing-decision.sh "$GITHUB_REF" "$INPUT_SIGNING_MODE" "$INPUT_SIGN_MACOS" | tee -a "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
   # 1. Linux x86_64 — Tauri webkit2gtk needs apt-installed deps
@@ -232,10 +233,9 @@ jobs:
         with:
           shared-key: setup-linux
       - name: Install Tauri Linux system deps (apt seed)
-        # webkit2gtk + libsoup + ayatana; librsvg2 for icon decode. Same
-        # set as the legacy tunnel wizard (roomler-setup pulls the same
-        # Tauri Linux runtime). roomlerd comes in with DEFAULT
-        # features (signalling-only) — no vcpkg/FFmpeg/libvpx needed.
+        # webkit2gtk + libsoup + ayatana; librsvg2 for icon decode. roomlerd
+        # comes in with DEFAULT features (signalling-only), so no vcpkg,
+        # FFmpeg or libvpx is needed.
         #
         # FR-6 wave 28 (#773): apt-get with last rehearsal's .debs restored
         # from the seed-cache release first, so the mirror serves only what
@@ -494,12 +494,12 @@ jobs:
         with:
           bundle-path:          ${{ steps.app.outputs.path }}
           require:              ${{ needs.validate-version.outputs.is_release == 'true' }}
-          app-p12-base64:       ${{ secrets.APPLE_DEVELOPER_ID_APP_P12_BASE64 }}
-          installer-p12-base64: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_P12_BASE64 }}
-          cert-password:        ${{ secrets.APPLE_CERT_PASSWORD }}
-          api-key-id:           ${{ secrets.APPLE_API_KEY_ID }}
-          api-issuer-id:        ${{ secrets.APPLE_API_ISSUER_ID }}
-          api-key-p8-base64:    ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          app-p12-base64:       ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_DEVELOPER_ID_APP_P12_BASE64 || '' }}
+          installer-p12-base64: ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_DEVELOPER_ID_INSTALLER_P12_BASE64 || '' }}
+          cert-password:        ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_CERT_PASSWORD || '' }}
+          api-key-id:           ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_API_KEY_ID || '' }}
+          api-issuer-id:        ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_API_ISSUER_ID || '' }}
+          api-key-p8-base64:    ${{ needs.validate-version.outputs.macos_signing == 'auto' && secrets.APPLE_API_KEY_P8_BASE64 || '' }}
 
       - name: Pack tarball
         id: tar
@@ -572,6 +572,7 @@ jobs:
       id-token: write     # azure/login OIDC inside ./.github/actions/sign-windows
     env:
       VERSION: ${{ needs.validate-version.outputs.version }}
+      SEED_REUSE_SAME_TREE: ${{ needs.validate-version.outputs.seed_reuse == 'auto' && (vars.SEED_REUSE_SAME_TREE || 'on') || 'off' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -586,13 +587,12 @@ jobs:
           shared-key: setup-windows
       - name: Build wizard (release)
         shell: pwsh
-        # Static CRT: the wizard is a double-click EXE extracted from a
-        # zip onto arbitrary fresh machines -- it must not assume the
-        # MSVC runtime (vcruntime140*.dll) exists there (field report
-        # 2026-07-28: loader dialog on a box without the VC++ redist).
-        # The wizard graph is pure Rust (agent DEFAULT features, no
-        # vcpkg /MD libs), so +crt-static is safe; link-verified
-        # against the Tauri 2 stack.
+        # Static CRT: the wizard is a double-click EXE for arbitrary fresh
+        # machines -- it must not assume the MSVC runtime (vcruntime140*.dll)
+        # exists there (field report 2026-07-28: loader dialog on a box
+        # without the VC++ redist). The wizard graph is pure Rust (agent
+        # DEFAULT features, no vcpkg /MD libs), so +crt-static is safe;
+        # link-verified against the Tauri 2 stack.
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p roomler-setup --release
@@ -612,7 +612,7 @@ jobs:
         with:
           files:                    target\release\roomler-setup.exe
           description:              'Roomler Setup'
-          mode:                     ${{ github.event.inputs.signing_mode || 'auto' }}
+          mode:                     ${{ needs.validate-version.outputs.windows_signing || 'off' }}
           require:                  ${{ needs.validate-version.outputs.is_release == 'true' || github.event.inputs.require_signing == 'true' }}
           expect-subject-contains:  ${{ vars.AZURE_SIGNING_EXPECT_SUBJECT }}
           endpoint:                 ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -624,7 +624,7 @@ jobs:
           local-pfx-base64:         ${{ secrets.WIN_TEST_PFX_BASE64 }}
           local-pfx-password:       ${{ secrets.WIN_TEST_PFX_PASSWORD }}
         env:
-          WIN_CODESIGN_PFX_BASE64: ${{ secrets.WIN_CODESIGN_PFX_BASE64 }}
+          WIN_CODESIGN_PFX_BASE64: ${{ needs.validate-version.outputs.seed_reuse == 'auto' && secrets.WIN_CODESIGN_PFX_BASE64 || '' }} # never a test build's
       - name: Pack zip
         id: zip
         shell: pwsh
