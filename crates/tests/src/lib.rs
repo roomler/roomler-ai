@@ -606,6 +606,10 @@ mod tunnel_client_presence_tests;
 /// holder of `MANAGE_AGENTS`.
 #[cfg(test)]
 mod tunnel_enroll_tests;
+/// #5578 — the exit of a `webrtc-dc-v1` session gets the session's ICE servers
+/// with its first SDP offer, where a tunnel policy admits the opener toward it.
+#[cfg(test)]
+mod tunnel_exit_ice_tests;
 /// #4821 — a tunnel open whose exit is not connected is answered at once,
 /// with a code every client retries, and the retry opens on quic-v1 once the
 /// exit is back.

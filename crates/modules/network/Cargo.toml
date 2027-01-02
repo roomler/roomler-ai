@@ -50,6 +50,9 @@ chrono.workspace = true
 # #3635 — the forward gate's role-read tests capture the WARN it writes when
 # the roles are unreadable, through the one capture helper (#3403).
 roomler-log-capture = { path = "../../log-capture" }
+# #5578 — the bound of a read that never answers, on a stopped clock
+# (`#[tokio::test(start_paused = true)]` needs `test-util`).
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
