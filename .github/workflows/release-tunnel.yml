@@ -10,8 +10,8 @@
 name: Release roomler-tunnel
 
 # Builds the `roomler-tunnel` CLI for Linux x86_64 and aarch64 (FR-97 P7b),
-# macOS (universal) and Windows x86_64: an archive per target, a `.deb` per
-# Linux arch. No libvpx, scrap or enigo: every default runner builds it.
+# macOS (universal) and Windows x86_64: an archive per target, a `.deb` per Linux
+# arch. roomler-tunnel has no libvpx, scrap or enigo: any default runner builds it.
 #
 # The Windows `roomler.exe` is Authenticode-signed (sign-windows; the job's
 # `environment: release` is what the federated credential is bound to), the
