@@ -1027,7 +1027,7 @@ serving its zip. One wizard, four roles:
 |---|---|---|
 | **Daemon — system** | perMachine MSI + SystemContext enabled | SCM service `Roomler` (LocalSystem) — controls lock screen, UAC, pre-logon |
 | **Daemon — per user** | perUser MSI | the account's own Scheduled Task, `Roomler-<SID>` ([one per account](#two-accounts-on-one-machine-a-task-each-3801)), at logon (limited), with no window: [what the task runs](#what-the-per-user-scheduled-task-runs-3292) |
-| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2184` idles without a user token). A server reached only over RDP wants **Daemon — system** |
+| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2168` idles without a user token). A server reached only over RDP wants **Daemon — system** |
 | **Tunnel client** | CLI archive + PATH entry | on demand |
 
 Details worth knowing:
@@ -2441,7 +2441,7 @@ Both the 3010 and the question stay only where a file waits for the restart
 
 **The worker, netd and the tray.** Our own stop ends all of the service: the host asks its worker to
 leave, waits up to 8 s and then ends it, ends netd, and exits, and the step waits for that exit
-before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1674`,
+before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1925`,
 `lifecycle.rs:281`). Measured with SystemContext on, a worker as SYSTEM in the console session,
 netd and the companion's tray, all running: two upgrades, a reinstall and an uninstall ended 0, the
 worker left by itself in about 0.4 s, the whole stop took under a second, and the tray lived. Ten
@@ -2973,8 +2973,8 @@ actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps
 
 | Action | Runs | Does |
 |---|---|---|
-| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:855`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:865`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:912`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
+| `SpareInstalledFiles` (`msi.rs:923`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -3252,8 +3252,8 @@ device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:893`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
-| `SpareInstalledFilesOnRollback` (`msi.rs:881`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:951`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
+| `SpareInstalledFilesOnRollback` (`msi.rs:939`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
 sequenceDiagram
@@ -3366,7 +3366,7 @@ delete and the old file's rename behind it, so the boot has a file to put there 
 [run 51338235213](https://github.com/roomler/roomler-ai/actions/runs/51338235213)).
 
 **After a run over the installed product (#5133).** `DropFinishedReplacements` is a commit action
-(4011, `agents/roomler-msi-ca/src/msi.rs:904`) for `REINSTALL`, a repair and the same MSI again,
+(4011, `agents/roomler-msi-ca/src/msi.rs:962`) for `REINSTALL`, a repair and the same MSI again,
 where `DropOlderReplacements` does not run. It does not ask how the run went but what the file at the
 path is (`pending_ops.rs:462`, `finished`): only where that is the waiting copy, byte for byte, or the
 copy is gone, does the pair go, and the boot deletes the copy. After the same MSI again, which

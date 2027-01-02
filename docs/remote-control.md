@@ -12288,6 +12288,15 @@ The fix is a per-worker **named stop event**
   Windows waits 10 s for it by default (180 s before Windows 10 1703). So 8 s is
   inside the window while never letting a wedged worker hold up an OS shutdown; the
   reaper stays the backstop.
+- **No worker is started once the host was told to stop (#5196).** The loop looks for a
+  stop at its top, and what a pass does before a start can take seconds on a busy
+  computer: the crash sweep, and our own files that another program has open. In one
+  update a worker was started 2.4 s after the stop, and the stop then waited the whole
+  8 s for it. So `Orders::start` (`win_service/supervisor/orders.rs`) looks once more,
+  after all that and right before the process is created. A stop that comes while
+  Windows creates it is seen one pass later: that worker is asked to leave like any
+  other. An ephemeral device that a person stops in the moment between two workers keeps
+  its row until the reaper collects it, as it did when a stop found no worker.
 - **An update's own service stop never unenrolls.** The MSI stops the service
   while it replaces the binary; by then the worker that spawned `msiexec` has
   exited 0 and the host has respawned a fresh one (`decide_exit_reaction(0)` →
@@ -12473,8 +12482,8 @@ sequenceDiagram
   wall clock. On the vmtest guest whose clock had been corrected backwards by
   nine hours, the 0.4.132 orphan read as nine hours *younger* than the host that
   replaced it, so an "older than this host" rule would have left it running.
-- **When it runs.** Once before the first spawn (`supervisor.rs:1633`). Again in
-  the `Stop` arm (`supervisor.rs:1798`) before it gives up: if that pass ended an
+- **When it runs.** Once before the first spawn (`supervisor.rs:1900`). Again in
+  the `Stop` arm (`supervisor.rs:2055`) before it gives up: if that pass ended an
   orphan, the supervisor respawns instead of stopping.
 - **How the orphan ends.** `TerminateProcess` through the handle it was read
   with, waited on for up to 5 s (`terminate_and_wait`, `orphan.rs:353`).
