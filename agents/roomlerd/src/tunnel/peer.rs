@@ -48,6 +48,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, info, warn};
 use tunnel_core::forward::{FlowCancel, FlowCanceller, FlowDemux};
 use tunnel_core::transport::webrtc_dc::{Gather, PeerError, TunnelPeer};
+use webrtc::ice::url::{ProtoType, SchemeType, Url};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -386,7 +387,7 @@ async fn peer_with(
     let ice_servers = ice_servers
         .into_iter()
         .map(|s| RTCIceServer {
-            urls: s.urls,
+            urls: s.urls.into_iter().filter_map(asked_by_the_exit).collect(),
             username: s.username.unwrap_or_default(),
             credential: s.credential.unwrap_or_default(),
         })
@@ -397,6 +398,30 @@ async fn peer_with(
             TunnelPeer::new_with(Vec::new(), gather).await
         }
         built => built,
+    }
+}
+
+/// #5578 — what the exit asks of the server behind `url`, one of the session's
+/// list: its public address over UDP, and a relay over TLS alone.
+///
+/// An exit whose UDP gets out needs no place at the relay. It announces its
+/// public address, the client's own place lets that address in, and the exit
+/// reaches it there. So a relay's UDP URL becomes the STUN question to the same
+/// port, which costs no place, and whose answer is the address the router shows
+/// that very relay. An exit whose UDP does not get out has its place over TLS.
+///
+/// The library has no road for `turn:` over TCP and `turns:` over UDP, and
+/// writes a warning for each in every session, so those two are left out. A URL
+/// it cannot read stays in, for it to refuse.
+fn asked_by_the_exit(url: String) -> Option<String> {
+    match Url::parse_url(&url).map(|url| (url.scheme, url.proto)) {
+        Ok((SchemeType::Turn, ProtoType::Udp)) => {
+            let (_, server) = url.split_once(':')?;
+            let server = server.split('?').next()?;
+            Some(format!("stun:{server}"))
+        }
+        Ok((SchemeType::Turn, _) | (SchemeType::Turns, ProtoType::Udp)) => None,
+        _ => Some(url),
     }
 }
 

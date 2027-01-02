@@ -232,8 +232,8 @@ relay with an account charged to the org where a relay is configured. The client
 | The exit offers the client | Before #5578 | Since |
 |---|---|---|
 | its own addresses, the LAN's and the mesh's | yes | yes |
-| its public address, as the STUN server sees it | no | yes |
-| an address at the relay | no | yes, where a relay is configured |
+| its public address, as the STUN server and the relay see it | no | yes |
+| an address at the relay | no | yes, where the relay answers over TLS |
 
 With its own addresses alone, two devices behind two routers met over the mesh and nowhere else: with one of
 them off the mesh, or the mesh's path lost, no `webrtc-dc-v1` forward came up.
@@ -262,23 +262,38 @@ sequenceDiagram
 - **Once a session.** The first offer takes the list, and a repeated one carries none (`ExitIce`,
   `crates/modules/network/src/tunnel/exit_ice.rs`).
 - **The exit waits for no server.** Its answer and its own addresses leave at once.
+- **The exit asks the relay for its public address over UDP, and for a place over TLS alone.** The server makes
+  six URLs of one relay. `asked_by_the_exit` (`agents/roomlerd/src/tunnel/peer.rs`) makes a `stun:` URL of each
+  `turn:` URL over UDP, at the same host and port, and keeps `turns:` over TCP. The ICE library has no road for
+  the two that are left, `turn:` over TCP and `turns:` over UDP, and would write a warning for each in every
+  session: they are left out. The public STUN server is asked as well.
+
+  | The exit | What carries a session that only the relay can carry |
+  |---|---|
+  | can send UDP to any address | the client's place: the exit reaches it from its public address |
+  | can send no UDP | the exit's place over TLS |
+  | can send UDP to the relay's port alone, and nothing over TCP | nothing, as before #5578 |
+
+  The public address comes from the relay itself, so it is the one the relay will see the exit's packets come
+  from, also behind a router that shows each destination another one. A relay that answers STUN only with an
+  account, or not at all, gives the exit none: it then has the one from the public STUN server, and the session
+  waits for neither.
 - **A list that the ICE library refuses costs the list and not the session**: one warning,
   `the session's ICE servers were refused`, and the exit offers its own addresses alone (`peer_with` in
   `agents/roomlerd/src/tunnel/peer.rs`).
 - **The client chooses as before**, by the waits of the next section. The mesh's address ranks above the relay's
   and below the public one, and the relay is taken where nothing else has worked for 2 s.
 - **A session holds places at the relay at both of its ends**, for as long as it lives and also where the relay
-  carries nothing: at most eight, four an end, where only the client's four were held before. The list names one
-  relay in six ways (`expand_turn_url`, `crates/remote_control/src/turn_url.rs:130`), and the ICE library takes
-  four of them, two over UDP and two over TLS (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:999` and
-  `:1022`). Each counts only where the relay answers that way: the relay of
-  [`docker-compose.selfhost.yml`](self-hosting.md#relay-ports) gives one an end. A session makes one offer and
+  carries nothing: at most six, where only the client's four were held before. The list names one relay in six
+  ways (`expand_turn_url`, `crates/remote_control/src/turn_url.rs:130`), and the ICE library takes four of them,
+  two over UDP and two over TLS (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:999` and `:1022`). The
+  client takes all four and the exit the two over TLS. Each counts only where the relay answers that way: the
+  relay of [`docker-compose.selfhost.yml`](self-hosting.md#relay-ports) answers over UDP at one port, so the
+  client holds one place there and the exit none. A session makes one offer and
   never restarts ICE, so no second set stands beside the first; a forward that comes up again is a new session
   with an account of its own.
-- **The exit gives its places back when it closes the session's peer.** For a place taken over UDP the library
-  says so seven times within 6 s (`crates/vendored/turn/src/client/transaction.rs:15-16`). Where none of them
-  arrives, or the system refuses the first, the place stays held until its lifetime ends, by default 10 minutes
-  after its last refresh.
+- **The exit gives its places back when it closes the session's peer.** Where the relay does not hear it, a
+  place stays held until its lifetime ends, by default 10 minutes after its last refresh.
 - **One account a session, for both of its ends**, short-lived and charged to the org, as for `quic-v1`. Its
   password stands in no log line. Its name, which is the time it ends, the session and the org, stands in the
   library's warning where a relay gives no place (`agent_gather.rs:1138`).
@@ -287,7 +302,7 @@ sequenceDiagram
 
 | Test | Holds |
 |---|---|
-| `tunnel::peer::ice_tests` in roomlerd | against a STUN and TURN server on loopback: what the exit offers, that it waits for no server, the refused list, a session over the exit's relay alone, one without a list on the exit's own addresses, the places a session asks for, no port and no place left after a close, also one in the middle of the gathering, and no line at any level with the relay account's password |
+| `tunnel::peer::ice_tests` in roomlerd | against a STUN and TURN server on loopback: what the exit offers, what it asks of the relay and how, that it waits for no server, the refused list, a session over the exit's relay alone, one without a list on the exit's own addresses, the places a session holds, no port and no place left after a close, also one in the middle of the gathering, and no line at any level with the relay account's password |
 | `tunnel::exit_ice::tests` in the network module | once a session, the policies one by one, and a read that fails or never answers |
 | `tunnel_exit_ice_tests` in `crates/tests` | the same over real sockets: the exit gets its opener's very list, charged to the org |
 | `a_far_ends_relay_never_goes_ahead_of_the_mesh_and_its_public_address_does` in the vendored webrtc-ice | the order of the paths, whichever answers first |
