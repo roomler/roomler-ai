@@ -548,11 +548,22 @@ pub struct OverlaySettings {
     ///
     /// Env: `ROOMLER__OVERLAY__MULTI_BLOCK_ENABLED`.
     pub multi_block_enabled: bool,
+    /// #5600 — tell the other pods which devices of an overlay network joined,
+    /// left or changed here, so that the devices they hold hear of it within a
+    /// few seconds. Default **true**; a pod from before the setting ignores what
+    /// it is told. `false` is the kill switch: this pod announces nothing and
+    /// drops what it hears, and a device on another pod then hears of a join with
+    /// its own next message, up to 20 minutes later. A removal and an edit of the
+    /// access rules are announced either way.
+    /// Env: `ROOMLER__OVERLAY__ANNOUNCE`.
+    #[serde(default = "default_true")]
+    pub announce: bool,
 }
 
 impl Default for OverlaySettings {
     fn default() -> Self {
         Self {
+            announce: true,
             blocks_enabled: true,
             block_prefix: 22,
             // rc.301 shipped the P2a forward-compat set (prefix-aware
@@ -1140,6 +1151,13 @@ pub struct RcSettings {
     /// `ROOMLER__RC__TUNNEL_RESUME_SECS`.
     #[serde(default)]
     pub tunnel_resume_secs: u64,
+    /// #5600 — the least time, in seconds, from the database's first answer after an
+    /// outage to the end of a device's connection on which something was lost that the
+    /// device says only once (its join, a relayed address). The longest is 2.25 times it,
+    /// and a connection is not ended while a session, a command or a tunnel lives on it.
+    /// Default 16; 0 ends none. Env: `ROOMLER__RC__SAID_IN_VAIN_SECS`.
+    #[serde(default = "default_said_in_vain_secs")]
+    pub said_in_vain_secs: u64,
     /// FR-157 P2 — read a Mac's screen-worker word (`capabilities.gui_worker`):
     /// the `gui_workers` counts in the org and platform overviews, the device
     /// list's `?gui_worker=` filter, and the word in the device list's rows.
@@ -1322,6 +1340,10 @@ fn default_agent_token_ttl_secs() -> u64 {
     365 * 24 * 60 * 60
 }
 
+fn default_said_in_vain_secs() -> u64 {
+    16
+}
+
 fn default_access_recheck_secs() -> u64 {
     60
 }
@@ -1358,6 +1380,7 @@ impl Default for RcSettings {
             session_slots: false,
             session_resume_secs: 0,
             tunnel_resume_secs: 0,
+            said_in_vain_secs: default_said_in_vain_secs(),
             gui_worker_read: true,
             tunnel_instance_id: true,
             control_ws_handover: default_control_ws_handover(),
@@ -2066,6 +2089,7 @@ impl Settings {
             .set_default("rc.session_slots", false)?
             .set_default("rc.session_resume_secs", 0)?
             .set_default("rc.tunnel_resume_secs", 0)?
+            .set_default("rc.said_in_vain_secs", default_said_in_vain_secs())?
             .set_default("rc.gui_worker_read", true)?
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?
@@ -2104,6 +2128,7 @@ impl Settings {
             .set_default("stats.enabled", true)?
             .set_default("stats.platform_admins", None::<String>)?
             .set_default("stats.geoip_mmdb", None::<String>)?
+            .set_default("overlay.announce", true)?
             .set_default("overlay.blocks_enabled", true)?
             .set_default("overlay.block_prefix", 22)?
             .set_default("overlay.multi_block_enabled", false)?

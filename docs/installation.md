@@ -357,7 +357,7 @@ own. The companion's page puts "Enrollment failed: " or "Re-enrollment failed: "
 before what its command returns (`agents/roomler-desktop/src/front/onboarding.js:201`,
 `:177`), so the command no longer says it too. The server refuses a second use
 of a token with 401 "This enrollment token has already been used"
-(`crates/core/src/error.rs:178`), and an enrollment with a new token for the same
+(`crates/core/src/error.rs:202`), and an enrollment with a new token for the same
 machine finds the row the lost answer made (`crates/modules/fleet/src/agent.rs:404-410`),
 so a new token is all `roomlerd enroll` and the companion need. A pushed join has
 no token the device could send again: each push mints a new one, and the
@@ -6255,7 +6255,7 @@ The device's word for the push (`UpdateWaitWord`,
 | one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2469` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2900` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1512`) |
-| the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
+| the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1260` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
 | the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1370` |
 

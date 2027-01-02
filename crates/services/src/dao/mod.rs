@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod agent_crash;
 pub mod agent_log;
+pub mod away;
 pub mod base;
 pub mod billing_event;
 pub mod config_audit;
@@ -26,6 +27,7 @@ pub mod invite;
 pub mod keep_busy_event;
 pub mod key_rotation_audit;
 pub mod message;
+pub mod network_reads;
 pub mod newsletter_issue;
 pub mod newsletter_send;
 pub mod notification;

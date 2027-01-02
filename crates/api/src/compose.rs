@@ -347,14 +347,22 @@ impl Modules {
         }
     }
 
-    /// P7b — the sender the host's Redis ctrl subscriber feeds cross-pod
-    /// `overlay_removes` envelopes into (#1186); `None` without network.
-    pub fn overlay_ctrl_sender(&self) -> Option<tokio::sync::mpsc::Sender<serde_json::Value>> {
+    /// P7b — an overlay event of another pod's, from the host's Redis subscriber
+    /// (#1186); a no-op without network.
+    #[allow(unused_variables)]
+    pub fn apply_overlay_ctrl(&self, ctrl: &serde_json::Value) {
         #[cfg(feature = "network")]
         if let Some(network) = &self.network {
-            return Some(network.overlay_ctrl_tx.clone());
+            roomler_ai_mod_network::teller::apply_ctrl(network, ctrl);
         }
-        None
+    }
+
+    /// The host's subscriber has dropped events of other pods.
+    pub fn overlay_events_missed(&self) {
+        #[cfg(feature = "network")]
+        if let Some(network) = &self.network {
+            roomler_ai_mod_network::teller::events_missed(network);
+        }
     }
 
     /// The fleet module's live gauge for the cluster status snapshot:

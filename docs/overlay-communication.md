@@ -117,13 +117,34 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   writes take `deleted_at: null` in their filter, the predicate of the lookup
   and of the release's compare-and-swap, so a node released since the lookup
   is answered `None`, nothing is written, and the join takes a fresh lease as
-  below (`OverlayNodeDao::rehydrate`,
-  `crates/services/src/dao/overlay_node.rs:293`, #4674).
+  below. The filter also names the device that the lookup found the node to be
+  of, since an agent and a tunnel client of one machine have one node between
+  them (`OverlayNodeDao::rehydrate`,
+  `crates/services/src/dao/overlay_node.rs:328`, #4674).
 - **no live node** → `allocate_host` pops the head of `free_hosts` (FIFO, so an
   address gets the longest possible cool-down before reuse) and falls back to
   bumping `next_host` when the pool is empty. Both branches are single atomic
   `find_one_and_update`s, so concurrent joiners can never be handed the same
-  number.
+  number. The node gets a name of its own beside it (below).
+
+**A first join ends with a name of its own too (#5580).** Several copies of one
+machine image join at the same moment and are all told the same free name. The
+unique indexes of `overlay_nodes` decide, and the one that refused the write says
+what the next try takes anew (`Taken::read`,
+`crates/services/src/dao/overlay_node.rs:30`; the tries are `lease::take`,
+`crates/modules/network/src/overlay/lease.rs:36`):
+
+| Refused by the index of | The next try |
+|---|---|
+| the name | keeps the address and takes the name with the device's own ordinal in the network: `pc-37`, then `pc-n37`, then that with the time. No reading of the names comes first: the index is what decides |
+| the address (a poisoned pool) | keeps the name and allocates another address |
+| the machine | none: another join of this device wrote its node, and the join goes back to the lookup, on the primary |
+| one it does not know | takes both anew |
+
+After six writes the join ends, and the device is told (`store_unavailable`,
+[`multi-org.md`](multi-org.md#a-join-that-cannot-be-given-an-address-fr-47-p2)).
+An address that a join ends without having used is not put back into the pool: a
+write whose answer was lost may have gone through, and then a live node has it.
 
 The IPv6 address is **derived**, never allocated: `derive_overlay_v6` embeds the
 v4 in the low 32 bits of the pinned ULA `fd72:6f6f:6d6c::/96`. There is one
@@ -150,13 +171,12 @@ plan doc is retired):
 (admin evict), `DELETE …/tunnel-client/{id}`, an archived org, a tunnel client whose owner left the
 org) goes through one writer, and the order is load-bearing:
 
-1. read the peer list while the node is still live;
-2. **compare-and-swap** the node's `deleted_at` (winning that CAS is the release
+1. **compare-and-swap** the node's `deleted_at` (winning that CAS is the release
    *token* — only the winner proceeds, so two concurrent removals can't pool one
    host twice);
-3. return the host number to `free_hosts`;
-4. fan `rc:overlay.netmap_delta { removes: [node_id] }` to those peers, and to
-   the released node itself.
+2. return the host number to `free_hosts`;
+3. hand the node in as gone, which tells the network's nodes and the released one
+   (`rc:overlay.netmap_delta { removes: [node_id] }`, [below](#how-a-change-reaches-the-other-nodes)).
 
 Pooling *before* the tombstone would hand the address to a second joiner while
 the old row still held it, and the unique index would lock that joiner out of
@@ -168,17 +188,25 @@ as the record of who held them — which matters precisely because addresses now
 recycle. The three unique indexes on `overlay_nodes` are scoped to live rows, so
 a tombstone holds neither its address nor its MagicDNS name.
 
-**A removal and a join agree in any order (#4674).** Three properties hold
+**A removal and a join agree in any order (#4674).** Four properties hold
 together:
 
 - **A join checks its owner again after its write.** Once it has written its
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3861`,
-  called at `:655`). A removed or missing owner row, one that cannot be read,
-  or an archived org releases the node through the one writer above, and the
-  join sends nothing else. An org that cannot be read admits, as at the start.
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3950`,
+  called at `:656`). A removed or missing owner row or an archived org
+  releases the node through the one writer above, and the join sends nothing.
+  An org that cannot be read admits, as at the start.
+- **An owner row that cannot be read ends the join, and the device keeps the
+  node it had (#5580).** The device is told that its join failed, and nothing
+  else is sent. A node that was this device's before the join stays: the join
+  gave it nothing, so the device's removal finds the node as it would have
+  without the join. A node that the join itself gave the device, a fresh one or
+  the one of the machine's other device, is released: the device's removal may
+  have looked for its node before that write, and nothing would look for it
+  again.
 - **A device's removal releases the machine's node again after its row.**
   `remove_agent_device` runs the holders (`agent_removed`, network's release),
   deletes the row, tells the holders once more (`agent_row_removed`,
@@ -186,15 +214,16 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:2069`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:1953`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
   before it releases the org's nodes (`tenant_archived`,
-  `crates/modules/network/src/hooks.rs:359`). Both read the nodes they release
+  `crates/modules/network/src/hooks.rs:372`). Both read the nodes they release
   on the primary, so for those two the join's check and their one release are
   enough.
-- **The rehydrate updates a node only while that node is live** (above).
+- **The rehydrate updates a node only while that node is live**, and only while
+  it is of the device that the lookup found it to be of (above).
 
 Two consequences worth knowing:
 
@@ -283,6 +312,67 @@ Linux").
 A bind for one organisation is told to every runtime that has its netmap. One
 that is still waiting for it compares its sockets with the plane's when it gets
 there (`CarrierPlane::holds`), and moves to the new ones.
+
+### How a change reaches the other nodes
+
+Every message about other devices (`rc:overlay.netmap` and `rc:overlay.netmap_delta`) is made
+in one place, `crates/modules/network/src/teller.rs`, by one worker for each network (#5564). A
+handler writes its change to the database and then hands in which node it was; the worker reads
+the network and sends each node that has its socket on this pod one message from that reading.
+What comes in within 100 ms goes out together.
+
+A message says of each other device whether it is there. One that has its socket on this pod is,
+and so is one that has just said something, unless its row says that it has left. Of every other
+one the last heartbeat on its row decides, and where that is too old, whether the pod that holds
+its socket has renewed the device's presence record in Redis (#5600, `heard_by_another_pod`,
+`crates/modules/network/src/network_view.rs:74`). So a time in which no heartbeat could be written
+does not make a connected device look away, on whichever pod it is.
+
+**The devices on another pod** are told by that pod, so it has to hear that there is something to
+read. What it hears comes on Redis and holds ids only, and it reads the database itself:
+
+| Event | When | The other pod reads |
+|---|---|---|
+| `overlay_nodes` (#5600, `crates/modules/network/src/teller/announce.rs`) | a device joined, left, changed or said an address, and its row is written | the network, once for all that came within 500 ms; nothing where no device of the network is |
+| `overlay_removes` (#1186) | a device was removed | the network, once |
+| `overlay_changed` | an access rule was edited | the whole network |
+
+Ids that Redis did not take wait and are tried again, 30 s apart at most. More than 1,000 of one
+network become one word: read all of it. A pod from before #5600 drops `overlay_nodes`, and its
+devices hear of a join with their own next message. `overlay.announce`
+(`ROOMLER__OVERLAY__ANNOUNCE`, on by default) turns off what a pod sends and what it hears of it.
+
+A device can be connected to one pod while another still holds its older connection, as after a
+change of its network. When that one ends, no leave is written if the device's row names a newer
+connection and another pod holds the device's presence record (`has_a_newer_connection`,
+`crates/modules/network/src/agent_socket.rs:298`).
+
+Where events of the other pod may have been missed, every network with devices here is read and
+told. That is done once in ten seconds at most, for all networks together, and what is missed in
+between is read as they end.
+
+A pass writes one line, `overlay: delta fanned out` with `pass="network"`: what was new, how many
+nodes got a message (`sent`, of them `lists` full lists), how many have no socket here
+(`not_here`), and how long the oldest change waited (`waited_ms`). A pass that could not tell is
+made again. The alerts `overlay_not_told`, `overlay_told_again` and `overlay_told_late` belong to
+it: [deployment.md](deployment.md#reading-the-servers-alerts).
+
+**A row of the database that this server cannot read** (a newer server may have written it) costs
+no more than it has to:
+
+| The row | What happens |
+|---|---|
+| the network's own, or a node's | nobody is told anything until it can be read again. A list without the node would say that the device has gone |
+| an access rule's | it grants nothing. The other rules stand, joins and messages go on, and `overlay_rule_skipped` names the row |
+| the one behind a node (its agent, its owner's membership) | that one device matches only the rules for every device |
+
+An access rule only ever grants, so one rule less never opens anything. Whether the rules bind is
+the network's `acl_mode`, never how many there are: where they bind and the only rule cannot be
+read, nobody sees anybody. Both places that read the rules treat such a row the same way, the
+reading of the network and the one for a relay (`AccessRules`,
+`crates/services/src/dao/overlay_policy.rs`). Nobody tells the server that the row was repaired.
+It is seen with the next reading, which comes after 10 minutes at the latest, and then every device
+is told what it may see.
 
 ---
 
@@ -901,7 +991,7 @@ to the server's Ping: one every 30 s, three in each deadline, so a late or a los
 never ends it. A node since rc.293 sends one every 25 s on its own as well, and gives a
 dead link up on its side after 80 s, before the server's 90 s. The integration tests
 run the keepalive at 1 s through `rc.derp_ping_every`, a `serde(skip)` field
-(`crates/config/src/settings.rs:1251`): no environment variable or file can set it, so
+(`crates/config/src/settings.rs:1269`): no environment variable or file can set it, so
 a deployment always runs 30 s and 90 s.
 
 **The regional relays.** `crates/derp-relay` runs the same keepalive and the same
@@ -1258,6 +1348,24 @@ flowchart TD
   so for it the registration is the way out. A report that arrives less than 45 s behind
   the registration was sent before it: it is not kept, and it ends no pin, whose rest
   answers the request it came with.
+- **A pin also ends where nobody answers** (#5321, `derp_unanswered`,
+  `handle_overlay_relay_request`). An end whose `/derp` is up and that gets no answer from
+  this one peer there says so when it asks for a relay
+  ([§8](#8-failure-handling)). The server ends the pin as on a report, and
+  grants the relay. Nothing else of that report applies:
+  - It is a word on one pair. The other pairs of either node stay as they are, and the pair
+    can be pinned again.
+  - The pin does not come back with a `/derp` that registers (below). The end that says it
+    drops its copy, the other one is told, and so nobody is left who would go back to `/derp`
+    by himself.
+  - The request is not counted as a dead relay link. Three of those would put the pair where
+    it is silent.
+  - It is taken 8 times within 10 minutes of the first one, and then not until half an hour
+    after that one (`takes_unanswered`). A device that always says it would be granted relays
+    without an end. Meanwhile its request is one like any other: the third dead link pins the
+    pair, and that pin stands. This is the memory of one pod, as the pin is, and a restart
+    forgets both.
+  - While the org is over its relay allowance it opens no relay, as before.
 - **The pin is back with that end's `/derp`** (#5321, `resume_pins`, `overlay.rs`). The
   end that reported hears nothing of the end of the pin, since a push would take the place
   of the relay it has just asked for. So it keeps its copy, and goes back to `/derp` on it
@@ -1283,14 +1391,12 @@ flowchart TD
     again, as every ordinary one is.
   - **A relay request that crosses it** has its grant if it came first, with the verdict
     behind it, and the rest of the pin if it came second.
-- **The last word on a pair is the verdict that stands** (#5321, `push_stamped`,
-  `overlay.rs`). A node's netmap at its join, and the rows that it gets back after a change
-  of its own, take database reads to put together. A pin that comes back or ends meanwhile
-  tells the node before they go out. So the verdicts of such a list are read as it is sent,
-  with no read behind them. A verdict also takes in what the two rows say (addresses,
-  capability), and that is as old as the rest of the list: a peer whose own row changes
-  meanwhile can be in it as it was before, until the next change of either row, 20 minutes
-  at most.
+- **The last word on a pair is the verdict that stands** (#5321, `Change::row`,
+  `crates/modules/network/src/teller/pass.rs`). A node's netmap at its join, and the rows that
+  it gets back after a change of its own, come from a reading of the network, and a pin can
+  come back or end after that. So the verdicts of a message are read as it is sent, with no
+  read behind them. A verdict also takes in what the two rows say (addresses, capability),
+  and that is as old as the reading: what changes after it goes out with the next one.
 - **What that leaves.** A pin is the memory of one pod since its start: one that has
   restarted can neither end a pin nor bring it back, and a `/derp` that registers on the
   other pod brings back none. Nor does the end of an org relay session: only the next
@@ -1419,8 +1525,8 @@ all.
 The netmap is also the boundary of what a **node** may be told about its
 tenant. The companion app's Devices page asks the server, with the device's
 agent token, for `GET /api/agent/self/{devices,mesh}` (FR-84 D5), and the answer
-is exactly **this node ∪ the peers its netmap carries** — computed by the same
-join-time ACL shaping (`shape_full_netmap`), so under `enforce` a withheld peer is
+is exactly **this node ∪ the peers its netmap carries** — each row made by the same
+ACL shaping (`NetworkView::row`), so under `enforce` a withheld peer is
 absent from the list and the mesh graph as well as from the netmap. It adds
 display names, OS and version; machine ids, owner ids and keys never leave the
 server. Detail and the negative-control test:
@@ -1432,18 +1538,19 @@ An overlay ACL rule can name its sources by role (`RoleId`). A node matches such
 rule through its owner: the roles the owner holds in the node's org, as that org has
 them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
-Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
-decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2913`), so a role the org
-has deleted, or one of another org, never matches.
+One reading of the network has the roles of all its owners (`NetworkReads::roles_held`,
+`crates/services/src/dao/network_reads.rs`), and the netmaps, the deltas and the DERP allow
+table are made from it. An org-relay decision and a relay request read the org's role ids for
+their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2595`). In both, a role
+the org has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
 re-fanned about 750 ms later, one re-fan for a burst of changes, while the org's ACL
 is `warn` or `enforce` (`refan_for_role_change`,
 `crates/modules/network/src/routes/overlay_policy.rs:346`). Under `off` a role shapes
-nothing, so nothing is re-fanned. A node whose owner's roles cannot be read matches
-no role rule, with a WARN (`overlay acl: roles unreadable; role-scoped rules will not
-match this node`), and an org-relay grant that needs them is refused.
+nothing, so nothing is re-fanned. A member row whose roles are not in a form this server
+knows counts as holding none, with a WARN. A query that fails is no answer: the network is
+read again before anybody is told, and an org-relay grant that needs the roles is refused.
 
 ---
 

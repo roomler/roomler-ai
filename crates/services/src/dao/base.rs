@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{Document, doc, oid::ObjectId};
+use bson::{Document, RawDocumentBuf, doc, oid::ObjectId};
 use mongodb::{Collection, Database};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -9,7 +9,7 @@ use tracing::trace;
 #[derive(Debug, Error)]
 pub enum DaoError {
     #[error("MongoDB error: {0}")]
-    Mongo(#[from] mongodb::error::Error),
+    Mongo(#[source] mongodb::error::Error),
     #[error("BSON serialization error: {0}")]
     BsonSer(#[from] bson::ser::Error),
     #[error("BSON deserialization error: {0}")]
@@ -40,6 +40,55 @@ pub enum DaoError {
 }
 
 pub type DaoResult<T> = Result<T, DaoError>;
+
+impl From<mongodb::error::Error> for DaoError {
+    fn from(e: mongodb::error::Error) -> Self {
+        super::away::note(&e);
+        DaoError::Mongo(e)
+    }
+}
+
+impl DaoError {
+    /// Whether a row was read and does not decode. Every other try reads the same row,
+    /// until somebody repairs it.
+    pub fn is_undecodable(&self) -> bool {
+        use mongodb::error::ErrorKind;
+        match self {
+            DaoError::BsonDe(_) => true,
+            DaoError::Mongo(e) => matches!(*e.kind, ErrorKind::BsonDeserialization(_)),
+            _ => false,
+        }
+    }
+}
+
+/// A row that is not in a form this server knows (a newer server wrote it, say):
+/// which one it is, and what the decoder says of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OddRow {
+    /// `None`: its id is not one either.
+    pub row: Option<ObjectId>,
+    pub why: String,
+}
+
+/// A write's error, with a unique index's refusal as [`DaoError::DuplicateKey`] and
+/// every other error as it was. An insert and an update report the refusal as a write
+/// error, a `findAndModify` as a command error.
+pub(super) fn write_error(e: impl Into<DaoError>) -> DaoError {
+    use mongodb::error::{ErrorKind, WriteFailure};
+    const DUPLICATE_KEY: i32 = 11000;
+    match e.into() {
+        DaoError::Mongo(e) => match *e.kind {
+            ErrorKind::Command(ref c) if c.code == DUPLICATE_KEY => {
+                DaoError::DuplicateKey(c.message.clone())
+            }
+            ErrorKind::Write(WriteFailure::WriteError(ref w)) if w.code == DUPLICATE_KEY => {
+                DaoError::DuplicateKey(w.message.clone())
+            }
+            _ => DaoError::Mongo(e),
+        },
+        other => other,
+    }
+}
 
 /// Which index a `DuplicateKey` actually collided on.
 ///
@@ -273,6 +322,26 @@ where
         Ok(results)
     }
 
+    /// As [`Self::find_many`], each row for itself: one that is not in a form this
+    /// server knows is in the answer as that, and takes none of the others with it.
+    pub async fn find_each(
+        &self,
+        filter: Document,
+        sort: Document,
+    ) -> DaoResult<Vec<Result<T, OddRow>>> {
+        use futures::TryStreamExt;
+        let rows = self.collection.clone_with_type::<RawDocumentBuf>();
+        let mut found = rows.find(filter).sort(sort).await?;
+        let mut all = Vec::new();
+        while let Some(row) = found.try_next().await? {
+            all.push(bson::from_slice(row.as_bytes()).map_err(|e| OddRow {
+                row: row.get_object_id("_id").ok(),
+                why: e.to_string(),
+            }));
+        }
+        Ok(all)
+    }
+
     pub async fn find_paginated(
         &self,
         filter: Document,
@@ -342,16 +411,8 @@ where
     }
 
     pub async fn insert_one(&self, doc: &T) -> DaoResult<ObjectId> {
-        let result = self.collection.insert_one(doc).await.map_err(|e| {
-            if let mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
-                ref write_error,
-            )) = *e.kind
-                && write_error.code == 11000
-            {
-                return DaoError::DuplicateKey(write_error.message.clone());
-            }
-            DaoError::Mongo(e)
-        })?;
+        let inserted = self.collection.insert_one(doc).await;
+        let result = inserted.map_err(write_error)?;
 
         let id = result
             .inserted_id

@@ -263,26 +263,59 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 key_epoch,
                 detail,
             } => {
-                let state = state.clone();
-                let (tenant_id, agent_id) = (ctx.tenant_id, ctx.agent_id);
-                tokio::spawn(async move {
-                    record_key_rotation_report(
-                        &state,
-                        tenant_id,
-                        agent_id,
-                        request_id,
-                        outcome,
-                        old_public_key,
-                        new_public_key,
-                        key_epoch,
-                        detail,
-                    )
-                    .await;
-                });
+                // #5600 — awaited: a report that is lost leaves its mark on the connection.
+                record_key_rotation_report(
+                    state,
+                    ctx.tenant_id,
+                    ctx.agent_id,
+                    request_id,
+                    outcome,
+                    old_public_key,
+                    new_public_key,
+                    key_epoch,
+                    detail,
+                )
+                .await;
                 None
             }
             other => Some(other),
         }
+    }
+}
+
+/// #5600 — whether the device of this connection, which has ended, has a newer one on
+/// another pod. That one's join has written the node's row, or will, and a leave after
+/// it would show a connected device as away to everybody.
+///
+/// A newer hello writes its own connection on the device's row before it joins. A row
+/// that names another connection can also be one that this connection's hello did not
+/// reach, and then the presence record says whose the device is.
+///
+/// Between this answer and the leave's write a newer connection would have to say its
+/// hello and join. If it does, the leave lands on its join. That lasts until the device
+/// says its next word about itself, its address right after the join for one: each of
+/// them writes that it is there, and is told on every pod.
+async fn has_a_newer_connection(state: &NetworkState, ctx: &AgentCtx) -> bool {
+    let agents = &state.fleet.agents;
+    match agents.row_names_conn(ctx.agent_id, &ctx.conn_id).await {
+        Ok(false) => {}
+        // A row that cannot be read keeps nobody here: the leave is written, if it can be.
+        Ok(true) | Err(_) => return false,
+    }
+    let Some(redis) = &state.redis_pubsub else {
+        return state.fleet.rc_hub.is_agent_online(ctx.agent_id);
+    };
+    let ours = state.fleet.agent_presence_tokens.get(&ctx.agent_id);
+    let ours = ours.map(|token| token.value().clone());
+    let records = redis
+        .agent_presence_get_many(&[ctx.agent_id.to_hex()])
+        .await;
+    match records {
+        Ok(records) => records
+            .into_iter()
+            .flatten()
+            .any(|token| Some(token) != ours),
+        Err(_) => true,
     }
 }
 
@@ -371,9 +404,13 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
     /// The overlay leave, ONLY if the Hub removal was this connection's:
     /// unconditional, a displaced connection's late teardown would mark the
     /// node Offline after the replacing connection's re-join set it Online
-    /// (rc.307 B).
+    /// (rc.307 B). Nor where the device is connected to another pod by now (#5600).
     async fn closed(&self, ctx: &AgentCtx, removal_was_ours: bool) {
         if removal_was_ours {
+            if has_a_newer_connection(&self.state, ctx).await {
+                debug!(agent = %ctx.agent_id, "overlay: no leave, the device is connected to another pod");
+                return;
+            }
             crate::overlay::handle_overlay_leave(&self.state, NodeIdentity::Agent(ctx.agent_id))
                 .await;
         }

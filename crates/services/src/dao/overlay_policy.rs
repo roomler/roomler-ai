@@ -6,7 +6,38 @@ use roomler_ai_remote_control::models::{
     OverlayPolicy, OverlayRule, OverlaySelector, OverlayTarget,
 };
 
-use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{BaseDao, DaoResult, OddRow, PaginatedResult, PaginationParams};
+
+/// An org's live access rules, as everything that decides by them reads them: the
+/// netmap compile (through `NetworkReads`) and the relay decisions.
+///
+/// A rule only ever grants. So one that is not in a form this server knows grants
+/// nothing, and the others stand. It is never an error for all of them, and no
+/// reason to take the org for one without rules: whether the rules bind is the
+/// network's `acl_mode`, and never how many there are.
+#[derive(Debug, Default)]
+pub struct AccessRules {
+    /// Newest first.
+    pub known: Vec<OverlayPolicy>,
+    /// Those that grant nothing, since they cannot be read.
+    pub odd: Vec<OddRow>,
+}
+
+impl AccessRules {
+    /// The one reading of them, from where `rows` reads. It fails when the query
+    /// does, and for no row's content.
+    pub(super) async fn of(rows: &BaseDao<OverlayPolicy>, tenant_id: ObjectId) -> DaoResult<Self> {
+        let live = doc! { "tenant_id": tenant_id, "deleted_at": null };
+        let mut rules = Self::default();
+        for rule in rows.find_each(live, doc! { "created_at": -1 }).await? {
+            match rule {
+                Ok(rule) => rules.known.push(rule),
+                Err(odd) => rules.odd.push(odd),
+            }
+        }
+        Ok(rules)
+    }
+}
 
 /// CRUD for the overlay L3 ACL. Mirrors [`super::tunnel_policy::TunnelPolicyDao`]
 /// deliberately — same soft-delete + tenant-scoping conventions — but the rows
@@ -48,22 +79,14 @@ impl OverlayPolicyDao {
         self.base.find_by_id(id).await
     }
 
-    /// All live policies for a tenant, newest first.
+    /// All live policies for a tenant ([`AccessRules`]).
     ///
     /// Read on every overlay join and on every re-fan. Unlike the tunnel gate
     /// (which reads per FLOW), the overlay reads per NETMAP EVENT — joins,
     /// leaves and admin edits — so the query rate is orders of magnitude lower
     /// and a cache would be premature.
-    pub async fn list_active_for_tenant(
-        &self,
-        tenant_id: ObjectId,
-    ) -> DaoResult<Vec<OverlayPolicy>> {
-        self.base
-            .find_many(
-                doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
-            )
-            .await
+    pub async fn list_active_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<AccessRules> {
+        AccessRules::of(&self.base, tenant_id).await
     }
 
     pub async fn list_for_tenant(

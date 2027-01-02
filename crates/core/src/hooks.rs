@@ -178,6 +178,13 @@ pub trait FleetLifecycle: Send + Sync {
         None
     }
 
+    /// #5600 — whether a tunnel would end with the agent's connection, without those its
+    /// next connection claims back where `kept` says that it may.
+    async fn a_tunnel_ends_with(&self, agent_id: ObjectId, kept: bool) -> bool {
+        let _ = (agent_id, kept);
+        false
+    }
+
     /// FR-128 — can both ends reach the far TURN over UDP, by their last
     /// measurement? Asked by `remote`'s authz gate for a session whose device
     /// is set to `rc_overlay = auto`: the device a session targets, and every
@@ -563,6 +570,16 @@ impl HookRegistry {
             }
         }
         None
+    }
+
+    /// Whether any holder says so ([`FleetLifecycle::a_tunnel_ends_with`]).
+    pub async fn a_tunnel_ends_with(&self, agent_id: ObjectId, kept: bool) -> bool {
+        for (_, hook) in self.fleet_lifecycles() {
+            if hook.a_tunnel_ends_with(agent_id, kept).await {
+                return true;
+            }
+        }
+        false
     }
 
     /// FR-128 — the first holder's answer to [`FleetLifecycle::far_turn_udp`];

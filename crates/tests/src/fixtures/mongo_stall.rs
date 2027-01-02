@@ -15,7 +15,10 @@
 //!   other connection, the driver's monitors among them, keeps passing: the
 //!   server still answers its heartbeats, and the driver still selects it.
 //!   [`MongoStall::hold_where`] names the read's filter too, for a collection that
-//!   others read meanwhile.
+//!   others read meanwhile. [`MongoStall::hold_next_where`] holds the first such
+//!   command alone, for a read that two connections send word for word alike.
+//!   [`MongoStall::hold_all`] holds every command on a collection, the reads that a test
+//!   makes through the same server among them.
 //! - **release**: every held message goes on to the server, late, and the
 //!   connection passes again. What the server answers reaches the client if
 //!   the client is still there.
@@ -24,6 +27,10 @@
 //!   the server, or once the server has carried it out, so that its answer
 //!   never reaches the driver. Either way the driver sees a network error, and
 //!   only the row says which of the two it was.
+//! - **away**: [`MongoStall::go_away`] ends every connection, the monitors' too, and
+//!   takes no new one until [`MongoStall::come_back`]: the driver finds no server, and
+//!   each operation ends with that error once the driver has looked for as long as its
+//!   URL says.
 //!
 //! The forwarder runs on a runtime of its own, on a thread of its own, so it
 //! forwards while the test's thread is busy. A `TestApp`'s teardown does not
@@ -32,6 +39,7 @@
 //!
 //! Dropping the forwarder stops its runtime, which closes its sockets.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,8 +84,14 @@ enum Loss {
 
 #[derive(Default)]
 struct Shared {
+    /// Every command is held.
+    all: AtomicBool,
+    /// How many of each command came by.
+    sent: Mutex<HashMap<String, u64>>,
     /// What is held now.
     holds: Mutex<Vec<Hold>>,
+    /// What is held next, each once.
+    next: Mutex<Vec<Hold>>,
     /// What is lost next, each once.
     losses: Mutex<Vec<(Hold, Loss)>>,
     /// Messages held so far, released or not.
@@ -88,9 +102,20 @@ struct Shared {
 
 impl Shared {
     fn holds(&self, sent: &Command) -> bool {
+        if self.all.load(Ordering::SeqCst) {
+            return true;
+        }
         // A std mutex, held for the read only, never across an await.
         let holds = self.holds.lock().expect("holds");
         holds.iter().any(|hold| hold.takes(sent))
+    }
+
+    /// Whether `sent` is one that is held once, taken off the list: the next
+    /// one like it passes.
+    fn holds_once(&self, sent: &Command) -> bool {
+        let mut next = self.next.lock().expect("next");
+        let at = next.iter().position(|hold| hold.takes(sent));
+        at.map(|at| next.remove(at)).is_some()
     }
 
     /// What `sent`'s connection loses, taken off the list.
@@ -108,6 +133,7 @@ pub struct MongoStall {
     shared: Arc<Shared>,
     /// Bumped by every release; a held message waits for a bump.
     released: watch::Sender<u64>,
+    away: watch::Sender<bool>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -130,16 +156,19 @@ impl MongoStall {
             .expect("the forwarder's runtime");
         let shared = Arc::new(Shared::default());
         let (released, _) = watch::channel(0u64);
+        let (away, _) = watch::channel(false);
         runtime.spawn(accept_loop(
             listener,
             upstream,
             shared.clone(),
             released.clone(),
+            away.clone(),
         ));
         Self {
             addr,
             shared,
             released,
+            away,
             runtime: Some(runtime),
         }
     }
@@ -177,11 +206,27 @@ impl MongoStall {
         self.hold_where(command, collection, Document::new());
     }
 
+    /// Hold every command on a collection, from now on: a database that takes no query.
+    /// The driver's monitors pass, so it is a primary to the driver all the while.
+    pub fn hold_all(&self) {
+        self.shared.all.store(true, Ordering::SeqCst);
+    }
+
     /// [`hold`](Self::hold), of those alone whose filter has every field of `filter`
     /// with its value: `hold_where("find", "agents", doc! { "_id": id })` holds the
     /// reads of one row, and none that lists it among others.
     pub fn hold_where(&self, command: &str, collection: &str, filter: Document) {
         self.shared.holds.lock().expect("holds").push(Hold {
+            command: command.to_string(),
+            collection: collection.to_string(),
+            filter,
+        });
+    }
+
+    /// [`hold_where`](Self::hold_where), of the next such command alone: it waits for
+    /// the release, and the ones after it pass.
+    pub fn hold_next_where(&self, command: &str, collection: &str, filter: Document) {
+        self.shared.next.lock().expect("next").push(Hold {
             command: command.to_string(),
             collection: collection.to_string(),
             filter,
@@ -200,11 +245,21 @@ impl MongoStall {
         self.lose(command, collection, Loss::Answer);
     }
 
+    /// [`lose_request`](Self::lose_request), of the next one whose filter has every
+    /// field of `filter`, as in [`hold_where`](Self::hold_where).
+    pub fn lose_request_where(&self, command: &str, collection: &str, filter: Document) {
+        self.lose_where(command, collection, filter, Loss::Request);
+    }
+
     fn lose(&self, command: &str, collection: &str, loss: Loss) {
+        self.lose_where(command, collection, Document::new(), loss);
+    }
+
+    fn lose_where(&self, command: &str, collection: &str, filter: Document, loss: Loss) {
         let which = Hold {
             command: command.to_string(),
             collection: collection.to_string(),
-            filter: Document::new(),
+            filter,
         };
         let mut losses = self.shared.losses.lock().expect("losses");
         losses.push((which, loss));
@@ -217,14 +272,31 @@ impl MongoStall {
 
     /// Forward every held message, late, and hold nothing more.
     pub fn release(&self) {
+        self.shared.all.store(false, Ordering::SeqCst);
         self.shared.holds.lock().expect("holds").clear();
+        self.shared.next.lock().expect("next").clear();
         self.released.send_modify(|n| *n += 1);
+    }
+
+    /// The database is away from now on, for every connection there is and every new one.
+    pub fn go_away(&self) {
+        self.away.send_replace(true);
+    }
+
+    pub fn come_back(&self) {
+        self.away.send_replace(false);
     }
 
     /// How many messages have been held, released or not: proof that the
     /// command a test names was sent.
     pub fn held(&self) -> u64 {
         self.shared.held.load(Ordering::SeqCst)
+    }
+
+    /// How many messages of `command` the server has sent so far.
+    pub fn sent(&self, command: &str) -> u64 {
+        let sent = self.shared.sent.lock().expect("sent");
+        sent.get(command).copied().unwrap_or(0)
     }
 
     /// How many held messages wait for a release now.
@@ -266,12 +338,16 @@ async fn accept_loop(
     upstream: String,
     shared: Arc<Shared>,
     released: watch::Sender<u64>,
+    away: watch::Sender<bool>,
 ) {
     let listener = TcpListener::from_std(listener).expect("the forwarder's listener");
     loop {
         let Ok((client, _)) = listener.accept().await else {
             continue;
         };
+        if *away.borrow() {
+            continue;
+        }
         let Ok(server) = TcpStream::connect(&upstream).await else {
             // No upstream: close the client, as a refused server would.
             drop(client);
@@ -282,14 +358,24 @@ async fn accept_loop(
         let (client_rx, client_tx) = client.into_split();
         let (server_rx, server_tx) = server.into_split();
         let answer_lost = Arc::new(AtomicBool::new(false));
-        tokio::spawn(up(
+        let up = up(
             client_rx,
             server_tx,
             shared.clone(),
             released.subscribe(),
             answer_lost.clone(),
-        ));
-        tokio::spawn(down(server_rx, client_tx, answer_lost));
+        );
+        tokio::spawn(unless(away.subscribe(), up));
+        let down = down(server_rx, client_tx, answer_lost);
+        tokio::spawn(unless(away.subscribe(), down));
+    }
+}
+
+/// One side of a connection, until it ends or the database goes away.
+async fn unless(mut away: watch::Receiver<bool>, side: impl Future<Output = ()>) {
+    tokio::select! {
+        () = side => {}
+        _ = away.wait_for(|away| *away) => {}
     }
 }
 
@@ -321,19 +407,27 @@ async fn up(
             return;
         }
         let sent = command_of(&message);
-        if let Some(sent) = &sent
-            && shared.holds(sent)
-        {
-            shared.held.fetch_add(1, Ordering::SeqCst);
-            shared.waiting.fetch_add(1, Ordering::SeqCst);
+        if let Some(sent) = &sent {
+            {
+                let mut counts = shared.sent.lock().expect("sent");
+                *counts.entry(sent.command.clone()).or_default() += 1;
+            }
             // Marked seen first, so a release from here on is not missed.
             released.borrow_and_update();
-            while shared.holds(sent) {
-                if released.changed().await.is_err() {
+            let once = shared.holds_once(sent);
+            if once || shared.holds(sent) {
+                shared.held.fetch_add(1, Ordering::SeqCst);
+                shared.waiting.fetch_add(1, Ordering::SeqCst);
+                if once && released.changed().await.is_err() {
                     return;
                 }
+                while shared.holds(sent) {
+                    if released.changed().await.is_err() {
+                        return;
+                    }
+                }
+                shared.waiting.fetch_sub(1, Ordering::SeqCst);
             }
-            shared.waiting.fetch_sub(1, Ordering::SeqCst);
         }
         match sent.and_then(|sent| shared.loss(&sent)) {
             // The server's side closes with `to`, and the client's after it.
